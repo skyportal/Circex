@@ -30,12 +30,6 @@ def version() -> None:
     console.print(f"circex {__version__}")
 
 
-_CLAUDE_MODEL_IDS = {
-    "claude-haiku": "claude-haiku-4-5-20251001",
-    "claude-sonnet": "claude-sonnet-4-6",
-}
-
-
 def _build_extractor(name: str, cache_path: Path | None) -> Extractor:
     """Resolve an extractor name to an instance. Lazy imports so the CLI loads even
     when the LLM clients aren't usable yet (e.g., missing API keys)."""
@@ -48,10 +42,12 @@ def _build_extractor(name: str, cache_path: Path | None) -> Extractor:
 
     cache = LLMCache(cache_path) if cache_path is not None else None
 
-    if name in _CLAUDE_MODEL_IDS:
+    from circex.extract.llm.claude import CLAUDE_MODELS
+
+    if name in CLAUDE_MODELS:
         from circex.extract.llm import ClaudeExtractor
 
-        return ClaudeExtractor(model_id=_CLAUDE_MODEL_IDS[name], cache=cache)
+        return ClaudeExtractor(model_id=CLAUDE_MODELS[name], cache=cache)
     if name == "ollama":
         from circex.extract.llm import OllamaExtractor
 

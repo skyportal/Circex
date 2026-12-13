@@ -179,10 +179,10 @@ or `--extractor claude-sonnet`.
 # One-time
 $env:ANTHROPIC_API_KEY = "sk-ant-..."
 
-# Batch extract 50 circulars (~$0.05 total with Haiku)
+# Batch extract 50 circulars (~$0.10 total with Haiku)
 circex extract --extractor claude-haiku --circulars data/labels/hand_v1 --out runs/claude_haiku
 
-# Eval Claude alongside regex (~$0.30 for 100 rows with Haiku)
+# Eval Claude alongside regex (~$0.20 for 100 rows with Haiku)
 circex eval --extractors regex,claude-haiku --gold vidushi --max-circulars 100 --report reports/eval_haiku.md
 
 # Use Claude as the worker's default extractor
@@ -190,8 +190,8 @@ circex serve --extractor claude-haiku --port 8765 --store data/extractions.sqlit
 ```
 
 **Cost notes**:
-- Haiku 4.5: ~$0.001 / circular. Backfilling all 18,642 optical circulars: ~$20.
-- Sonnet 4.6: ~$0.005 / circular. Same backfill: ~$95.
+- Haiku 5.5: ~$0.002 / circular. Backfilling all 18,642 optical circulars: ~$35.
+- Sonnet 5.5: ~$0.025 / circular. Same backfill: ~$470.
 - Anthropic prompt caching is enabled (system block + few-shots are cached
   per 5-minute TTL), reducing real cost by ~30-50%.
 - LLM cache (SQLite) reuses identical body × prompt-version × model results

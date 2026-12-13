@@ -1,9 +1,9 @@
-"""ClaudeExtractor — tool-use forced structured output via the Anthropic SDK.
+"""ClaudeExtractor: tool-use structured output via the Anthropic SDK.
 
 The `submit_extraction` tool's input_schema IS the JSON Schema of
 CircularExtraction (minus circular_id + extraction_meta — those are runner-
-filled). Forcing tool_use eliminates the "model emits prose around JSON"
-failure mode.
+filled). The prompt asks for exactly one call to it; the 5.5 models refuse a
+forced tool_choice.
 
 System text + tool definition + few-shots are marked cache_control: ephemeral
 so Anthropic prompt caching saves cost on repeated calls (5-minute TTL).
@@ -37,25 +37,27 @@ if TYPE_CHECKING:
 
 log = structlog.get_logger(__name__)
 
-# Approximate per-million-token pricing (USD). Sourced manually 2026-05; verify
-# at Sprint 4 close before the cost-projection deliverable.
-# See docs/known_issues.md "Claude pricing constants may be stale".
+CLAUDE_MODELS: Final[dict[str, str]] = {
+    "claude-haiku": "claude-haiku-5-5",
+    "claude-sonnet": "claude-sonnet-5-5",
+}
+
 _PRICING: Final[dict[str, dict[str, float]]] = {
-    "claude-haiku-4-5-20251001": {
-        "input": 1.00,
-        "output": 5.00,
-        "cache_write": 1.25,
-        "cache_read": 0.10,
+    "claude-haiku-5-5": {
+        "input": 0.10,
+        "output": 0.50,
+        "cache_write": 0.125,
+        "cache_read": 0.01,
     },
-    "claude-sonnet-4-6": {
-        "input": 3.00,
-        "output": 15.00,
-        "cache_write": 3.75,
-        "cache_read": 0.30,
+    "claude-sonnet-5-5": {
+        "input": 2.00,
+        "output": 10.00,
+        "cache_write": 2.50,
+        "cache_read": 0.10,
     },
 }
 
-_DEFAULT_MAX_TOKENS = 4096
+_DEFAULT_MAX_TOKENS = 16000
 
 
 def _compute_cost(model_id: str, usage: Any) -> float | None:
@@ -85,10 +87,11 @@ class ClaudeExtractor(Extractor):
         cache: LLMCache | None = None,
         client: anthropic.Anthropic | None = None,
         max_tokens: int = _DEFAULT_MAX_TOKENS,
+        api_key: str | None = None,
     ) -> None:
         self._model_id = model_id
         self._cache = cache
-        self._client = client or anthropic.Anthropic()
+        self._client = client or anthropic.Anthropic(api_key=api_key)
         self._max_tokens = max_tokens
 
     @property
@@ -217,7 +220,8 @@ class ClaudeExtractor(Extractor):
             max_tokens=self._max_tokens,
             system=system_blocks,
             tools=tools,
-            tool_choice={"type": "tool", "name": "submit_extraction"},
+            tool_choice={"type": "auto"},
+            output_config={"effort": "low"},
             messages=[{"role": m["role"], "content": m["content"]} for m in messages],
         )
 

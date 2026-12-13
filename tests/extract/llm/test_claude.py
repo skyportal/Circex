@@ -30,16 +30,16 @@ def _mock_anthropic(tool_input: dict[str, object]) -> MagicMock:
 
 def test_extractor_id_and_model_id() -> None:
     ext = ClaudeExtractor(
-        model_id="claude-haiku-4-5-20251001",
+        model_id="claude-haiku-5-5",
         client=_mock_anthropic({}),
     )
-    assert ext.extractor_id == "claude:claude-haiku-4-5-20251001"
-    assert ext.model_id == "claude-haiku-4-5-20251001"
+    assert ext.extractor_id == "claude:claude-haiku-5-5"
+    assert ext.model_id == "claude-haiku-5-5"
 
 
 def test_extract_calls_anthropic_with_tool_use() -> None:
     client = _mock_anthropic({"event": {"event_name": "GRB 240101A"}, "photometry": []})
-    ext = ClaudeExtractor(model_id="claude-haiku-4-5-20251001", client=client)
+    ext = ClaudeExtractor(model_id="claude-haiku-5-5", client=client)
 
     result = ext.extract(Circular(circular_id=42, subject="GRB", body="Body"))
 
@@ -48,8 +48,8 @@ def test_extract_calls_anthropic_with_tool_use() -> None:
     assert client.messages.create.called
 
     kwargs = client.messages.create.call_args.kwargs
-    assert kwargs["model"] == "claude-haiku-4-5-20251001"
-    assert kwargs["tool_choice"]["name"] == "submit_extraction"
+    assert kwargs["model"] == "claude-haiku-5-5"
+    assert kwargs["tool_choice"] == {"type": "auto"}
     assert kwargs["tools"][0]["name"] == "submit_extraction"
     # System block has cache_control: ephemeral.
     assert kwargs["system"][0]["cache_control"]["type"] == "ephemeral"
@@ -57,7 +57,7 @@ def test_extract_calls_anthropic_with_tool_use() -> None:
 
 def test_extract_populates_meta() -> None:
     client = _mock_anthropic({})
-    ext = ClaudeExtractor(model_id="claude-haiku-4-5-20251001", client=client)
+    ext = ClaudeExtractor(model_id="claude-haiku-5-5", client=client)
     result = ext.extract(Circular(circular_id=1, subject="", body="body"))
     meta = result.extraction_meta
     assert meta.tokens_in == 1200
@@ -70,7 +70,7 @@ def test_extract_populates_meta() -> None:
 def test_cache_hit_returns_cached_without_api_call(tmp_path: Path) -> None:
     cache = LLMCache(tmp_path / "c.sqlite")
     client = _mock_anthropic({"event": {"event_name": "GRB X"}})
-    ext = ClaudeExtractor(model_id="claude-haiku-4-5-20251001", cache=cache, client=client)
+    ext = ClaudeExtractor(model_id="claude-haiku-5-5", cache=cache, client=client)
 
     circ = Circular(circular_id=99, subject="s", body="b")
     ext.extract(circ)
@@ -87,7 +87,7 @@ def test_raises_when_no_tool_use_block_in_response() -> None:
     response = SimpleNamespace(content=[text_block], usage=SimpleNamespace())
     client = MagicMock()
     client.messages.create.return_value = response
-    ext = ClaudeExtractor(model_id="claude-haiku-4-5-20251001", client=client)
+    ext = ClaudeExtractor(model_id="claude-haiku-5-5", client=client)
     with pytest.raises(ValueError, match="submit_extraction"):
         ext.extract(Circular(circular_id=1, subject="", body=""))
 
@@ -97,16 +97,16 @@ def test_claude_preserves_llm_notes() -> None:
     client = _mock_anthropic(
         {"redshift": None, "extraction_meta": {"notes": ["redshift_bound: z <= 1.61"]}}
     )
-    ext = ClaudeExtractor(model_id="claude-haiku-4-5-20251001", client=client)
+    ext = ClaudeExtractor(model_id="claude-haiku-5-5", client=client)
     result = ext.extract(Circular(circular_id=216, subject="", body="z <= 1.61"))
     assert "redshift_bound: z <= 1.61" in result.extraction_meta.notes
     # Run-level fields are still set by the runner, not the model.
     assert result.extraction_meta.extractor == ext.extractor_id
-    assert result.extraction_meta.model_id == "claude-haiku-4-5-20251001"
+    assert result.extraction_meta.model_id == "claude-haiku-5-5"
 
 
 def test_claude_no_notes_yields_empty_list() -> None:
     client = _mock_anthropic({"event": {"event_name": "GRB X"}})
-    ext = ClaudeExtractor(model_id="claude-haiku-4-5-20251001", client=client)
+    ext = ClaudeExtractor(model_id="claude-haiku-5-5", client=client)
     result = ext.extract(Circular(circular_id=1, subject="", body="b"))
     assert result.extraction_meta.notes == []
