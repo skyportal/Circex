@@ -85,10 +85,11 @@ class ClaudeExtractor(Extractor):
         cache: LLMCache | None = None,
         client: anthropic.Anthropic | None = None,
         max_tokens: int = _DEFAULT_MAX_TOKENS,
+        api_key: str | None = None,
     ) -> None:
         self._model_id = model_id
         self._cache = cache
-        self._client = client or anthropic.Anthropic()
+        self._client = client or anthropic.Anthropic(api_key=api_key)
         self._max_tokens = max_tokens
 
     @property
