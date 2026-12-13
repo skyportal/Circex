@@ -91,8 +91,8 @@ def _ask_claude(question: str, host: str, port: int) -> None:
     messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
     for _step in range(5):
         response = client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=1024,
+            model="claude-haiku-5-5",
+            max_tokens=4096,
             tools=tool_defs,
             messages=messages,
         )
