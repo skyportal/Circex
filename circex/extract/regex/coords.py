@@ -17,6 +17,7 @@ import re
 import astropy.units as u
 from astropy.coordinates import SkyCoord
 
+from circex.extract.regex.context import in_spans, unrelated_spans
 from circex.schema import Span
 
 # Reusable RA / Dec value sub-patterns (shared by both pair regexes below).
@@ -182,10 +183,17 @@ def _pair_degrees(match: re.Match[str]) -> tuple[float, float] | None:
 def parse_coords_with_span(
     text: str,
 ) -> tuple[tuple[float, float], Span] | None:
-    """Same as parse_coords, but also return a Span covering the RA/Dec match."""
+    """Same as parse_coords, but also return a Span covering the RA/Dec match.
+
+    A pair inside a passage about a source the circular calls unrelated is
+    passed over for the next one: that position is not the transient's.
+    """
+    unrelated = unrelated_spans(text)
     match = None
     for pattern in (_PAIR_RE, _PAIR_COMBINED_RE):
         for candidate in pattern.finditer(text):
+            if in_spans(candidate.start(), unrelated):
+                continue
             if _describes_transient(text, candidate.start()):
                 match = candidate
                 break

@@ -16,6 +16,7 @@ import re
 from datetime import datetime
 from typing import Final
 
+from circex.extract.regex.context import unrelated_spans
 from circex.extract.timing import epoch_from_absolute, epoch_from_offset
 from circex.schema import MagSystem, PhotometryExt, Span
 
@@ -464,13 +465,15 @@ def _contaminant_ranges(text: str) -> list[tuple[int, int]]:
 
     Each runs from the contaminant phrase to the end of its sentence, so
     magnitudes attributed to that object are dropped from the transient's photometry.
+    A passage about a source the circular itself calls unrelated is one too:
+    GCN 46400 measures r = 24.18 for such a source beside its own r > 25.0.
     """
     ranges: list[tuple[int, int]] = []
     for m in _CONTAMINANT_RE.finditer(text):
         end_match = re.search(r"\.(?:\s|$)", text[m.start() :])
         end = m.start() + end_match.end() if end_match else len(text)
         ranges.append((m.start(), end))
-    return ranges
+    return ranges + unrelated_spans(text)
 
 
 def _in_ranges(pos: int, ranges: list[tuple[int, int]]) -> bool:
