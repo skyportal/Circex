@@ -520,3 +520,17 @@ def test_two_epochs_on_one_day_go_to_the_measurement_each_precedes() -> None:
     epochs = [r.obs_mjd for r in merged.photometry]
     assert epochs == [pytest.approx(61379.470), pytest.approx(61379.499)]
     assert all(r.obs_mjd_error is None for r in merged.photometry)
+
+
+def test_gcn_46458_rows_flattened_onto_t0_are_timed_from_the_vt_table() -> None:
+    # End to end with the real regex extractor: it reads the VT table and times
+    # each row at T0 plus its mid-time, and the model's rows, all stamped at T0,
+    # take those epochs. The report found these four points at one instant.
+    from circex.extract.regex import RegexExtractor
+
+    llm = _stub(46458, photometry=_vt_rows(_T0_MJD, _T0_MJD, _T0_MJD, _T0_MJD))
+    merged = HybridExtractor(RegexExtractor(), _Fixed(llm, "llm")).extract(
+        Circular(circular_id=46458, subject="GRB 261216B", body=_GCN_46458_BODY)
+    )
+    epochs = [r.obs_mjd for r in merged.photometry]
+    assert epochs == [pytest.approx(m, abs=1e-5) for m in (_MID_1, _MID_1, _MID_2, _MID_2)]
