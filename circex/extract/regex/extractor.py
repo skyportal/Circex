@@ -20,6 +20,7 @@ from circex.extract.regex.classification import (
 from circex.extract.regex.coords import (
     parse_coords_with_span,
     parse_ipn_error_box_with_span,
+    parse_position_error,
 )
 from circex.extract.regex.dates import parse_time_offsets_with_spans
 from circex.extract.regex.mag_table import (
@@ -159,7 +160,11 @@ class RegexExtractor(Extractor):
         coord_hit = parse_coords_with_span(body)
         if coord_hit is not None:
             (ra, dec), loc_span = coord_hit
-            localization = Localization(ra=ra, dec=dec)
+            # The stated error is what tells an error circle from a counterpart:
+            # without it a GBM position good to 15 degrees reads as a point.
+            localization = Localization(
+                ra=ra, dec=dec, ra_dec_error=parse_position_error(body, loc_span)
+            )
             provenance["localization"] = loc_span
         if localization is None:
             # IPN triangulation error box. A Konus/IPN-localized burst gets its
