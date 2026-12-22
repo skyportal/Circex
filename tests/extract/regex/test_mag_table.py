@@ -922,3 +922,141 @@ def test_uvot_rejects_three_numbers_that_are_not_a_time_window() -> None:
     """Tstart must precede Tstop, and the exposure must fit between them."""
     assert _uvot("v    619    219    394    16.60  0.07\n") == []
     assert _uvot("v    219    619    9999   16.60  0.07\n") == []
+
+
+# ---- SVOM/VT tables: one column per band, mid-times relative to T0 ----
+
+# GCN 46458, the plus-minus sign arriving as U+FFFD as it does in the archive.
+_VT_WIDE_TABLE = (
+    "| **date-obs (UTC)**  | **mid-time (t-T0)** | **exposure** | **VT_B mag(AB)** "
+    "| **VT_R mag(AB)** |\n"
+    "| ------------------- | ------------------- | ------------ | ---------------- "
+    "| ---------------- |\n"
+    "| 2026-12-16T11:02:39 | 9.73 min            | 6x70 s       | 19.46 \ufffd 0.10     "
+    "| 18.70 \ufffd 0.01     |\n"
+    "| 2026-12-16T11:09:39 | 16.73 min           | 6x70 s       | 20.03 \ufffd 0.20     "
+    "| 19.21 \ufffd 0.01     |\n"
+)
+_GCN_46458_T0 = (
+    "After the trigger by SVOM/ECLAIRs (sb26121602) at 2026-12-16T10:56:25 UTC(T0), "
+    "SVOM performed an automatic slew on the burst location.\n\n"
+)
+_T0_46458_MJD = 61390.455845  # 2026-12-16T10:56:25
+
+
+def _pipe(text: str, trigger_time=None):
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    return [row for row, _ in parse_pipe_table_with_spans(text, trigger_time)]
+
+
+def test_a_wide_table_gives_one_row_per_band_column() -> None:
+    rows = _pipe(_GCN_46458_T0 + _VT_WIDE_TABLE)
+    assert [(r.filter, r.mag, r.mag_error) for r in rows] == [
+        ("VT_B", 19.46, 0.10),
+        ("VT_R", 18.70, 0.01),
+        ("VT_B", 20.03, 0.20),
+        ("VT_R", 19.21, 0.01),
+    ]
+    assert all(r.mag_system == "AB" for r in rows)
+    assert [r.bandpass for r in rows] == ["svomvtb", "svomvtr", "svomvtb", "svomvtr"]
+
+
+def test_a_wide_table_is_timed_from_the_stated_trigger_plus_its_mid_times() -> None:
+    rows = _pipe(_GCN_46458_T0 + _VT_WIDE_TABLE)
+    expected = [_T0_46458_MJD + 9.73 / 1440] * 2 + [_T0_46458_MJD + 16.73 / 1440] * 2
+    assert [r.obs_mjd for r in rows] == [pytest.approx(m, abs=1e-6) for m in expected]
+
+
+def test_the_callers_trigger_time_comes_before_the_stated_one() -> None:
+    from datetime import datetime
+
+    t0 = datetime(2026, 12, 16, 10, 0, 0, tzinfo=UTC)
+    (first, *_) = _pipe(_GCN_46458_T0 + _VT_WIDE_TABLE, t0)
+    assert first.obs_mjd == pytest.approx(61390.416667 + 9.73 / 1440, abs=1e-6)
+
+
+def test_with_no_trigger_time_a_wide_table_falls_back_to_its_dates() -> None:
+    rows = _pipe(_VT_WIDE_TABLE)
+    assert [r.obs_time for r in rows] == ["2026-12-16T11:02:39Z"] * 2 + ["2026-12-16T11:09:39Z"] * 2
+
+
+def test_a_wide_table_reads_limits_and_a_dropped_minus_sign() -> None:
+    # A ">" cell is a limit; GCN 46338 types "+/0.01" for "+/-0.01".
+    text = (
+        "| **date-obs (UTC)**  | **mid-time - T0** | **exposure** | **VT_B mag(AB)** "
+        "| **VT_R mag(AB)** |\n"
+        "| ------------------- | ----------------- | ------------ | ---------------- "
+        "| ---------------- |\n"
+        "| 2026-11-22T22:52:16 | 5.93 min          | 1x70s        | > 20.1           "
+        "| 17.51 +/0.01     |\n"
+    )
+    vt_b, vt_r = _pipe(text)
+    assert (vt_b.filter, vt_b.mag, vt_b.limiting_mag, vt_b.is_detection) == (
+        "VT_B",
+        None,
+        20.1,
+        False,
+    )
+    assert (vt_r.filter, vt_r.mag, vt_r.mag_error) == ("VT_R", 17.51, 0.01)
+
+
+def test_a_long_vt_table_takes_its_offsets_unit_from_the_header() -> None:
+    # GCN 46470: seconds after T0, with T0 implied by the observation start.
+    text = (
+        "The observation began at 2026-12-16T11:01:29 UTC, 304 seconds after T0, in the "
+        "VT_B and VT_R channels simultaneously.\n\n"
+        "| mid time after T0 (s) | exposure time (s) | band | mag (AB)     |\n"
+        "| --------------------- | ----------------- | ---- | ------------ |\n"
+        "| 339                 | 70                | VT_B | 18.66+/-0.07 |\n"
+        "| 36462               | 33*70                | VT_B | 21.63+/-0.13 |\n"
+    )
+    rows = _pipe(text)
+    assert [r.obs_mjd for r in rows] == [
+        pytest.approx(_T0_46458_MJD + 339 / 86400, abs=1e-6),
+        pytest.approx(_T0_46458_MJD + 36462 / 86400, abs=1e-6),
+    ]
+
+
+def test_a_vt_table_writes_each_offsets_unit_in_its_cell() -> None:
+    # GCN 43203: seconds in one row, hours in another.
+    text = (
+        "The observation began at 2025-12-22T17:09:44 UTC, i.e. 238 seconds after T0.\n\n"
+        " mid-time   |  exposure time   | band | mag (AB)\n"
+        "------------|----------------- |-------------------\n"
+        "  263 sec   |  50 sec          | VT_B |  18.27+/-0.03\n"
+        "5.242 hour  |  100 sec\t       | VT_B |  19.28+/-0.04 \n"
+    )
+    t0 = 61031.715092593 - 238 / 86400  # 2025-12-22T17:05:46
+    rows = _pipe(text)
+    assert [r.obs_mjd for r in rows] == [
+        pytest.approx(t0 + 263 / 86400, abs=1e-6),
+        pytest.approx(t0 + 5.242 / 24, abs=1e-6),
+    ]
+
+
+def test_an_hours_column_is_resolved_against_an_implied_trigger_time() -> None:
+    # GCN 43819: "~11.14 hr after the trigger" dates T0; the table is in hours.
+    text = (
+        "Observations started at 2026-02-18T16:23:38 UTC, ~11.14 hr after the trigger.\n\n"
+        "| Mid_t - T0 (hr)| Exposure Time (s) | Band | Upper Limit (AB) |\n"
+        "|----------------|-------------------|------|------------------|\n"
+        "| 11.67          | 20x90              | i    |  20.7           |\n"
+        "| 12.23          | 20x90              | r    |  20.9           |\n"
+    )
+    start = 61089.683079  # 2026-02-18T16:23:38
+    rows = _pipe(text)
+    assert [r.obs_mjd for r in rows] == [
+        pytest.approx(start + (11.67 - 11.14) / 24, abs=1e-5),
+        pytest.approx(start + (12.23 - 11.14) / 24, abs=1e-5),
+    ]
+
+
+def test_a_mid_time_column_headed_in_ut_is_still_a_clock_time() -> None:
+    text = (
+        "| Band | Mid time (UT) | Magnitude |\n"
+        "| - | - | - |\n"
+        "| r | 2026 Sep 10.21 | 19.78 +/- 0.05 |\n"
+    )
+    (row,) = _pipe(text)
+    assert row.obs_mjd == pytest.approx(61293.21, abs=1e-6)

@@ -17,7 +17,7 @@ from datetime import datetime
 from typing import Final
 
 from circex.extract.regex.context import unrelated_spans
-from circex.extract.timing import epoch_from_absolute, epoch_from_offset
+from circex.extract.timing import epoch_from_absolute, epoch_from_offset, stated_trigger_time
 from circex.schema import MagSystem, PhotometryExt, Span
 
 # Filter classification.
@@ -852,9 +852,78 @@ def _classify_pipe_columns(cells: list[str]) -> dict[int, str]:
             roles[i] = "numeric_epoch"
         elif re.search(r"t0|tgrb|t-t|tmid", t) and re.search(r"h\b|hour|hr", t):
             roles[i] = "rel_hours"
+        elif re.search(r"mid[\s_.-]*time", t) and not re.search(r"date|\butc?\b", t):
+            # "mid-time (t-T0)", "mid time after T0 (s)": an offset from the
+            # trigger, with its unit in the header or in each cell. A mid-time
+            # headed in UT is a clock time and stays absolute.
+            roles[i] = "rel_mid"
         elif re.search(r"mid-?time|date|\but\b|utc", t):
             roles[i] = "abs_time"
     return roles
+
+
+# "(s)", "[min]", "(hr)": the unit a header gives a column of bare numbers.
+_HEADER_UNIT_RE = re.compile(
+    r"[(\[]\s*(s|secs?|seconds?|min|mins|minutes?|h|hrs?|hours?|d|days?)\s*[)\]]",
+    re.IGNORECASE,
+)
+# "9.73 min", "263 sec", "5.242 hour", or a bare number in a column whose
+# header names the unit.
+_OFFSET_CELL_RE = re.compile(
+    r"\s*(?P<value>\d+(?:\.\d+)?)\s*"
+    r"(?P<unit>s|secs?|seconds?|min|mins|minutes?|h|hrs?|hours?|d|days?)?\s*",
+    re.IGNORECASE,
+)
+
+
+def _header_unit(cell: str) -> str | None:
+    """The time unit a header cell states, as epoch_from_offset spells it."""
+    m = _HEADER_UNIT_RE.search(cell)
+    return m.group(1)[0].lower() if m else None
+
+
+def _offset_epoch(
+    cell: str, header_unit: str | None, trigger_time: datetime | None
+) -> tuple[float, str] | None:
+    """T0 plus the offset a relative time cell states, when T0 and a unit are known."""
+    m = _OFFSET_CELL_RE.fullmatch(cell)
+    if trigger_time is None or m is None:
+        return None
+    unit = m.group("unit")[0].lower() if m.group("unit") else header_unit
+    if unit is None:
+        return None
+    return epoch_from_offset(trigger_time, float(m.group("value")), unit)
+
+
+# "VT_B mag(AB)", "r-band mag", "Vmag": a column holding one band's magnitudes,
+# in a wide table that gives each band its own column instead of a filter
+# column. The band is whatever the header names before "mag".
+_BAND_MAG_HEADER_RE = re.compile(
+    r"(?P<band>[^\s*|]+?)[\s_-]*(?:band[\s_-]*)?mag(?:nitude)?s?\b(?P<rest>.*)",
+    re.IGNORECASE,
+)
+
+
+def _band_mag_columns(cells: list[str]) -> dict[int, tuple[str, MagSystem | None]]:
+    """Columns that each hold one band's magnitudes: index -> (filter, stated system)."""
+    columns: dict[int, tuple[str, MagSystem | None]] = {}
+    for i, cell in enumerate(cells):
+        m = _BAND_MAG_HEADER_RE.fullmatch(cell.strip().strip("*").strip())
+        if m is None:
+            continue
+        band = normalize_filter(m.group("band"))
+        if band not in _KNOWN_FILTERS:
+            continue
+        rest = m.group("rest")
+        system: MagSystem | None = (
+            "AB"
+            if re.search(r"\bAB\b", rest)
+            else "Vega"
+            if re.search(r"\bVega\b", rest, re.I)
+            else None
+        )
+        columns[i] = (band, system)
+    return columns
 
 
 # "+----+" / "+===+" frame lines of ASCII-boxed tables (no "|" in them), which
@@ -894,11 +963,75 @@ def _epoch_from_number(cell: str | None) -> tuple[float, str] | None:
     return epoch_from_absolute(f"{value:.6f}")
 
 
+def _pipe_row_epoch(
+    by: dict[str, str], trigger_time: datetime | None, rel_unit: str | None
+) -> tuple[float, str] | None:
+    """A pipe row's epoch from whichever time column it has.
+
+    A relative mid-time is the measurement's own epoch, where an absolute
+    column is as often the exposure's start, so it is tried first when T0 is
+    known. A mid-time column holding clock times is read as one.
+    """
+    if by.get("rel_mid"):
+        ep = _offset_epoch(by["rel_mid"], rel_unit, trigger_time)
+        if ep is not None:
+            return ep
+    for role in ("abs_time", "rel_mid"):
+        if by.get(role) and (ep := epoch_from_absolute(by[role])) is not None:
+            return ep
+    if by.get("numeric_epoch") and (ep := _epoch_from_number(by["numeric_epoch"])) is not None:
+        return ep
+    if by.get("rel_hours") and trigger_time is not None:
+        num = re.search(r"[-+]?\d+(?:\.\d+)?", by["rel_hours"])
+        if num:
+            return epoch_from_offset(trigger_time, float(num.group()), "h")
+    return None
+
+
+def _parse_wide_row(
+    cells: list[str],
+    roles: dict[int, str],
+    bands: dict[int, tuple[str, MagSystem | None]],
+    trigger_time: datetime | None,
+    rel_unit: str | None,
+) -> list[PhotometryExt]:
+    """One row per band column of a wide table line, all at the line's epoch."""
+    by = {role: cells[idx] for idx, role in roles.items() if idx < len(cells)}
+    epoch = _pipe_row_epoch(by, trigger_time, rel_unit)
+    rows: list[PhotometryExt] = []
+    for idx, (band, system) in bands.items():
+        if idx >= len(cells):
+            continue
+        # Some circulars arrive with the plus-minus sign lost to U+FFFD, and
+        # some type it "+/" with the minus dropped ("17.51 +/0.01").
+        cell = re.sub(r"\+/(?![-\u2212])", "\u00b1", cells[idx].replace("\ufffd", "\u00b1"))
+        parsed = _parse_mag_cell(cell)
+        if parsed is None:
+            continue
+        mag, err, limit = parsed
+        if any(v is not None and not _plausible_mag(band, v) for v in (mag, limit)):
+            continue
+        rows.append(
+            PhotometryExt(
+                filter=band,
+                mag=mag,
+                mag_error=err,
+                limiting_mag=limit,
+                mag_system=system or infer_mag_system(band),
+                bandpass=infer_bandpass(band),
+                obs_mjd=epoch[0] if epoch else None,
+                obs_time=epoch[1] if epoch else None,
+            )
+        )
+    return rows
+
+
 def _parse_pipe_row(
     cells: list[str],
     roles: dict[int, str],
     trigger_time: datetime | None,
     prose_filter: str | None = None,
+    rel_unit: str | None = None,
 ) -> PhotometryExt | None:
     by = {role: cells[idx] for idx, role in roles.items() if idx < len(cells)}
     m = _PIPE_MAG_RE.search(by.get("mag", ""))
@@ -961,19 +1094,8 @@ def _parse_pipe_row(
     for value in (mag, limit):
         if value is not None and not _plausible_mag(base, value):
             return None
-    obs_mjd = obs_time = None
-    if by.get("abs_time") and (ep := epoch_from_absolute(by["abs_time"])) is not None:
-        obs_mjd, obs_time = ep
-    if (
-        obs_mjd is None
-        and by.get("numeric_epoch")
-        and (ep := _epoch_from_number(by["numeric_epoch"])) is not None
-    ):
-        obs_mjd, obs_time = ep
-    if obs_mjd is None and by.get("rel_hours") and trigger_time is not None:
-        num = re.search(r"[-+]?\d+(?:\.\d+)?", by["rel_hours"])
-        if num and (ep := epoch_from_offset(trigger_time, float(num.group()), "h")) is not None:
-            obs_mjd, obs_time = ep
+    ep = _pipe_row_epoch(by, trigger_time, rel_unit)
+    obs_mjd, obs_time = ep if ep is not None else (None, None)
     return PhotometryExt(
         filter=base,
         mag=mag,
@@ -993,8 +1115,22 @@ def _parse_pipe_row(
 def parse_pipe_table_with_spans(
     text: str, trigger_time: datetime | None = None
 ) -> list[tuple[PhotometryExt, Span]]:
-    """Parse pipe-delimited magnitude tables. Per-row Spans; relative times use T0."""
+    """Parse pipe-delimited magnitude tables. Per-row Spans; relative times use T0.
+
+    T0 is the caller's trigger time, else the one the circular itself states,
+    which is how a feed that is never handed a trigger time can still place a
+    table of offsets. A wide table, one magnitude column per band, gives one
+    row per band column of each line.
+    """
     rows: list[tuple[PhotometryExt, Span]] = []
+    t0: list[datetime | None] = []
+
+    def trigger() -> datetime | None:
+        # Read from the prose only when a table needs it.
+        if not t0:
+            t0.append(trigger_time if trigger_time is not None else stated_trigger_time(text))
+        return t0[0]
+
     # A candidate table names no band per row; the circular states one in prose.
     prose_filter = _context_filter(text, len(text), window=len(text))
     lines = text.splitlines(keepends=True)
@@ -1006,12 +1142,17 @@ def parse_pipe_table_with_spans(
         if "|" not in lines[i]:
             i += 1
             continue
-        roles = _classify_pipe_columns(_pipe_cells(lines[i]))
+        header = _pipe_cells(lines[i])
+        roles = _classify_pipe_columns(header)
         # Header needs a mag or limit column plus at least one more recognized column
         # (filter / time) — guards against a stray prose line with a "|".
         if not {"mag", "limit"} & set(roles.values()) or len(roles) < 2:
             i += 1
             continue
+        bands = {} if "filter" in roles.values() else _band_mag_columns(header)
+        rel_unit = next((_header_unit(header[k]) for k, r in roles.items() if r == "rel_mid"), None)
+        relative = bool({"rel_mid", "rel_hours"} & set(roles.values()))
+        t_ref = trigger() if relative else trigger_time
         j = i + 1
         while j < len(lines):
             if not lines[j].strip():
@@ -1031,17 +1172,14 @@ def parse_pipe_table_with_spans(
                 continue
             cells = _pipe_cells(lines[j])
             if not _is_separator_row(cells):
-                row = _parse_pipe_row(cells, roles, trigger_time, prose_filter)
-                if row is not None:
-                    row_text = lines[j].rstrip("\r\n")
-                    rows.append(
-                        (
-                            row,
-                            Span(
-                                start=offsets[j], end=offsets[j] + len(row_text), snippet=row_text
-                            ),
-                        )
-                    )
+                if bands:
+                    parsed = _parse_wide_row(cells, roles, bands, t_ref, rel_unit)
+                else:
+                    one = _parse_pipe_row(cells, roles, t_ref, prose_filter, rel_unit)
+                    parsed = [one] if one is not None else []
+                row_text = lines[j].rstrip("\r\n")
+                span = Span(start=offsets[j], end=offsets[j] + len(row_text), snippet=row_text)
+                rows.extend((row, span) for row in parsed)
             j += 1
         i = max(j, i + 1)
     return rows
