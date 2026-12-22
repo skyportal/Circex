@@ -1,14 +1,20 @@
-"""Aggregate an event's circulars into ONE SkyPortal source.
+"""Aggregate an event's circulars into SkyPortal sources.
 
 The single-circular path (`circex post`) posts one bulletin at a time. A real
 transient is described across many circulars — a discovery circular carries the
 position, follow-ups carry the light curve. `aggregate_event` fuses them:
 
+  - one identity for the event, whichever of its names ("EP261216a",
+    "GRB 261216B") a circular uses, and none of the events a circular merely
+    cites (a gathered circular about another event is left out),
+  - a source of its own for each counterpart candidate the circulars follow,
+    carrying the candidate's photometry, position and redshift rather than
+    lending them to the trigger,
   - position preferring the refined optical-counterpart circular over a coarse
     gamma-ray trigger box (which can be degrees off),
   - photometry unioned across every circular (each point keeps its own source
-    circular id in altdata),
-  - deduped so a re-run or an overlapping report doesn't double-post,
+    circular id in altdata), deduped so a re-run or an overlapping report doesn't
+    double-post,
   - a single redshift if any circular states a valid one.
 
 `gather_by_xref` discovers an event's circulars from a seed by walking the GCN
@@ -18,14 +24,35 @@ cross-reference graph the extractor already recovers — no event-search API nee
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, MutableMapping
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
-from circex.bot.skyportal_map import SkyPortalActions, SourceUpsert, to_actions
+import structlog
+
+from circex.bot.designations import (
+    alias_priority,
+    designation_year,
+    designations_of_names,
+    find_designations,
+    is_tns,
+    kind,
+)
+from circex.bot.skyportal_map import (
+    MAX_SOURCE_POSITION_ERROR_DEG,
+    PhotometryPoint,
+    SkyPortalActions,
+    SourceUpsert,
+    position_error_deg,
+    record_actions,
+    rekey_actions,
+)
 from circex.extract.protocol import Circular, Extractor
 from circex.extract.regex.regex_events import extract_gcn_xrefs_with_positions
-from circex.schema import Event
+from circex.schema import CircularExtraction, Span
+
+log = structlog.get_logger(__name__)
 
 # Prefer a refined optical-counterpart position over a coarse gamma-ray trigger box.
 # Both kinds of circular carry coordinates, but the trigger box can be degrees off
@@ -42,6 +69,8 @@ _COARSE_POSITION_CUES = re.compile(
     re.IGNORECASE,
 )
 
+_PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
+
 
 def gather_by_xref(
     seed_id: int,
@@ -53,6 +82,7 @@ def gather_by_xref(
     `fetch(circular_id)` returns a record ({circularId, subject, body, eventId})
     or None (404). `max_hops` bounds the walk: 1 = the seed plus everything it
     cites (usually the whole flurry). Records are returned in discovery order.
+    A citation is not always the same event; `aggregate_event` sorts that out.
     """
     seen: dict[int, dict[str, Any]] = {}
     frontier = [seed_id]
@@ -115,6 +145,321 @@ def _redshift_rank(redshift: Any) -> tuple[int, int]:
     )
 
 
+# ---- identity --------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Described:
+    """One gathered circular and the designations it is about."""
+
+    index: int
+    record: dict[str, Any]
+    extraction: CircularExtraction
+    # Trigger designations the circular states for itself.
+    events: frozenset[str]
+    # Counterpart designations it states for itself (eventId/subject), or, when
+    # those name none, the ones its extraction names (a candidate table).
+    opticals: tuple[str, ...]
+
+    @property
+    def circular_id(self) -> int:
+        return self.extraction.circular_id
+
+    @property
+    def body(self) -> str:
+        return str(self.record.get("body") or "")
+
+
+def _stated_designations(record: dict[str, Any]) -> list[str]:
+    """What a circular says it is about: its GCN eventId and its subject line.
+
+    The body is left out on purpose. It cites other events ("fainter than
+    GRB 221009A (GCN 32632)"), and a citation is not an identity.
+    """
+    event_id = str(record.get("eventId") or "").strip()
+    out = designations_of_names([event_id]) if event_id else []
+    for designation in find_designations(str(record.get("subject") or "")):
+        if designation not in out:
+            out.append(designation)
+    return out
+
+
+def _extraction_designations(extraction: CircularExtraction) -> list[str]:
+    name = extraction.event.event_name if extraction.event is not None else None
+    if not name:
+        return []
+    return designations_of_names(name if isinstance(name, list) else [name])
+
+
+def _describe(index: int, record: dict[str, Any], extraction: CircularExtraction) -> _Described:
+    stated = _stated_designations(record)
+    extracted = _extraction_designations(extraction)
+    events = [d for d in stated if kind(d) == "event"]
+    opticals = [d for d in stated if kind(d) == "optical"]
+    if not stated:
+        # Nothing stated: fall back to the extractor's event names. Only the
+        # first trigger among them counts, because an extractor reading the body
+        # lists every event it mentions, citations included, in order of
+        # appearance, and the circular's own event comes first.
+        events = [d for d in extracted if kind(d) == "event"][:1]
+    if not opticals:
+        opticals = [d for d in extracted if kind(d) == "optical"]
+    return _Described(index, record, extraction, frozenset(events), tuple(opticals))
+
+
+def _optical_aliases(described: Iterable[_Described]) -> dict[str, str]:
+    """Survey name -> TNS name, wherever the circulars pair the two.
+
+    A candidate row names one object under several designations, and so does a
+    designation list holding one TNS name beside survey names ("ZTF26accqpcr",
+    "AT2026ahvn" from one candidate table). Mapping them to the TNS name makes
+    them count once.
+    """
+    aliases: dict[str, str] = {}
+
+    def pair(names: Iterable[str]) -> None:
+        names = list(names)
+        tns = {n for n in names if is_tns(n)}
+        if len(tns) != 1:
+            return
+        target = next(iter(tns))
+        for name in names:
+            if name != target:
+                aliases.setdefault(name, target)
+
+    for item in described:
+        pair(item.opticals)
+        for row in item.extraction.photometry:
+            pair(designations_of_names([n for n in [row.object_name, *row.object_aliases] if n]))
+    return aliases
+
+
+def _paragraph_at(body: str, offset: int) -> str:
+    """The blank-line-delimited paragraph of `body` containing `offset`."""
+    start = 0
+    for match in _PARAGRAPH_BREAK.finditer(body):
+        if match.start() >= offset:
+            return body[start : match.start()]
+        start = match.end()
+    return body[start:]
+
+
+@dataclass(frozen=True)
+class _Identity:
+    """Who the gathered circulars are about."""
+
+    event_id: str | None
+    aliases: tuple[str, ...]  # event_id first, then in alias_priority order
+    # The event is itself an optical transient (no trigger named): it has no
+    # candidates, everything the circulars report is the transient's.
+    orphan: bool
+    optical_alias: dict[str, str]
+    event_year: int | None
+
+    def obj(self, designation: str) -> str:
+        """An optical designation as the object it names (its TNS name if known)."""
+        return self.optical_alias.get(designation, designation)
+
+    def contemporaneous(self, designation: str) -> bool:
+        """Whether a counterpart designation dates from around the event.
+
+        A candidate is discovered around its trigger, so a TNS name from another
+        decade ("SN 1998bw", "SN 2016hgs") in a circular is a comparison, not a
+        candidate.
+        """
+        year = designation_year(designation)
+        return self.event_year is None or year is None or abs(year - self.event_year) <= 1
+
+    def objects(self, designations: Iterable[str]) -> set[str]:
+        return {self.obj(d) for d in designations if self.contemporaneous(d)}
+
+    def one_object(self, designations: Iterable[str]) -> str | None:
+        """The single counterpart a designation list names, or None.
+
+        A TNS name with survey names beside it is one object (the survey names
+        are its aliases); two TNS names are two objects.
+        """
+        objects = self.objects(designations)
+        tns = {o for o in objects if is_tns(o)}
+        if len(tns) == 1:
+            return next(iter(tns))
+        if not tns and len(objects) == 1:
+            return next(iter(objects))
+        return None
+
+    def tns_objects_in(self, text: str) -> set[str]:
+        return {o for o in self.objects(find_designations(text)) if is_tns(o)}
+
+
+def _override_id(event_name: str | list[str]) -> str | None:
+    """The caller's chosen name as a source id; an optical name wins, as in to_actions."""
+    names = designations_of_names(event_name if isinstance(event_name, list) else [event_name])
+    optical = [n for n in names if is_tns(n)]
+    chosen = optical or names
+    return chosen[0] if chosen else None
+
+
+def _identify(
+    described: list[_Described], event_name: str | list[str] | None
+) -> tuple[_Identity, set[int], list[tuple[int, list[str]]]]:
+    """Name the event and decide which gathered circulars are about it.
+
+    The seed (the first circular that names anything; the one the walk started
+    from) fixes the event. Its trigger designations grow through every gathered
+    circular that names one of them alongside another ("EP261216a/GRB 261216B"),
+    so the event has all its names whichever one a circular uses. A circular
+    naming only other triggers is about another event: it was cited, perhaps for
+    comparison, and is left out.
+
+    Returns the identity, the indices kept, and (circular id, designations) for
+    each circular left out.
+    """
+    optical_alias = _optical_aliases(described)
+    seed = next((d for d in described if d.events or d.opticals), described[0])
+
+    aliases: set[str] = set()
+    orphan = False
+    if seed.events:
+        aliases = set(seed.events)
+        grown = True
+        while grown:
+            grown = False
+            for item in described:
+                if item.events & aliases and not item.events <= aliases:
+                    aliases |= item.events
+                    grown = True
+    elif seed.opticals:
+        # No trigger: an optical transient in its own right.
+        orphan = True
+        tns = [optical_alias.get(d, d) for d in seed.opticals if is_tns(optical_alias.get(d, d))]
+        target = tns[0] if tns else seed.opticals[0]
+        aliases = {target} | {d for d, t in optical_alias.items() if t == target}
+
+    ordered = sorted(aliases, key=alias_priority)
+    event_id = ordered[0] if ordered else None
+    if event_name is not None and (override := _override_id(event_name)) is not None:
+        event_id = override
+        names = event_name if isinstance(event_name, list) else [event_name]
+        aliases |= set(designations_of_names(names))
+        ordered = [override, *(a for a in sorted(aliases, key=alias_priority) if a != override)]
+
+    identity = _Identity(
+        event_id=event_id,
+        aliases=tuple(ordered),
+        orphan=orphan,
+        optical_alias=optical_alias,
+        event_year=designation_year(event_id) if event_id is not None else None,
+    )
+
+    kept: set[int] = set()
+    dropped: list[tuple[int, list[str]]] = []
+    if not aliases:
+        # Nothing names the event; nothing can be told apart either.
+        return identity, {d.index for d in described}, dropped
+
+    if orphan:
+        target = identity.aliases[0]
+        for item in described:
+            names_it = target in {identity.obj(d) for d in item.opticals}
+            if item is seed or names_it or not (item.events or item.opticals):
+                kept.add(item.index)
+            else:
+                dropped.append((item.circular_id, sorted(item.events | set(item.opticals))))
+        return identity, kept, dropped
+
+    # Triggers first; a circular naming only counterparts is kept when one of
+    # them is tied to this event by a circular that names both.
+    linked: set[str] = set()
+    pending: list[_Described] = []
+    for item in described:
+        if item is seed or item.events & aliases:
+            kept.add(item.index)
+            linked |= {identity.obj(d) for d in item.opticals}
+            linked |= {
+                identity.obj(d)
+                for row in item.extraction.photometry
+                for d in designations_of_names([row.object_name] if row.object_name else [])
+            }
+        elif item.events:
+            dropped.append((item.circular_id, sorted(item.events)))
+        elif not item.opticals:
+            kept.add(item.index)
+        else:
+            pending.append(item)
+    for item in pending:
+        if {identity.obj(d) for d in item.opticals} & linked:
+            kept.add(item.index)
+        else:
+            dropped.append((item.circular_id, sorted(item.opticals)))
+    return identity, kept, dropped
+
+
+# ---- attribution -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Attribution:
+    """Which object a kept circular's measurements belong to."""
+
+    # The single candidate the circular is about, or None for the event itself.
+    about: str | None
+    # It reports several candidates without being about one of them; whatever
+    # it does not tie to one of them by paragraph belongs to none.
+    multi: bool
+
+
+def _attribute(item: _Described, identity: _Identity) -> _Attribution:
+    if identity.orphan:
+        return _Attribution(about=None, multi=False)
+    about = identity.one_object(item.opticals)
+    if about is not None and about != identity.event_id:
+        return _Attribution(about=about, multi=False)
+    return _Attribution(about=None, multi=len(identity.tns_objects_in(item.body)) >= 2)
+
+
+def _paragraph_object(item: _Described, identity: _Identity, span: Span | None) -> str | None:
+    """The one candidate named in the paragraph a value was read from, if exactly one."""
+    if span is None:
+        return None
+    named = identity.tns_objects_in(_paragraph_at(item.body, span.start))
+    return next(iter(named)) if len(named) == 1 else None
+
+
+@dataclass(frozen=True)
+class _Position:
+    precise: bool  # no stated error, or one within MAX_SOURCE_POSITION_ERROR_DEG
+    score: int
+    order: int  # -index: earlier circulars win ties
+    ra: float
+    dec: float
+    error: float | None
+
+    @property
+    def key(self) -> tuple[bool, int, int]:
+        return (self.precise, self.score, self.order)
+
+    @property
+    def refined(self) -> bool:
+        return (self.error is not None and self.precise) or (self.error is None and self.score > 0)
+
+
+def _position(
+    item: _Described, ra: float | None, dec: float | None, error: float | None
+) -> _Position | None:
+    if ra is None or dec is None:
+        return None
+    precise = error is None or error <= MAX_SOURCE_POSITION_ERROR_DEG
+    return _Position(precise, _position_score(item.record), -item.index, ra, dec, error)
+
+
+def _unique(items: Iterable[str]) -> list[str]:
+    out: list[str] = []
+    for item in items:
+        if item not in out:
+            out.append(item)
+    return out
+
+
 def aggregate_event(
     records: Iterable[dict[str, Any]],
     extractor: Extractor,
@@ -126,102 +471,240 @@ def aggregate_event(
     group_ids: list[int] | None = None,
     event_name: str | list[str] | None = None,
 ) -> SkyPortalActions:
-    """Fuse an event's circulars into one source + a deduped, attributed light curve."""
+    """Fuse an event's circulars into its source, its candidates' sources, and a
+    deduped, attributed light curve for each."""
     group_ids = group_ids or []
     records = list(records)
+    if not records:
+        return SkyPortalActions(
+            source=None, photometry=[], redshift=None, comments=[], skipped_rows=0
+        )
     extractions = [extractor.extract(_record_to_circular(r, trigger_time)) for r in records]
-
-    # Position: prefer the refined optical-counterpart position over a coarse
-    # trigger box. Rank localization-bearing circulars by text cues; ties keep
-    # discovery order. Falls back to the first localization when none score.
-    candidates = [
-        (_position_score(rec), -i, ext.localization)
+    described = [
+        _describe(i, rec, ext)
         for i, (rec, ext) in enumerate(zip(records, extractions, strict=True))
-        if ext.localization is not None
     ]
-    localization = max(candidates, key=lambda c: (c[0], c[1]))[2] if candidates else None
-    # Event name: caller override, else the first one any circular names.
-    name = event_name
-    if name is None:
-        name = next(
-            (e.event.event_name for e in extractions if e.event and e.event.event_name), None
+    identity, kept_indices, dropped_records = _identify(described, event_name)
+    kept = [d for d in described if d.index in kept_indices]
+    event_id = identity.event_id
+
+    comments: list[str] = []
+    if dropped_records:
+        log.info(
+            "aggregate_records_dropped",
+            event_id=event_id,
+            dropped=[f"GCN {cid} ({', '.join(names)})" for cid, names in dropped_records],
+        )
+        listed = "; ".join(f"GCN {cid} ({', '.join(names)})" for cid, names in dropped_records)
+        comments.append(
+            f"{len(dropped_records)} gathered circular(s) about other objects left out: {listed}."
         )
 
-    photometry: list[Any] = []
-    comments: list[str] = []
-    skipped = 0
+    # A circular retracting the trigger retracts the whole event, not just its
+    # own rows: the rest were reported in response to what it withdraws. Without
+    # this the retraction re-posts what it takes back, and the circulars it
+    # gathered would still found a source for an event that never happened.
+    retracted = [d.circular_id for d in kept if d.extraction.retraction]
+
+    photometry: list[PhotometryPoint] = []
     skipped_reasons: list[str] = []
-    redshift: tuple[float, float | None] | None = None
-    redshifts: list[tuple[tuple[int, int], tuple[float, float | None]]] = []
-    source: SourceUpsert | None = None
-    event = Event(event_name=name) if name is not None else None
+    event_positions: list[_Position] = []
+    candidate_order: list[str] = []
+    candidate_positions: dict[str, list[_Position]] = {}
+    event_redshifts: list[tuple[tuple[int, int], tuple[float, float | None]]] = []
+    candidate_redshifts: dict[str, list[tuple[tuple[int, int], tuple[float, float | None]]]] = {}
 
-    # A circular retracting the counterpart retracts the whole event's
-    # photometry, not just its own: the rows were reported by the circular it
-    # withdraws. Without this the retraction re-posts what it takes back.
-    retracted = any(e.retraction for e in extractions)
+    def note_candidate(cid: str) -> None:
+        if cid != event_id and cid not in candidate_order:
+            candidate_order.append(cid)
 
-    for extraction in extractions:
-        if event is not None:
-            extraction.event = event
-        extraction.localization = localization
-        actions = to_actions(
-            extraction,
+    for item in kept:
+        extraction = item.extraction
+        attribution = _attribute(item, identity)
+        loc = extraction.localization
+        error = position_error_deg(extraction)
+        view = extraction
+        target = attribution.about or (None if attribution.multi else event_id)
+        loc_owner: str | None = attribution.about
+        z_owner: str | None = attribution.about
+        unattributed = 0
+        if attribution.multi:
+            # Tie what can be tied to one candidate by the paragraph it was
+            # read from; the rest belongs to no object in particular. Works on a
+            # copy: the extraction stays as the circular reported it.
+            rows = []
+            for idx, row in enumerate(extraction.photometry):
+                cid = None
+                if row.object_name is None:
+                    span = extraction.provenance.get(f"photometry[{idx}]")
+                    cid = _paragraph_object(item, identity, span)
+                    unattributed += cid is None
+                rows.append(row.model_copy(update={"object_name": cid}) if cid else row)
+            view = extraction.model_copy(update={"photometry": rows})
+            loc_owner = _paragraph_object(item, identity, extraction.provenance.get("localization"))
+            z_owner = _paragraph_object(item, identity, extraction.provenance.get("redshift"))
+        if attribution.about is not None:
+            note_candidate(attribution.about)
+
+        part = record_actions(
+            view,
+            target,
             instrument_map=instrument_map,
             bandpass_instrument_map=bandpass_instrument_map,
             default_instrument_id=default_instrument_id,
             group_ids=group_ids,
         )
-        # The source is defined by the event name + the aggregated position, NOT
-        # by whether any photometry row survives — a named counterpart with a
-        # position (but skipped/absent photometry) is still a source. Reuse
-        # to_actions' source, which already guards the positionless case.
-        if source is None and actions.source is not None:
-            source = actions.source
-        if not retracted:
-            photometry.extend(actions.photometry)
-        comments.extend(actions.comments)
-        skipped += actions.skipped_rows
-        skipped_reasons.extend(actions.skipped_reasons)
-        if actions.redshift is not None:
-            redshifts.append((_redshift_rank(extraction.redshift), actions.redshift))
+        for point in part.photometry:
+            oid = identity.obj(point.obj_id) if kind(point.obj_id) == "optical" else point.obj_id
+            if kind(oid) == "optical":
+                note_candidate(oid)
+            photometry.append(point if oid == point.obj_id else replace(point, obj_id=oid))
+        for candidate in part.candidate_sources:
+            cid = identity.obj(candidate.id)
+            note_candidate(cid)
+            pos = _position(item, candidate.ra, candidate.dec, None)
+            if pos is not None:
+                candidate_positions.setdefault(cid, []).append(pos)
+        skipped_reasons.extend(part.skipped_reasons)
+
+        prefix = f"{attribution.about}: " if attribution.about is not None else ""
+        comments.extend(prefix + c for c in part.comments)
+        if attribution.multi and unattributed:
+            comments.append(
+                f"GCN {item.circular_id} reports several candidates; {unattributed} "
+                f"photometry row(s) naming none of them were not posted."
+            )
+
+        if loc is not None:
+            pos = _position(item, loc.ra, loc.dec, error)
+            if pos is not None and loc_owner is not None:
+                if pos.precise:
+                    note_candidate(loc_owner)
+                    candidate_positions.setdefault(loc_owner, []).append(pos)
+            elif pos is not None and not attribution.multi:
+                event_positions.append(pos)
+
+        if part.redshift is not None:
+            rank = _redshift_rank(extraction.redshift)
+            if z_owner is not None and z_owner != event_id:
+                note_candidate(z_owner)
+                candidate_redshifts.setdefault(z_owner, []).append((rank, part.redshift))
+            elif not attribution.multi:
+                event_redshifts.append((rank, part.redshift))
+
+    # ---- the event's own source ----
+    source: SourceUpsert | None = None
+    if retracted:
+        comments.append(
+            "A circular withdraws this counterpart "
+            f"({', '.join(f'GCN {c}' for c in retracted)}); no source created and "
+            "no photometry posted."
+        )
+    elif event_positions:
+        best = max(event_positions, key=lambda p: p.key)
+        if best.error is not None and not best.precise:
+            # A region, not a counterpart; it still localizes the event.
+            comments.append(
+                f"Position is an error region ({best.error:.3f} deg), not a counterpart; "
+                f"no source created."
+            )
+        elif event_id is not None:
+            source = SourceUpsert(
+                id=event_id, ra=best.ra, dec=best.dec, group_ids=group_ids, refined=best.refined
+            )
+    elif event_id is not None:
+        comments.append(
+            f"Source {event_id} not created: none of the gathered circulars gives "
+            f"the event's own RA/Dec."
+        )
+
+    # ---- one source per candidate with a position of its own ----
+    candidates: list[SourceUpsert] = []
+    for cid in [] if retracted else candidate_order:
+        options = candidate_positions.get(cid)
+        if not options:
+            comments.append(f"Candidate {cid} not created: no position in the gathered circulars.")
+            continue
+        best = max(options, key=lambda p: p.key)
+        candidates.append(
+            SourceUpsert(
+                id=cid, ra=best.ra, dec=best.dec, group_ids=group_ids, refined=best.refined
+            )
+        )
 
     # A later circular routinely improves on the discovery circular's guess, so
     # take the best redshift rather than the first. `max` is stable, so equally
     # good ones keep the order the circulars arrived in.
-    if redshifts:
-        redshift = max(redshifts, key=lambda candidate: candidate[0])[1]
+    redshift = None
+    if event_redshifts and not retracted:
+        redshift = max(event_redshifts, key=lambda candidate: candidate[0])[1]
+    candidate_z = tuple(
+        (cid, *max(options, key=lambda candidate: candidate[0])[1])
+        for cid, options in candidate_redshifts.items()
+        if not retracted
+    )
 
     # Dedup photometry (idempotent re-runs; overlapping reports).
     seen: set[tuple[Any, ...]] = set()
-    deduped = []
-    for point in photometry:
+    deduped: list[PhotometryPoint] = []
+    for point in [] if retracted else photometry:
         key = _dedup_key(point)
         if key not in seen:
             seen.add(key)
             deduped.append(point)
 
-    # Unique comments, order preserved.
-    seen_c: set[str] = set()
-    uniq_comments: list[str] = []
-    for comment in comments:
-        if comment not in seen_c:
-            seen_c.add(comment)
-            uniq_comments.append(comment)
-
-    if retracted:
-        withdrawn = [e.circular_id for e in extractions if e.retraction]
-        uniq_comments.append(
-            "A circular withdraws this counterpart "
-            f"({', '.join(f'GCN {c}' for c in withdrawn)}); no photometry posted."
-        )
-
     return SkyPortalActions(
         source=source,
         photometry=deduped,
         redshift=redshift,
-        comments=uniq_comments,
-        skipped_rows=skipped,
+        comments=_unique(comments),
+        skipped_rows=len(skipped_reasons),
         skipped_reasons=tuple(skipped_reasons),
-        extractions=tuple(extractions),
+        candidate_sources=tuple(candidates),
+        source_aliases=identity.aliases,
+        candidate_redshifts=candidate_z,
+        extractions=tuple(d.extraction for d in kept),
     )
+
+
+# ---- the consumer's view across circulars ----------------------------------
+
+
+def resolve_aliases(
+    actions: SkyPortalActions,
+    *,
+    known: Mapping[str, str] | None = None,
+    exists: Callable[[str], bool] | None = None,
+) -> SkyPortalActions:
+    """Write the event under whichever of its ids already exists.
+
+    One circular names an event "GRB 261221A / EP261221a" while the ones before
+    it said only "EP261221a"; the canonical id for the first is the GRB name,
+    but the source is already EP261221a. Posting under the GRB name would split
+    the event in two. `known` maps each id posted earlier in the run to the id
+    it was posted under; `exists(obj_id)` asks SkyPortal. The first alias in
+    priority order that either knows of wins; with none, nothing changes.
+    """
+    aliases = list(actions.source_aliases)
+    if not aliases:
+        return actions
+    known = known or {}
+    pool = set(aliases) | {known[a] for a in aliases if a in known}
+    if len(pool) < 2:
+        return actions
+    posted = set(known.values())
+    for alias in sorted(pool, key=alias_priority):
+        if alias in posted or (exists is not None and exists(alias)):
+            if alias == aliases[0]:
+                return actions
+            log.info("source_alias_resolved", canonical=aliases[0], existing=alias)
+            return rekey_actions(actions, alias)
+    return actions
+
+
+def remember_aliases(known: MutableMapping[str, str], actions: SkyPortalActions) -> None:
+    """Record that the event's source was posted, under which id, for every alias."""
+    if actions.source is None:
+        return
+    for alias in (actions.source.id, *actions.source_aliases):
+        known.setdefault(alias, actions.source.id)

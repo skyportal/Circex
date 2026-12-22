@@ -1,0 +1,332 @@
+"""Tests for the event aggregate's identity and candidate rules (circex/bot/aggregate.py).
+
+Each rule is exercised with a stub extractor so the test states exactly what
+the extraction says; tests/bot/test_fritz_regressions.py replays the real
+circulars these rules were written for.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from circex.bot import aggregate_event
+from circex.extract.protocol import Circular
+from circex.schema import (
+    CircularExtraction,
+    Event,
+    ExtractionMeta,
+    Localization,
+    PhotometryExt,
+    Redshift,
+    Span,
+)
+
+
+def _rec(cid: int, subject: str, event_id: str | None = None, body: str = "") -> dict[str, Any]:
+    return {"circularId": cid, "eventId": event_id, "subject": subject, "body": body}
+
+
+def _row(mag: float, mjd: float = 61380.0, **extra: Any) -> PhotometryExt:
+    return PhotometryExt(filter="r", bandpass="sdssr", mag=mag, mag_error=0.1, obs_mjd=mjd, **extra)
+
+
+class _Stub:
+    """Returns the extraction given for each circular id (empty otherwise)."""
+
+    extractor_id = "stub"
+
+    def __init__(self, **by_id: dict[str, Any]) -> None:
+        self._by_id = {int(k.lstrip("c")): v for k, v in by_id.items()}
+
+    def extract(self, circular: Circular) -> CircularExtraction:
+        fields = self._by_id.get(circular.circular_id, {})
+        return CircularExtraction(
+            circular_id=circular.circular_id,
+            extraction_meta=ExtractionMeta(extractor="stub"),
+            **fields,
+        )
+
+
+def _loc(ra: float, dec: float, error: float | None = None) -> Localization:
+    return Localization(ra=ra, dec=dec, ra_dec_error=error)
+
+
+# ---- B2: one identity, whichever name a circular uses -----------------------
+
+
+def test_aliases_grow_through_circulars_naming_two_designations() -> None:
+    records = [
+        _rec(1, "EP261216a: MASTER observations", "EP261216a"),
+        _rec(2, "EP261216a/GRB 261216B: Einstein Probe detection", "EP261216a"),
+        _rec(3, "GRB 261216B / sb26121605: SVOM/VT", "GRB 261216B"),
+    ]
+    actions = aggregate_event(records, _Stub(c1={"localization": _loc(10.0, 20.0)}))
+    assert actions.source_aliases == ("GRB261216B", "EP261216a", "sb26121605")
+    assert actions.source is not None and actions.source.id == "GRB261216B"
+
+
+def test_the_canonical_id_does_not_depend_on_the_seed() -> None:
+    ep_first = [_rec(1, "EP261216a/GRB 261216B: X"), _rec(2, "GRB 261216B: Y")]
+    grb_first = [_rec(2, "GRB 261216B: Y"), _rec(1, "EP261216a/GRB 261216B: X")]
+    stub = _Stub()
+    assert aggregate_event(ep_first, stub).source_aliases[0] == "GRB261216B"
+    assert aggregate_event(grb_first, stub).source_aliases[0] == "GRB261216B"
+
+
+def test_extractor_names_count_only_when_eventid_and_subject_name_nothing() -> None:
+    stub = _Stub(
+        c1={"event": Event(event_name=["EP261221A", "GRB 221009A"])},
+        c2={"event": Event(event_name="GRB 999999Z")},
+    )
+    # Circular 1 states nothing itself: the extractor's first trigger is its event,
+    # and a later name in its list (a citation) is not.
+    actions = aggregate_event([_rec(1, "EP-WXT trigger 01709323409: Xinglong")], stub)
+    assert actions.source_aliases == ("EP261221a",)
+    # Circular 2's subject names its event; the extractor's opinion is not needed.
+    actions = aggregate_event([_rec(2, "EP261220a: NOT optical upper limits")], stub)
+    assert actions.source_aliases == ("EP261220a",)
+
+
+def test_at_21h_in_a_subject_is_not_a_designation() -> None:
+    stub = _Stub(c1={"event": Event(event_name="EP261221a")})
+    actions = aggregate_event([_rec(1, "Optical observations at 21h UT")], stub)
+    assert actions.source_aliases == ("EP261221a",)
+
+
+def test_an_optical_transient_without_a_trigger_is_its_own_event() -> None:
+    stub = _Stub(c1={"localization": _loc(150.0, 20.0)})
+    actions = aggregate_event([_rec(1, "SN 2026acxa: ATCA radio upper limit", "SN 2026acxa")], stub)
+    assert actions.source is not None
+    assert actions.source.id == "AT2026acxa"
+    assert actions.candidate_sources == ()
+
+
+def test_an_explicit_event_name_still_wins() -> None:
+    stub = _Stub(c1={"localization": _loc(150.0, 20.0)})
+    actions = aggregate_event(
+        [_rec(1, "GRB 261216B: X", "GRB 261216B")], stub, event_name="EP261216a"
+    )
+    assert actions.source is not None and actions.source.id == "EP261216a"
+    assert actions.source_aliases[0] == "EP261216a"
+
+
+def test_extractions_keep_their_own_event_names() -> None:
+    """The aggregate used to overwrite every extraction's event with one name."""
+    stub = _Stub(c2={"event": Event(event_name=["GRB 261201A", "AT2026alij"])})
+    actions = aggregate_event(
+        [_rec(1, "GRB 261201A: GBM", "GRB 261201A"), _rec(2, "GRB 261201A: LCO", "GRB 261201A")],
+        stub,
+    )
+    second = next(e for e in actions.extractions if e.circular_id == 2)
+    assert second.event is not None
+    assert second.event.event_name == ["GRB 261201A", "AT2026alij"]
+
+
+# ---- B3: gathered circulars about other events ------------------------------
+
+
+def test_a_circular_about_another_event_is_left_out() -> None:
+    stub = _Stub(
+        c1={"localization": _loc(10.0, 20.0), "photometry": [_row(19.0)]},
+        c2={"localization": _loc(288.26, 19.77), "photometry": [_row(16.6)]},
+        c3={"photometry": [_row(19.5, mjd=61381.0)]},
+    )
+    records = [
+        _rec(1, "GRB 261230A: afterglow", "GRB 261230A"),
+        _rec(2, "GRB 221009A: afterglow", "GRB 221009A"),
+        _rec(3, "Optical observations", None),  # names nothing: kept
+    ]
+    actions = aggregate_event(records, stub, default_instrument_id=1)
+    assert [e.circular_id for e in actions.extractions] == [1, 3]
+    assert actions.source is not None and actions.source.ra == 10.0
+    assert {p.altdata["circex_circular_id"] for p in actions.photometry} == {1, 3}
+    assert any("GCN 2 (GRB221009A)" in c for c in actions.comments)
+
+
+def test_a_counterpart_only_circular_needs_a_tie_to_the_event() -> None:
+    stub = _Stub(
+        c3={"localization": _loc(1.0, 2.0), "photometry": [_row(18.0)]},
+        c4={"localization": _loc(3.0, 4.0), "photometry": [_row(17.0)]},
+    )
+    records = [
+        _rec(1, "GRB 261201A: GBM", "GRB 261201A"),
+        _rec(2, "GRB 261201A: LCO observations of AT 2026alij", "GRB 261201A"),
+        _rec(3, "AT 2026alij: Keck spectroscopy", None),  # tied by circular 2
+        _rec(4, "SN 2016hgs: late-time photometry", None),  # tied to nothing here
+    ]
+    actions = aggregate_event(records, stub, default_instrument_id=1)
+    assert [e.circular_id for e in actions.extractions] == [1, 2, 3]
+    assert [c.id for c in actions.candidate_sources] == ["AT2026alij"]
+
+
+# ---- B4: a retraction ------------------------------------------------------
+
+
+def test_a_retraction_makes_no_source_and_no_candidates() -> None:
+    stub = _Stub(
+        c1={"retraction": True},
+        c2={
+            "localization": _loc(64.4, 81.2),
+            "photometry": [_row(19.0, object_name="AT 2026xyz", ra=64.41, dec=81.21)],
+        },
+    )
+    records = [
+        _rec(1, "SVOM trigger sb26121801 is not a GRB", "sb26121801"),
+        _rec(2, "sb26121801: VT candidate", "sb26121801"),
+    ]
+    actions = aggregate_event(records, stub, default_instrument_id=1)
+    assert actions.source is None
+    assert actions.candidate_sources == ()
+    assert actions.photometry == []
+    assert actions.redshift is None and actions.candidate_redshifts == ()
+    assert any("withdraws" in c for c in actions.comments)
+
+
+# ---- B5: candidates are their own sources ----------------------------------
+
+
+def test_a_circular_about_one_candidate_gives_it_rows_position_and_redshift() -> None:
+    stub = _Stub(
+        c1={"localization": _loc(352.3, -45.4, 15.4)},
+        c2={
+            "localization": _loc(2.7626, -51.0537),
+            "photometry": [_row(21.0)],
+            "redshift": Redshift(redshift=0.0505, redshift_measure="spectroscopic"),
+        },
+    )
+    records = [
+        _rec(1, "GRB 261201A: Fermi GBM Final Real-time Localization", "GRB 261201A"),
+        _rec(2, "GRB 261201A: X-shooter classification of SN 2026alij", "GRB 261201A"),
+    ]
+    actions = aggregate_event(records, stub, default_instrument_id=1)
+    assert actions.source is None  # the GBM box is a region
+    assert [(c.id, c.ra) for c in actions.candidate_sources] == [("AT2026alij", 2.7626)]
+    assert {p.obj_id for p in actions.photometry} == {"AT2026alij"}
+    assert actions.candidate_redshifts == (("AT2026alij", 0.0505, None),)
+    assert actions.redshift is None
+
+
+def test_at_and_sn_names_of_one_object_are_one_candidate() -> None:
+    stub = _Stub(
+        c2={"localization": _loc(2.7626, -51.0537), "photometry": [_row(21.0)]},
+        c3={"photometry": [_row(20.3, mjd=61381.0)]},
+    )
+    records = [
+        _rec(1, "GRB 261201A: GBM", "GRB 261201A"),
+        _rec(2, "GRB 261201A: LCO optical observations of AT 2026alij", "GRB 261201A"),
+        _rec(3, "GRB 261201A: optical rebrightening of SN 2026alij", "GRB 261201A"),
+    ]
+    actions = aggregate_event(records, stub, default_instrument_id=1)
+    assert [c.id for c in actions.candidate_sources] == ["AT2026alij"]
+    assert [p.obj_id for p in actions.photometry] == ["AT2026alij", "AT2026alij"]
+
+
+def test_a_survey_name_beside_a_tns_name_is_one_candidate() -> None:
+    """The ZTF candidate table names the object twice (GCN 46370)."""
+    stub = _Stub(
+        c2={
+            "event": Event(event_name=["IceCube-261123A", "AT2026ahvn", "ZTF26accqpcr"]),
+            "localization": _loc(320.8719, 25.374),
+            "photometry": [
+                _row(19.29, object_name="ZTF26accqpcr", object_aliases=["AT2026ahvn"]),
+            ],
+        },
+        c3={"photometry": [_row(19.6, mjd=61381.0)]},
+    )
+    records = [
+        _rec(1, "IceCube-261123A - IceCube observation", "IceCube-261123A"),
+        _rec(
+            2,
+            "IceCube-261123A: One candidate from the Zwicky Transient Facility",
+            "IceCube-261123A",
+        ),
+        _rec(3, "IceCube-261123A: limit at the position of ZTF26accqpcr", "IceCube-261123A"),
+    ]
+    actions = aggregate_event(records, stub, default_instrument_id=1)
+    assert [c.id for c in actions.candidate_sources] == ["AT2026ahvn"]
+    assert {p.obj_id for p in actions.photometry} == {"AT2026ahvn"}
+    assert actions.source is None
+
+
+def test_a_multi_candidate_report_lends_nothing_to_the_event() -> None:
+    body = (
+        "We find two transients.\n\n"
+        "AT2026aaa (RA,Dec = 10.0, -5.0) was detected at L=19.5.\n\n"
+        "AT2026bbb (RA,Dec = 12.0, -6.0) was detected at L=19.8.\n\n"
+        "A host galaxy has B=18.0."
+    )
+    first, second, third = body.index("L=19.5"), body.index("L=19.8"), body.index("B=18.0")
+    stub = _Stub(
+        c1={
+            "localization": _loc(10.0, -5.0),
+            "photometry": [_row(19.5), _row(19.8), _row(18.0)],
+            "provenance": {
+                "localization": Span(start=body.index("(RA"), end=body.index(") was"), snippet=""),
+                "photometry[0]": Span(start=first, end=first + 6, snippet="L=19.5"),
+                "photometry[1]": Span(start=second, end=second + 6, snippet="L=19.8"),
+                "photometry[2]": Span(start=third, end=third + 6, snippet="B=18.0"),
+            },
+        },
+        c2={"localization": _loc(150.0, 20.0)},
+    )
+    records = [
+        _rec(1, "GRB 261201A: two fading sources", "GRB 261201A", body),
+        _rec(2, "GRB 261201A: XRT afterglow position", "GRB 261201A"),
+    ]
+    actions = aggregate_event(records, stub, default_instrument_id=1)
+    # The event's position comes from the other circular, not the report.
+    assert actions.source is not None and actions.source.ra == 150.0
+    assert [(c.id, c.ra) for c in actions.candidate_sources] == [("AT2026aaa", 10.0)]
+    by_object = {p.obj_id: p.mag for p in actions.photometry}
+    assert by_object == {"AT2026aaa": 19.5, "AT2026bbb": 19.8}
+    assert any("naming none of them were not posted" in c for c in actions.comments)
+
+
+def test_a_comparison_supernova_from_another_decade_is_no_candidate() -> None:
+    body = "The spectrum resembles SN 1998bw and SN 2006aj near peak."
+    stub = _Stub(c1={"localization": _loc(150.0, 20.0), "photometry": [_row(20.0)]})
+    actions = aggregate_event(
+        [_rec(1, "GRB 261201A: GTC spectroscopy", "GRB 261201A", body)],
+        stub,
+        default_instrument_id=1,
+    )
+    assert actions.source is not None and actions.source.id == "GRB261201A"
+    assert actions.candidate_sources == ()
+    assert actions.photometry and {p.obj_id for p in actions.photometry} == {"GRB261201A"}
+
+
+def test_a_precise_position_beats_an_earlier_region() -> None:
+    stub = _Stub(
+        c1={"localization": _loc(12.34, 56.78, 0.5)},
+        c2={"localization": _loc(12.40, 56.70)},
+    )
+    records = [_rec(1, "GRB 261216B: IPN triangulation"), _rec(2, "GRB 261216B: VT position")]
+    actions = aggregate_event(records, stub)
+    assert actions.source is not None
+    assert (actions.source.ra, actions.source.dec) == (12.40, 56.70)
+
+
+def test_a_region_alone_still_makes_no_source() -> None:
+    stub = _Stub(c1={"localization": _loc(12.34, 56.78, 0.5)})
+    actions = aggregate_event([_rec(1, "GRB 261216B: IPN triangulation")], stub)
+    assert actions.source is None
+    assert any("error region" in c for c in actions.comments)
+
+
+# ---- refined positions ------------------------------------------------------
+
+
+def test_a_stated_small_error_marks_the_position_refined() -> None:
+    stub = _Stub(c1={"localization": _loc(12.4, 56.7, 0.0003)})
+    actions = aggregate_event([_rec(1, "GRB 261216B: VT position")], stub)
+    assert actions.source is not None and actions.source.refined
+
+
+def test_refined_cues_without_an_error_mark_it_refined() -> None:
+    stub = _Stub(c1={"localization": _loc(12.4, 56.7)})
+    refined = aggregate_event(
+        [_rec(1, "GRB 261216B: optical afterglow", body="the optical afterglow at")], stub
+    )
+    assert refined.source is not None and refined.source.refined
+    plain = aggregate_event([_rec(1, "GRB 261216B: Fermi GBM Final Real-time Localization")], stub)
+    assert plain.source is not None and not plain.source.refined
