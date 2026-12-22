@@ -1,0 +1,128 @@
+"""Tests for designation canonicalisation and classification (circex/bot/designations.py)."""
+
+from __future__ import annotations
+
+import pytest
+
+from circex.bot.designations import (
+    alias_priority,
+    canonical_designation,
+    designation_year,
+    designations_of_names,
+    find_designations,
+    kind,
+)
+from circex.bot.skyportal_map import _as_source_id
+
+
+@pytest.mark.parametrize(
+    ("written", "canonical"),
+    [
+        # Einstein Probe: lower-case letters (GCN 46547's name, upper-cased by the regex).
+        ("EP261221A", "EP261221a"),
+        ("EP 261221a", "EP261221a"),
+        # GRB: upper-case letter.
+        ("GRB 261221a", "GRB261221A"),
+        ("grb261221A", "GRB261221A"),
+        ("GRB 970228", "GRB970228"),
+        # SVOM burst ids.
+        ("SB26121801", "sb26121801"),
+        # TNS: one letter upper, several lower, and SN -> AT from 2016 on.
+        ("SN 2026alij", "AT2026alij"),
+        ("AT 2026ALIJ", "AT2026alij"),
+        ("AT2026alhu", "AT2026alhu"),
+        ("SN 1987A", "SN1987A"),
+        ("sn1998bw", "SN1998bw"),
+        # Survey names.
+        ("ZTF26ACCQPCR", "ZTF26accqpcr"),
+        ("GOTO26NCG", "GOTO26ncg"),
+        ("ASASSN 19abc", "ASASSN-19abc"),
+        # LVK superevents, neutrinos, GW, FRB.
+        ("S250818K", "S250818k"),
+        ("ICECUBE-261123a", "IceCube-261123A"),
+        ("IceCube 261123A", "IceCube-261123A"),
+        ("GW170817", "GW170817"),
+        ("FRB 20190520b", "FRB20190520B"),
+        # Anything else is only compacted.
+        ("GRB 261218.48", "GRB261218.48"),
+        ("Swift J1644+57", "SwiftJ1644+57"),
+    ],
+)
+def test_canonical_spelling(written: str, canonical: str) -> None:
+    assert canonical_designation(written) == canonical
+
+
+def test_the_source_id_helper_uses_the_canonical_spelling() -> None:
+    """SkyPortal matches ids case-sensitively; one spelling means one object."""
+    assert _as_source_id("EP261221A") == _as_source_id("EP261221a") == "EP261221a"
+    assert _as_source_id("SN 2026alij") == _as_source_id("AT 2026alij") == "AT2026alij"
+    assert _as_source_id("AT 2026abfp") == "AT2026abfp"
+    assert _as_source_id(None) is None
+    assert _as_source_id("") is None
+
+
+def test_running_text_needs_a_real_designation() -> None:
+    """The case-insensitive event regex reads "at 21h" as an old-style AT name."""
+    assert find_designations("observed at 21h UT, at 2026 December 5") == []
+    assert find_designations("SVOM GRB261113.60: Global MASTER-Net OT detection") == []
+    assert find_designations("GRB 261221A / EP261221a : Fermi-GBM Sub-Threshold Detection") == [
+        "GRB261221A",
+        "EP261221a",
+    ]
+    assert find_designations("ZTF26accqpcr/SN 2026ahvn, like SN 2016hgs") == [
+        "ZTF26accqpcr",
+        "AT2026ahvn",
+        "AT2016hgs",
+    ]
+    assert find_designations("SVOM trigger sb26121801 is not a GRB") == ["sb26121801"]
+
+
+def test_kinds() -> None:
+    for event in ("GRB261221A", "EP261221a", "sb26121801", "IceCube-261123A", "S250818k"):
+        assert kind(event) == "event"
+    for optical in ("AT2026alij", "SN1987A", "ZTF26accqpcr", "GOTO26ncg"):
+        assert kind(optical) == "optical"
+    # An eventId the patterns do not know still names the trigger.
+    assert kind("GRB261218.48") == "event"
+
+
+def test_alias_priority_orders_families() -> None:
+    aliases = [
+        "GW170817",
+        "FRB20190520B",
+        "S250818k",
+        "IceCube-261123A",
+        "sb26121801",
+        "EP261221a",
+        "GRB261221A",
+    ]
+    assert sorted(aliases, key=alias_priority) == [
+        "GRB261221A",
+        "EP261221a",
+        "sb26121801",
+        "IceCube-261123A",
+        "S250818k",
+        "GW170817",
+        "FRB20190520B",
+    ]
+    # Ties within a family go alphabetically, never by arrival order.
+    assert sorted(["GRB261221B", "GRB261221A"], key=alias_priority)[0] == "GRB261221A"
+
+
+def test_designation_year() -> None:
+    assert designation_year("GRB261221A") == 2026
+    assert designation_year("sb26121801") == 2026
+    assert designation_year("AT2016hgs") == 2016
+    assert designation_year("SN1998bw") == 1998
+    assert designation_year("GRB970228") == 1997
+    assert designation_year("ZTF26accqpcr") == 2026
+    assert designation_year("FRB20190520B") == 2019
+    assert designation_year("GRB261218.48") is None
+
+
+def test_stated_names_keep_what_the_patterns_do_not_know() -> None:
+    assert designations_of_names(["GRB 261218.48", "AT2026ALIJ", "EP261221A"]) == [
+        "GRB261218.48",
+        "AT2026alij",
+        "EP261221a",
+    ]

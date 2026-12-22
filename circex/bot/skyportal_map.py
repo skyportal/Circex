@@ -14,11 +14,12 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
 import structlog
 
+from circex.bot.designations import canonical_designation, is_survey_name, is_tns
 from circex.extract.regex.mag_table import (
     infer_bandpass,
     infer_mag_system,
@@ -65,10 +66,29 @@ def _obj_id(extraction: CircularExtraction) -> str | None:
 
 
 def _as_source_id(name: str | None) -> str | None:
-    """A designation as SkyPortal keys it: "AT 2026abfp" -> "AT2026abfp"."""
+    """A designation as SkyPortal keys it: "AT 2026abfp" -> "AT2026abfp".
+
+    SkyPortal matches ids case-sensitively, so the spelling is canonical too:
+    "EP261221A" -> "EP261221a", "SN 2026alij" -> "AT2026alij". Otherwise one
+    transient becomes as many objects as there are spellings of its name.
+    """
     if not name:
         return None
-    return re.sub(r"[^A-Za-z0-9_;:+.-]", "", name) or None
+    return canonical_designation(name) or None
+
+
+def _row_obj_id(row: PhotometryExt) -> str | None:
+    """The object a photometry row names, preferring its IAU name to a survey's.
+
+    A candidate table may lead with the survey name ("GOTO26jjg") and give the
+    TNS one as an alias; the TNS name is the one the rest of the event's
+    circulars use, so it is the one the row's measurement belongs under.
+    """
+    own = _as_source_id(row.object_name)
+    if own is None or not is_survey_name(own):
+        return own
+    tns = {d for a in row.object_aliases if (d := _as_source_id(a)) is not None and is_tns(d)}
+    return tns.pop() if len(tns) == 1 else own
 
 
 @dataclass(frozen=True)
@@ -79,6 +99,11 @@ class SourceUpsert:
     ra: float | None
     dec: float | None
     group_ids: list[int] = field(default_factory=list)
+    # The position is a counterpart's, not a first guess: a stated uncertainty
+    # within MAX_SOURCE_POSITION_ERROR_DEG, or none stated but the circular reads
+    # like a refined position. A source created earlier from a coarser position
+    # is moved here, since an upsert never changes a stored position.
+    refined: bool = False
 
     def to_payload(self) -> dict[str, Any]:
         out: dict[str, Any] = {"id": self.id}
@@ -161,6 +186,13 @@ class SkyPortalActions:
     # designation and position, so each becomes a source in its own right rather
     # than collapsing onto the event's.
     candidate_sources: tuple[SourceUpsert, ...] = ()
+    # Every id the event goes by (canonical first, then in alias_priority order),
+    # e.g. ("GRB261221A", "EP261221a"). The consumer posts to whichever already
+    # exists so that one event never ends up as two sources.
+    source_aliases: tuple[str, ...] = ()
+    # (candidate id, z, z_err): a redshift measured for a counterpart candidate
+    # belongs to that candidate, not to the trigger it may or may not be.
+    candidate_redshifts: tuple[tuple[str, float, float | None], ...] = ()
     # The extractions these actions were built from. Callers that need fields with
     # no place in the SkyPortal write bundle (event designations, classification)
     # would otherwise have to run the extractor a second time.
@@ -192,29 +224,30 @@ def to_actions(
     photometry endpoint REQUIRES an instrument_id, so a row that resolves to
     neither a mapped nor a default id cannot be posted — it becomes a comment.
     """
-    instrument_map = instrument_map or {}
-    bandpass_instrument_map = bandpass_instrument_map or {}
     group_ids = group_ids or []
-
     obj_id = _obj_id(extraction)
+    part = record_actions(
+        extraction,
+        obj_id,
+        instrument_map=instrument_map,
+        bandpass_instrument_map=bandpass_instrument_map,
+        default_instrument_id=default_instrument_id,
+        group_ids=group_ids,
+    )
     loc = extraction.localization
     ra = loc.ra if loc is not None else None
     dec = loc.dec if loc is not None else None
-
-    photometry: list[PhotometryPoint] = []
-    comments: list[str] = []
-    dropped: list[str] = []
 
     # A NEW SkyPortal source requires ra/dec. A follow-up circular usually has no
     # position (it lives in the discovery circular), so guard against emitting a
     # positionless source-create that SkyPortal would reject with a 400.
     source: SourceUpsert | None = None
+    comments: list[str] = []
     error_deg = position_error_deg(extraction)
     if extraction.retraction:
         comments.append(
             "This circular withdraws the trigger; no source created and no photometry posted."
         )
-        dropped.append("retraction")
     elif error_deg is not None and error_deg > MAX_SOURCE_POSITION_ERROR_DEG:
         # A region, not a counterpart; it still localizes the event.
         comments.append(
@@ -222,27 +255,60 @@ def to_actions(
             f"no source created."
         )
     elif obj_id is not None and ra is not None and dec is not None:
-        source = SourceUpsert(id=obj_id, ra=ra, dec=dec, group_ids=group_ids)
+        source = SourceUpsert(
+            id=obj_id,
+            ra=ra,
+            dec=dec,
+            group_ids=group_ids,
+            refined=error_deg is not None,
+        )
     elif obj_id is not None:
         comments.append(
             f"Source {obj_id} not created: no RA/Dec in this circular "
             f"(position comes from the discovery circular)."
         )
+    return replace(part, source=source, comments=comments + part.comments)
+
+
+def record_actions(
+    extraction: CircularExtraction,
+    obj_id: str | None,
+    *,
+    instrument_map: dict[str, int] | None = None,
+    bandpass_instrument_map: dict[str, int] | None = None,
+    default_instrument_id: int | None = None,
+    group_ids: list[int] | None = None,
+) -> SkyPortalActions:
+    """Everything one circular contributes except the event's own source.
+
+    Rows that name no object are posted under `obj_id`; rows that do name one
+    go under that object, and those carrying a position also make it a
+    candidate source. The event aggregate calls this per circular with the
+    object the circular is about, which is not always the event itself.
+    """
+    instrument_map = instrument_map or {}
+    bandpass_instrument_map = bandpass_instrument_map or {}
+    group_ids = group_ids or []
+
+    photometry: list[PhotometryPoint] = []
+    comments: list[str] = []
+    dropped: list[str] = ["retraction"] if extraction.retraction else []
+    rows = [] if extraction.retraction else extraction.photometry
 
     # One source per candidate the circular tabulates, keyed on its designation.
     # Only a row carrying its own position can become a source: without one
     # SkyPortal has nothing to create.
     candidates: dict[str, SourceUpsert] = {}
-    for row in extraction.photometry if not extraction.retraction else []:
-        cid = _as_source_id(row.object_name)
+    for row in rows:
+        cid = _row_obj_id(row)
         if cid is None or row.ra is None or row.dec is None or cid in candidates:
             continue
         candidates[cid] = SourceUpsert(id=cid, ra=row.ra, dec=row.dec, group_ids=group_ids)
 
-    for idx, row in enumerate(extraction.photometry if not extraction.retraction else []):
+    for idx, row in enumerate(rows):
         point = _row_to_point(
             extraction,
-            _as_source_id(row.object_name) or obj_id,
+            _row_obj_id(row) or obj_id,
             idx,
             row,
             instrument_map,
@@ -274,7 +340,7 @@ def to_actions(
         )
 
     return SkyPortalActions(
-        source=source,
+        source=None,
         candidate_sources=tuple(candidates.values()),
         photometry=photometry,
         redshift=redshift,
@@ -282,6 +348,28 @@ def to_actions(
         skipped_rows=len(dropped),
         skipped_reasons=tuple(dropped),
         extractions=(extraction,),
+    )
+
+
+def rekey_actions(actions: SkyPortalActions, new_id: str) -> SkyPortalActions:
+    """The same actions written under another of the event's ids.
+
+    Moves the event source, every point posted under its old id and, through
+    the source, the redshift patch and the comments. Candidates keep their own.
+    """
+    old_id = actions.source.id if actions.source is not None else None
+    if old_id is None and actions.source_aliases:
+        old_id = actions.source_aliases[0]
+    if old_id is None or old_id == new_id:
+        return actions
+    return replace(
+        actions,
+        source=replace(actions.source, id=new_id) if actions.source is not None else None,
+        photometry=[
+            replace(point, obj_id=new_id) if point.obj_id == old_id else point
+            for point in actions.photometry
+        ],
+        source_aliases=(new_id, *(a for a in actions.source_aliases if a != new_id)),
     )
 
 
