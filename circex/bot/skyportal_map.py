@@ -423,6 +423,16 @@ def _effective_band(row: PhotometryExt) -> tuple[str | None, str]:
     return row.bandpass, _MAGSYS.get(row.mag_system or "", "ab")
 
 
+def _flag_epoch_uncertainty(altdata: dict[str, Any], row: PhotometryExt) -> None:
+    """Carry a stated uncertainty on the epoch, so a date-only point says so.
+
+    SkyPortal's photometry has no field for it, and without one a point put at
+    midday of a date reads as an observation timed to the second.
+    """
+    if row.obs_mjd_error is not None:
+        altdata["obs_mjd_error_days"] = row.obs_mjd_error
+
+
 def _row_to_point(
     extraction: CircularExtraction,
     obj_id: str | None,
@@ -520,6 +530,7 @@ def _row_to_point(
             altdata["telescope_as_written"] = row.telescope
     if limit_assumed:
         altdata["limiting_mag_assumed"] = True
+    _flag_epoch_uncertainty(altdata, row)
     return PhotometryPoint(
         obj_id=obj_id,
         mjd=row.obs_mjd,
@@ -613,6 +624,7 @@ def _radio_row_to_point(
         altdata["instrument_fallback"] = True
         if row.telescope:
             altdata["telescope_as_written"] = row.telescope
+    _flag_epoch_uncertainty(altdata, row)
     return PhotometryPoint(
         obj_id=obj_id,
         mjd=row.obs_mjd,
@@ -720,6 +732,7 @@ def _xray_row_to_point(
         altdata["instrument_fallback"] = True
         if row.telescope:
             altdata["telescope_as_written"] = row.telescope
+    _flag_epoch_uncertainty(altdata, row)
     return PhotometryPoint(
         obj_id=obj_id,
         mjd=row.obs_mjd,

@@ -11,14 +11,20 @@ from circex.extract.protocol import Circular
 from circex.extract.regex import RegexExtractor
 from circex.extract.regex.dates import parse_time_offsets
 from circex.extract.timing import (
+    apply_epoch,
+    date_only_epoch,
+    date_only_pair,
     epoch_from_absolute,
     epoch_from_offset,
+    is_date_only,
     normalize_pair,
     parse_acquisition_epoch,
     parse_observation_epoch,
     resolve_inline_offsets,
     resolve_observation_epoch,
     resolve_relative_epochs,
+    stated_trigger_epochs,
+    stated_trigger_time,
 )
 from circex.schema import CircularExtraction, ExtractionMeta, PhotometryExt, TimeOffset
 
@@ -257,8 +263,8 @@ def test_resolve_observation_epoch_does_not_clobber_timed_rows() -> None:
         ("observations carried out on UT 20 August 2017 08:00", "2017-08-20T08:00:00Z"),
         # Abbreviated month and "at" (GCN 38640).
         ("started observing on 2024 Dec 14 at 01:36:13 UTC", "2024-12-14T01:36:13Z"),
-        # A date with no time of day (GCN 34843).
-        ("ATCA observed the burst on 2023-09-11 UT", "2023-09-11T00:00:00Z"),
+        # A date with no time of day (GCN 34843) is date-only, not midnight.
+        ("ATCA observed the burst on 2023-09-11 UT", "2023-09-11"),
     ],
 )
 def test_observation_epochs_radio_circulars_write(text: str, expected: str) -> None:
@@ -302,14 +308,14 @@ def test_offsets_measured_from_the_burst_as_well_as_the_trigger(
         # Month DD YYYY, which the year-first and day-first forms both missed.
         (
             "attached to the Subaru telescope on August 18 2017 UT we observed the field",
-            "2017-08-18T00:00:00Z",
+            "2017-08-18",
         ),
         # an ordinal day
-        ("GROND started observing on August 19th 2017", "2017-08-19T00:00:00Z"),
+        ("GROND started observing on August 19th 2017", "2017-08-19"),
         # the date ahead of the verb
         (
             "On 2017 Aug 18 UT in the process of observing several galaxies",
-            "2017-08-18T00:00:00Z",
+            "2017-08-18",
         ),
         # the clock ahead of the date: without this the time became midnight
         ("Observations started at 23:15 UT on August 18th 2017.", "2017-08-18T23:15:00Z"),
@@ -343,9 +349,10 @@ def test_kilosecond_offsets(text: str, seconds: float) -> None:
         ("Observations began on 2017 August 18.99 UT.", 57983.99),
         ("We observed the field on 2017-08-18.85 UT.", 57983.85),
         ("We observed on 2017 Aug 20.424 UT.", 57985.424),
-        # An explicit clock time still wins, and a whole day stays whole.
+        # An explicit clock time still wins, and a whole day is put at its
+        # midday rather than its midnight.
         ("We observed on 2017 Aug 18 at 20:24 UT.", 57983.85),
-        ("We observed on 2017 Aug 18 UT.", 57983.0),
+        ("We observed on 2017 Aug 18 UT.", 57983.5),
     ],
 )
 def test_fractional_day_epoch(text: str, expected_mjd: float) -> None:
@@ -562,3 +569,265 @@ def test_acquisition_image_time_beats_the_spectrum_time():
 def test_a_circular_without_an_acquisition_image_has_no_acquisition_epoch():
     text = "We observed the field on 2026-09-21 04:00:42 UT with X-shooter."
     assert parse_acquisition_epoch(text) is None
+
+
+# ---- the trigger time is not an observation epoch ----
+
+# GCN 46458 (SVOM/VT): T0 is the first datetime in the circular, and the table
+# rows carry the exposures' own times.
+_GCN_46458 = (
+    "After the trigger by SVOM/ECLAIRs (sb26121602) at 2026-12-16T10:56:25 UTC(T0), "
+    "SVOM performed an automatic slew on the burst location ( Zhao et al., GCN 46456). "
+    "From a preliminary analysis of the 1-bit subimage and source list downloaded via "
+    "the VHF network,  a credible optical candidate was detected within the SVOM/MXT\n"
+    "(Zhao et al., GCN 46456) localization error circle.\n\n"
+    "Details are presented below. This candidate was detected in both VT_R and VT_B. "
+    "Its magnitudes are:\n \n"
+    "| **date-obs (UTC)**  | **mid-time (t-T0)** | **exposure** | **VT_B mag(AB)** "
+    "| **VT_R mag(AB)** |\n"
+    "| ------------------- | ------------------- | ------------ | ---------------- "
+    "| ---------------- |\n"
+    "| 2026-12-16T11:02:39 | 9.73 min            | 6x70 s       | 19.46 \ufffd 0.10     "
+    "| 18.70 \ufffd 0.01     |\n"
+    "| 2026-12-16T11:09:39 | 16.73 min           | 6x70 s       | 20.03 \ufffd 0.20     "
+    "| 19.21 \ufffd 0.01     |\n"
+)
+_SWIFT_TRIGGER_FIRST = (
+    "Swift/BAT triggered on GRB 260101A at 2026-01-01 12:00:00 UT. We observed the "
+    "field with the 1m telescope starting on 2026-01-01 21:05 UT and detect a source "
+    "with r = 19.5 +/- 0.1."
+)
+
+
+def test_a_trigger_time_stated_first_is_not_the_observation_epoch() -> None:
+    result = parse_observation_epoch(_GCN_46458)
+    assert result is not None
+    assert result[1] != "2026-12-16T10:56:25Z"
+    # The first exposure's own start, from the table.
+    assert result[1] == "2026-12-16T11:02:39Z"
+
+
+def test_the_trigger_sentence_alone_states_no_observation_epoch() -> None:
+    first_sentence = _GCN_46458.split(". From")[0]
+    assert parse_observation_epoch(first_sentence) is None
+
+
+def test_the_search_moves_past_the_trigger_to_the_exposure() -> None:
+    result = parse_observation_epoch(_SWIFT_TRIGGER_FIRST)
+    assert result is not None
+    assert result[1] == "2026-01-01T21:05:00Z"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Clock first, with no verb required: the trigger still is not the epoch.
+        (
+            "Swift/BAT triggered on GRB 260101A at 12:00:00 UT on 2026-01-01. "
+            "Observations started at 21:05 UT on 2026-01-01.",
+            "2026-01-01T21:05:00Z",
+        ),
+        # "detected by <mission>" dates the trigger, "detected" alone does not.
+        (
+            "GRB 260101A was detected by Swift/BAT at 2026-01-01 12:00:00 UT. "
+            "We obtained images beginning at 2026-01-01 13:10 UT.",
+            "2026-01-01T13:10:00Z",
+        ),
+        # The mission named after the datetime.
+        (
+            "The burst was detected at 2026-01-01 12:00:00 UT by Fermi/GBM, and we "
+            "observed it from 2026-01-01 14:00 UT.",
+            "2026-01-01T14:00:00Z",
+        ),
+        # An offset from the trigger measures from it; the datetime is the exposure's.
+        (
+            "Observations began 2.4 hours after the BAT trigger at 2026-01-01 14:24 UT.",
+            "2026-01-01T14:24:00Z",
+        ),
+        # A trigger time between the verb and the exposure time is stepped over.
+        (
+            "We observed GRB 260101A, which triggered BAT at 2026-01-01 12:00 UT, from "
+            "2026-01-01 21:05 UT.",
+            "2026-01-01T21:05:00Z",
+        ),
+    ],
+)
+def test_trigger_times_are_stepped_over(text: str, expected: str) -> None:
+    result = parse_observation_epoch(text)
+    assert result is not None
+    assert result[1] == expected
+
+
+def test_a_circular_stating_only_the_trigger_backfills_nothing() -> None:
+    ex = CircularExtraction(
+        circular_id=46458,
+        photometry=[PhotometryExt(filter="VT_R", mag=18.70)],
+        extraction_meta=ExtractionMeta(extractor="test"),
+    )
+    resolve_observation_epoch(ex, _GCN_46458.split(". From")[0])
+    assert ex.photometry[0].obs_mjd is None
+
+
+def test_the_stated_trigger_time() -> None:
+    assert stated_trigger_time(_GCN_46458) == datetime(2026, 12, 16, 10, 56, 25, tzinfo=UTC)
+    assert stated_trigger_time(_SWIFT_TRIGGER_FIRST) == datetime(2026, 1, 1, 12, tzinfo=UTC)
+    assert stated_trigger_time("We observed on 2026-01-01 21:05 UT.") is None
+
+
+@pytest.mark.parametrize(
+    ("text", "trigger", "observed"),
+    [
+        # GCN 46470: the exposure time and its offset from T0 imply T0.
+        (
+            "The observation began at 2026-12-16T11:01:29 UTC, 304 seconds after T0, "
+            "in the VT_B (400nm-650nm) and VT_R (650nm-1000nm) channels simultaneously.",
+            datetime(2026, 12, 16, 10, 56, 25, tzinfo=UTC),
+            "2026-12-16T11:01:29Z",
+        ),
+        # GCN 43203, with an "i.e.".
+        (
+            "The observation began at 2025-12-22T17:09:44 UTC, i.e. 238 seconds after T0, "
+            "in the VT_B (400nm-650nm) and VT_R (650nm-1000nm) channels simultaneously.",
+            datetime(2025, 12, 22, 17, 5, 46, tzinfo=UTC),
+            "2025-12-22T17:09:44Z",
+        ),
+    ],
+)
+def test_a_trigger_time_implied_by_an_offset(text: str, trigger: datetime, observed: str) -> None:
+    assert stated_trigger_time(text) == trigger
+    # ... and the exposure time is still the observation epoch.
+    result = parse_observation_epoch(text)
+    assert result is not None and result[1] == observed
+
+
+def test_stated_trigger_epochs_lists_each_one() -> None:
+    epochs = stated_trigger_epochs(_GCN_46458)
+    assert epochs == [pytest.approx(Time("2026-12-16T10:56:25", scale="utc").mjd, abs=1e-8)]
+
+
+# ---- date-only epochs ----
+
+
+def test_a_bare_date_is_midday_and_date_only() -> None:
+    assert epoch_from_absolute("2026-12-16") == (61390.5, "2026-12-16")
+    assert epoch_from_absolute("2026 Dec 16") == (61390.5, "2026-12-16")
+    assert date_only_epoch("2026-12-16") == (61390.5, "2026-12-16")
+    assert is_date_only("2026-12-16")
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["2026-12-16T00:00:00Z", "2026-12-16 00:00", "2026 Dec 16.0", "2026 Dec 16.47", "61390.0"],
+)
+def test_a_stated_time_of_day_is_not_date_only(token: str) -> None:
+    pair = epoch_from_absolute(token)
+    assert pair is not None and not is_date_only(pair[1])
+    assert date_only_epoch(token) is None
+
+
+def test_a_whole_mjd_without_a_decimal_point_names_a_day() -> None:
+    assert epoch_from_absolute("61379") == (61379.5, "2026-12-05")
+    assert date_only_pair(61379.47) == (61379.5, "2026-12-05")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # GCN 46548: the date, then the clock as a window.
+        (
+            "Our observations were carried out on 2026-12-21 from 13:17:57 to 13:27:51 UT "
+            "(from ~123.6 to ~133.5 minutes after the EP-WXT trigger) under cloudy conditions.",
+            "2026-12-21T13:17:57Z",
+        ),
+        # GCN 46464
+        (
+            "Our observations were carried out on 2026 Dec 16 from 11:27 to 12:27 UT, "
+            "beginning 0.51 hours after the SVOM/ECLAIRs trigger.",
+            "2026-12-16T11:27:00Z",
+        ),
+        # GCN 46389
+        (
+            "Our observations were carried out on 2026 Nov 27 from 16:55:58 to "
+            "approximately 17:57 UT, beginning 18.86 hours after the EP/WXT trigger.",
+            "2026-11-27T16:55:58Z",
+        ),
+        # GCN 46390
+        (
+            "Our observations were carried out on 2026 Nov 27 from 14:45:48 to "
+            "approximately 15:49 UT, beginning 19.71 hours after the SVOM/ECLAIRs trigger.",
+            "2026-11-27T14:45:48Z",
+        ),
+    ],
+)
+def test_a_time_of_day_written_after_the_date_completes_it(text: str, expected: str) -> None:
+    result = parse_observation_epoch(text)
+    assert result is not None
+    assert result[1] == expected
+
+
+def test_an_mjd_written_after_the_date_completes_it() -> None:
+    # GCN 46410
+    text = (
+        "The 40-cm Seisi Lulin Telescope (SLT) at Lulin Observatory, Taiwan, observed "
+        "the transient on 2026 December 5 at MJD 61379.470, corresponding to 4.345 days "
+        "after the GRB trigger."
+    )
+    result = parse_observation_epoch(text)
+    assert result is not None
+    assert result[0] == pytest.approx(61379.470)
+
+
+def test_an_mjd_on_another_day_does_not_complete_a_date() -> None:
+    result = parse_observation_epoch(
+        "We observed the transient on 2026 December 5 at MJD 61390.47."
+    )
+    assert result == (61379.5, "2026-12-05")
+
+
+def test_a_time_stated_later_for_the_same_day_completes_a_bare_date() -> None:
+    text = (
+        "Observations were carried out on 2026-12-16 with the 2m telescope. "
+        "The first frame started at 2026-12-16 11:27 UT."
+    )
+    result = parse_observation_epoch(text)
+    assert result is not None and result[1] == "2026-12-16T11:27:00Z"
+
+
+def test_a_date_with_no_time_anywhere_backfills_a_flagged_epoch() -> None:
+    ex = CircularExtraction(
+        circular_id=34843,
+        photometry=[PhotometryExt(filter="r", mag=20.0)],
+        extraction_meta=ExtractionMeta(extractor="test"),
+    )
+    resolve_observation_epoch(ex, "ATCA observed the burst on 2023-09-11 UT.")
+    row = ex.photometry[0]
+    assert (row.obs_mjd, row.obs_time, row.obs_mjd_error) == (60198.5, "2023-09-11", 0.5)
+
+
+def test_a_backfilled_clock_time_carries_no_uncertainty() -> None:
+    ex = CircularExtraction(
+        circular_id=46389,
+        photometry=[PhotometryExt(filter="J", limiting_mag=19.63)],
+        extraction_meta=ExtractionMeta(extractor="test"),
+    )
+    resolve_observation_epoch(
+        ex, "Our observations were carried out on 2026 Nov 27 from 16:55:58 to 17:57 UT."
+    )
+    row = ex.photometry[0]
+    assert row.obs_time == "2026-11-27T16:55:58Z"
+    assert row.obs_mjd_error is None
+
+
+def test_a_date_column_with_no_time_gives_flagged_rows() -> None:
+    body = "Date        Filter  Mag     Err\n2024-01-02  r       20.42   0.05\n"
+    r = RegexExtractor().extract(Circular(circular_id=1, subject="", body=body))
+    (row,) = r.photometry
+    assert (row.obs_mjd, row.obs_time, row.obs_mjd_error) == (60311.5, "2024-01-02", 0.5)
+
+
+def test_apply_epoch_sets_and_clears_the_flag() -> None:
+    row = PhotometryExt(filter="r", mag=20.0)
+    apply_epoch(row, (61390.5, "2026-12-16"))
+    assert row.obs_mjd_error == 0.5
+    apply_epoch(row, (61390.477, "2026-12-16T11:27:00Z"))
+    assert row.obs_mjd_error is None

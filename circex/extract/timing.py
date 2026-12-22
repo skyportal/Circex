@@ -10,12 +10,20 @@ Both produce an `(obs_mjd, obs_time)` pair: MJD (UTC) as a float and an ISO-8601
 UTC string. T0 is treated as immutable per circular (true for a published GRB
 trigger), so resolving relative offsets at extraction time and caching the
 result is safe.
+
+A circular that gives only a calendar date yields a date-only pair: MJD at
+midday of that UT date and the bare date ("2026-12-16") as the ISO string. The
+true time is anywhere in that day, so midday is never more than half a day out,
+where midnight was up to a whole day out. A row carrying such a pair takes an
+`obs_mjd_error` of DATE_ONLY_MJD_ERROR so consumers can tell it apart.
 """
 
 from __future__ import annotations
 
+import math
 import re
-from datetime import UTC, datetime
+from collections.abc import Iterator
+from datetime import UTC, date, datetime, timedelta
 
 from astropy.time import Time
 from dateutil import parser as date_parser
@@ -28,6 +36,46 @@ _MJD_LO = 40000.0
 _MJD_HI = 90000.0
 
 _UNIT_SECONDS: dict[str, float] = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+# Half a day: a date with no time of day puts the observation anywhere in that
+# UT day, and midday is at most this far from wherever it was.
+DATE_ONLY_MJD_ERROR = 0.5
+
+# MJD 0 is 1858-11-17, so a calendar date's MJD is a difference of ordinals.
+_MJD_ORDINAL = date(1858, 11, 17).toordinal()
+_DATE_ONLY_ISO_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def is_date_only(obs_time: str | None) -> bool:
+    """Whether an ISO string names a day and nothing finer."""
+    return obs_time is not None and _DATE_ONLY_ISO_RE.fullmatch(obs_time) is not None
+
+
+def date_only_pair(day_mjd: float) -> tuple[float, str]:
+    """The date-only pair for the UT day an MJD falls in: midday, and the date."""
+    day = math.floor(day_mjd)
+    return day + 0.5, date.fromordinal(day + _MJD_ORDINAL).isoformat()
+
+
+def _date_only(dt: datetime) -> tuple[float, str]:
+    day = dt.astimezone(UTC).date() if dt.tzinfo else dt.date()
+    return date_only_pair(float(day.toordinal() - _MJD_ORDINAL))
+
+
+def date_only_epoch(token: str | None) -> tuple[float, str] | None:
+    """The date-only pair a token states, or None if it states a time of day too."""
+    pair = epoch_from_absolute(token)
+    return pair if pair is not None and is_date_only(pair[1]) else None
+
+
+def apply_epoch(row: PhotometryExt, pair: tuple[float, str]) -> None:
+    """Set a row's epoch in place, with the uncertainty a date-only epoch carries.
+
+    Assignment skips the model's validators, so the date-only flag has to be
+    set here rather than left to PhotometryExt.
+    """
+    row.obs_mjd, row.obs_time = pair
+    row.obs_mjd_error = DATE_ONLY_MJD_ERROR if is_date_only(pair[1]) else None
 
 
 def _to_pair(dt_or_mjd: datetime | float) -> tuple[float, str]:
@@ -47,6 +95,7 @@ def epoch_from_absolute(token: str | None) -> tuple[float, str] | None:
     Accepts bare MJD numbers (within the plausible range), ISO-8601, and the
     loose 'YYYY-MM-DD HH:MM' forms common in circular tables, including the
     'YYYY-MM-DD_HH:MM' and 'YYYY-MM-DD at HH:MM' separators radio circulars use.
+    A token naming only a day (no clock, no decimal day) gives a date-only pair.
     """
     if not token:
         return None
@@ -60,6 +109,9 @@ def epoch_from_absolute(token: str | None) -> tuple[float, str] | None:
         pass
     else:
         if _MJD_LO < val < _MJD_HI:
+            # "MJD 61379" with no decimal point names a day, not its midnight.
+            if "." not in token and val == math.floor(val):
+                return date_only_pair(val)
             return _to_pair(val)
         return None  # a number outside MJD range isn't a date we trust
     # Calendar date/time.
@@ -67,8 +119,10 @@ def epoch_from_absolute(token: str | None) -> tuple[float, str] | None:
     dt = _parse_complete_date(token)
     if dt is None:
         return None
-    if day_fraction:
+    if day_fraction is not None:
         return _to_pair(float(Time(dt.replace(tzinfo=UTC)).mjd) + day_fraction)
+    if ":" not in token and (dt.hour, dt.minute, dt.second, dt.microsecond) == (0, 0, 0, 0):
+        return _date_only(dt)
     return _to_pair(dt)
 
 
@@ -89,16 +143,18 @@ def _parse_complete_date(token: str) -> datetime | None:
     return a if a == b else None
 
 
-def _split_fractional_day(token: str) -> tuple[str, float]:
+def _split_fractional_day(token: str) -> tuple[str, float | None]:
     """Separate a decimal day from its date: "Aug 18.85" is the 18th at 20:24 UT.
 
-    A token carrying a clock time already states it, so it is left alone.
+    A token carrying a clock time already states it, so it is left alone. None
+    means no decimal day was written, which is not the same as ".0": "Aug 18.0"
+    states midnight, "Aug 18" states only the day.
     """
     if ":" in token:
-        return token, 0.0
+        return token, None
     match = re.search(r"\b(\d{1,2})\.(\d+)\b", token)
     if match is None:
-        return token, 0.0
+        return token, None
     cleaned = token[: match.start()] + match.group(1) + token[match.end() :]
     return cleaned, float("0." + match.group(2))
 
@@ -152,10 +208,14 @@ _WITHIN_SENTENCE = r"(?:(?!(?<![A-Z])\.\s+[A-Z])[\s\S]){0,200}?"
 # An absolute observation datetime stated in prose, near observation language:
 # "We observed from 2026-06-05 03:41 to 03:51 UTC", "beginning at 2017 August 18
 # 02:09:00 UT". Captures the first datetime that follows an observation verb.
+# "Trigger" is not one: a circular dates the trigger as often as its own
+# exposures, usually first, and reading T0 as the epoch stamps every row at the
+# burst itself.
 _VERB = (
-    r"(?:observ|imag|obtain|acquir|expos|integrat|trigger|detect|begin|began"
+    r"(?:observ|imag|obtain|acquir|expos|integrat|detect|begin|began"
     r"|start|monitor|carried\s+out|on\s+target)\w*"
 )
+_VERB_RE = re.compile(_VERB, re.IGNORECASE)
 # "Observations started at 23:15 UT on August 18th 2017" puts the time before
 # the date. Without this the date still parses and the time silently becomes
 # midnight, which is wrong by up to a day.
@@ -164,18 +224,197 @@ _TIME_FIRST_RE = re.compile(
     rf"on\s+(?P<date>{_DATE})",
     re.IGNORECASE,
 )
-
-_OBS_EPOCH_RE = re.compile(
-    rf"{_VERB}{_WITHIN_SENTENCE}({_DATE}{_TIME})",
-    re.IGNORECASE,
-)
+_DATETIME_RE = re.compile(rf"{_DATE}{_TIME}", re.IGNORECASE)
+# How far a sentence may run past its verb before the date has to have come.
+_SENTENCE_REACH_RE = re.compile(r"(?:(?!(?<![A-Z])\.\s+[A-Z])[\s\S]){0,200}")
 # The same sentence with the date first: "On 2017 Aug 18 UT in the process of
 # observing several galaxies". The verb still has to be there, so a bare date in
 # a citation is not mistaken for an observation epoch.
 _OBS_EPOCH_REVERSED_RE = re.compile(
-    rf"\bon\s+({_DATE}{_TIME})\s*(?:UTC?\b)?{_WITHIN_SENTENCE}{_VERB}",
+    rf"\bon\s+(?P<date>{_DATE}{_TIME})\s*(?:UTC?\b)?{_WITHIN_SENTENCE}(?P<verb>{_VERB})",
     re.IGNORECASE,
 )
+# "on 2026-12-21 from 13:17:57 to 13:27:51 UT", "on 2026 December 5 at MJD
+# 61379.470": the date and the time of day are often written apart. Reading
+# only the first half put these epochs at the start of the day, 11 to 17 hours
+# before the exposures they date.
+_TIME_OF_DAY_AFTER_RE = re.compile(
+    r"[ \t]*(?:UTC?\b)?[ \t]*,?[ \t]*\(?[ \t]*"
+    r"(?:(?:from|at|between|starting\s+at|beginning\s+at)\s+)?(?:~\s*)?"
+    r"(?:(?P<clock>\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?![\d.:])"
+    r"|MJD\s*[=:]?\s*(?P<mjd>\d{5}\.\d+))",
+    re.IGNORECASE,
+)
+_MJD_MENTION_RE = re.compile(r"\bMJD\s*[=:~]?\s*(?P<mjd>\d{5}\.\d+)", re.IGNORECASE)
+
+# Gamma-ray, X-ray and gravitational-wave facilities: what a circular means by
+# "detected by" when the detection is the trigger rather than an exposure.
+_TRIGGER_FACILITY = (
+    r"(?:Swift|BAT|Fermi|GBM|SVOM|ECLAIRs|GRM|EP|Einstein\s+Probe|WXT|INTEGRAL|IBIS"
+    r"|Konus(?:-Wind)?|MAXI|AGILE|GECAM|Insight-HXMT|HXMT|IPN|CALET|AstroSat|IceCube"
+    r"|LIGO|Virgo|KAGRA|LVK)"
+)
+# "T0", "T_0", "T_{0}", but not "T0+5 min", which is an offset rather than the
+# trigger's own time.
+_T0 = r"\bT_?\{?0\}?(?!\w|\s*[-+]\s*\d)"
+# Words that put the datetime they lead up to on the trigger.
+_TRIGGER_CUE_RE = re.compile(
+    rf"\btrigger(?:ed|s|ing)?\b|{_T0}|\bburst\s+time\b"
+    rf"|\b(?:detected|discovered)\s+by\s+(?:the\s+)?{_TRIGGER_FACILITY}\b"
+    rf"|\b{_TRIGGER_FACILITY}(?:/[\w-]+)?\s+(?:detected|discovered)\b",
+    re.IGNORECASE,
+)
+# "2.4 hours after the BAT trigger at 14:24 UT" measures from the trigger rather
+# than dating it, so the datetime that follows is still the exposure's.
+_OFFSET_BEFORE_CUE_RE = re.compile(
+    r"\d\s*(?:s|sec|seconds?|ks|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\s+"
+    r"(?:after|since|post|from)\s+(?:the\s+)?(?:[\w/-]+\s+){0,3}\Z",
+    re.IGNORECASE,
+)
+# What follows a trigger time: "2026-12-16T10:56:25 UTC(T0)", "... UT by Swift/BAT".
+_TRIGGER_MARK_AFTER_RE = re.compile(
+    rf"\s*(?:UTC?\b)?\s*[(\[]?\s*(?:[=:]\s*|hereafter\s+|i\.e\.\s*)?(?:{_T0}|trigger\s+time\b)"
+    rf"|\s*(?:UTC?\b)?\s*,?\s*by\s+(?:the\s+)?{_TRIGGER_FACILITY}\b",
+    re.IGNORECASE,
+)
+# "began at 2026-12-16T11:01:29 UTC, 304 seconds after T0": an exposure time
+# with its offset from the trigger, which together date the trigger.
+_OFFSET_FROM_T0_AFTER_RE = re.compile(
+    r"\s*(?:UTC?\b)?\s*[,(]?\s*(?:i\.e\.,?\s*)?(?:~\s*|about\s+)?"
+    r"(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>s|sec|seconds?|min|mins|minutes?|h|hr|hrs|hours?)\s+"
+    rf"(?:after|post|since)\s+(?:the\s+)?(?:[\w/-]+\s+)?(?:{_T0}|trigger\b|burst\b)",
+    re.IGNORECASE,
+)
+_OFFSET_UNIT_SECONDS = {"s": 1.0, "m": 60.0, "h": 3600.0}
+
+# A clause runs back no further than this from the datetime it leads up to.
+_CLAUSE_CHARS = 160
+_SENTENCE_END_RE = re.compile(r"(?<![A-Z])\.\s+[A-Z]|\n[ \t]*\n")
+
+
+def _clause_before(text: str, at: int) -> str:
+    """The clause leading up to `at`.
+
+    It runs back to a sentence end, a comma or semicolon, or the bracket `at`
+    sits inside. A bracketed aside on the way (a citation, a trigger ID) is
+    stepped over rather than ending it, since its commas are its own.
+    """
+    depth = 0
+    i = at - 1
+    stop = max(0, at - _CLAUSE_CHARS)
+    while i >= stop:
+        ch = text[i]
+        if ch in ")]":
+            depth += 1
+        elif ch in "([":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and (ch in ",;" or _SENTENCE_END_RE.match(text, i)):
+            break
+        i -= 1
+    return text[i + 1 : at]
+
+
+def _is_trigger_epoch(text: str, start: int, end: int) -> bool:
+    """Whether the datetime at text[start:end] dates the trigger, not an exposure.
+
+    It does when a trigger mark follows it ("UTC (T0)", "by Swift/BAT"), or when
+    the last cue in its own clause is the trigger rather than observation
+    language: "After the trigger by SVOM/ECLAIRs at ...", "Swift/BAT triggered
+    on GRB 260101A at ...". The clause, not the sentence, decides, so "ATCA
+    observed the GRB, first detected by Fermi, ... on 2023-11-20" keeps its date.
+    """
+    if _TRIGGER_MARK_AFTER_RE.match(text, end):
+        return True
+    clause = _clause_before(text, start)
+    trigger_at = -1
+    for cue in _TRIGGER_CUE_RE.finditer(clause):
+        if _OFFSET_BEFORE_CUE_RE.search(clause[: cue.start()]) is None:
+            trigger_at = cue.start()
+    if trigger_at < 0:
+        return False
+    observed_at = max((verb.start() for verb in _VERB_RE.finditer(clause)), default=-1)
+    # "detected by Fermi" is both a verb and a trigger cue; the trigger wins.
+    return trigger_at >= observed_at
+
+
+def _epoch_at(text: str, start: int, end: int) -> tuple[float, str] | None:
+    """The epoch the datetime at text[start:end] states.
+
+    A bare date is completed by a time of day written straight after it, when
+    there is one; otherwise it stays date-only.
+    """
+    pair = epoch_from_absolute(text[start:end])
+    if pair is None or not is_date_only(pair[1]):
+        return pair
+    more = _TIME_OF_DAY_AFTER_RE.match(text, end)
+    if more is None:
+        return pair
+    if more.group("clock"):
+        return epoch_from_absolute(f"{text[start:end]} {more.group('clock')}") or pair
+    mjd = float(more.group("mjd"))
+    # An MJD naming a different day than the date beside it is not its time.
+    return _to_pair(mjd) if math.floor(mjd) == math.floor(pair[0]) else pair
+
+
+def _time_first_epochs(text: str) -> Iterator[tuple[int, tuple[float, str]]]:
+    for m in _TIME_FIRST_RE.finditer(text):
+        if _is_trigger_epoch(text, m.start(), m.end()):
+            continue
+        pair = epoch_from_absolute(f"{m.group('date')} {m.group('clock')}")
+        if pair is not None:
+            yield m.start(), pair
+
+
+def _verb_first_epochs(text: str) -> Iterator[tuple[int, tuple[float, str]]]:
+    """Each datetime following observation language within its sentence.
+
+    Every datetime in reach of a verb is a candidate, not only the first, so a
+    trigger time standing between the verb and the exposure time is stepped
+    over rather than taken.
+    """
+    for verb in _VERB_RE.finditer(text):
+        reach_match = _SENTENCE_REACH_RE.match(text, verb.end())
+        reach = reach_match.end() if reach_match is not None else verb.end()
+        pos = verb.end()
+        while (m := _DATETIME_RE.search(text, pos)) is not None and m.start() <= reach:
+            pos = m.end()
+            if _is_trigger_epoch(text, m.start(), m.end()):
+                continue
+            pair = _epoch_at(text, m.start(), m.end())
+            if pair is not None:
+                yield m.start(), pair
+
+
+def _date_first_epochs(text: str) -> Iterator[tuple[int, tuple[float, str]]]:
+    for m in _OBS_EPOCH_REVERSED_RE.finditer(text):
+        start, end = m.start("date"), m.end("date")
+        if _is_trigger_epoch(text, start, end):
+            continue
+        # "On 2026-01-01 at 12:00 UT Swift/BAT triggered ..., and we observed":
+        # the date belongs to whatever the sentence says first.
+        if _TRIGGER_CUE_RE.search(text, end, m.start("verb")) is not None:
+            continue
+        pair = _epoch_at(text, start, end)
+        if pair is not None:
+            yield start, pair
+
+
+def _acquisition_epochs(text: str) -> Iterator[tuple[int, tuple[float, str]]]:
+    for m in _ACQUISITION_RE.finditer(text):
+        pair = epoch_from_absolute(f"{m.group('date')} {m.group('clock')}")
+        if pair is not None:
+            yield m.start("clock"), pair
+
+
+def _mjd_epochs(text: str) -> Iterator[tuple[int, tuple[float, str]]]:
+    for m in _MJD_MENTION_RE.finditer(text):
+        if _is_trigger_epoch(text, m.start(), m.end()):
+            continue
+        mjd = float(m.group("mjd"))
+        if _MJD_LO < mjd < _MJD_HI:
+            yield m.start(), _to_pair(mjd)
 
 
 # A spectroscopy circular states two clocks: the acquisition image, which is
@@ -206,17 +445,85 @@ def parse_acquisition_epoch(text: str) -> tuple[float, str] | None:
 def parse_observation_epoch(text: str) -> tuple[float, str] | None:
     """First absolute observation datetime stated in prose, as (obs_mjd, obs_time).
 
-    Looks for a calendar datetime immediately following observation language
-    ("observed ... 2026-06-05 03:41"). Used to time prose photometry lists whose
-    epoch lives in a separate sentence rather than a per-row column. None if none.
+    Looks for a calendar datetime following observation language ("observed ...
+    2026-06-05 03:41"), stepping over any that dates the trigger instead. Used
+    to time prose photometry lists whose epoch lives in a separate sentence
+    rather than a per-row column. A bare date gives a date-only pair, unless the
+    circular states a time of day for that date somewhere else. None if none.
     """
-    clock = _TIME_FIRST_RE.search(text)
-    if clock is not None:
-        return epoch_from_absolute(f"{clock.group('date')} {clock.group('clock')}")
-    match = _OBS_EPOCH_RE.search(text) or _OBS_EPOCH_REVERSED_RE.search(text)
-    if match is None:
-        return None
-    return epoch_from_absolute(match.group(1))
+    found: tuple[float, str] | None = None
+    for finder in (_time_first_epochs, _verb_first_epochs, _date_first_epochs):
+        for _, pair in finder(text):
+            precise = not is_date_only(pair[1])
+            if found is None:
+                if precise:
+                    return pair
+                found = pair
+            elif precise and math.floor(pair[0]) == math.floor(found[0]):
+                return pair
+    return found
+
+
+def stated_epochs(text: str) -> list[tuple[int, tuple[float, str]]]:
+    """Every exposure time the circular states, with the offset it is stated at.
+
+    Observation datetimes in any form parse_observation_epoch reads, acquisition
+    image times, and bare "MJD 61379.470" mentions; trigger times left out.
+    Sorted by position, so an epoch can be paired with the measurement it sits
+    beside when a circular states several.
+    """
+    found: dict[int, tuple[float, str]] = {}
+    for finder in (
+        _acquisition_epochs,
+        _time_first_epochs,
+        _verb_first_epochs,
+        _date_first_epochs,
+        _mjd_epochs,
+    ):
+        for pos, pair in finder(text):
+            found.setdefault(pos, pair)
+    return sorted(found.items())
+
+
+def _as_datetime(iso: str) -> datetime:
+    return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+
+
+def _trigger_times(text: str) -> Iterator[datetime]:
+    """Trigger times the circular states outright, then those it implies.
+
+    An implied one comes from an exposure time stated with its offset from the
+    trigger: "began at 2026-12-16T11:01:29 UTC, 304 seconds after T0".
+    """
+    implied: list[datetime] = []
+    for m in _DATETIME_RE.finditer(text):
+        pair = epoch_from_absolute(m.group(0))
+        if pair is None or is_date_only(pair[1]):
+            continue
+        if _is_trigger_epoch(text, m.start(), m.end()):
+            yield _as_datetime(pair[1])
+        elif (offset := _OFFSET_FROM_T0_AFTER_RE.match(text, m.end())) is not None:
+            seconds = (
+                float(offset.group("value")) * _OFFSET_UNIT_SECONDS[offset.group("unit")[0].lower()]
+            )
+            implied.append(_as_datetime(pair[1]) - timedelta(seconds=seconds))
+    for m in _TIME_FIRST_RE.finditer(text):
+        if not _is_trigger_epoch(text, m.start(), m.end()):
+            continue
+        pair = epoch_from_absolute(f"{m.group('date')} {m.group('clock')}")
+        if pair is not None:
+            yield _as_datetime(pair[1])
+    yield from implied
+
+
+def stated_trigger_epochs(text: str) -> list[float]:
+    """MJDs of every trigger time the circular states or implies."""
+    return [_to_pair(when)[0] for when in _trigger_times(text)]
+
+
+def stated_trigger_time(text: str) -> datetime | None:
+    """The trigger time T0 the circular states, or implies, if any."""
+    return next(_trigger_times(text), None)
 
 
 def _stated_mid_time(body: str, trigger_time: datetime | None) -> tuple[float, str] | None:
@@ -273,9 +580,8 @@ def resolve_object_epochs(extraction: CircularExtraction, body: str) -> set[int]
         pair = parse_observation_epoch(paragraph)
         if pair is None:
             continue
-        mjd, iso = pair
         for row in rows:
-            row.obs_mjd, row.obs_time = mjd, iso
+            apply_epoch(row, pair)
             timed.add(id(row))
         rows_by_object.pop(named[0], None)
     return timed
@@ -310,12 +616,10 @@ def resolve_observation_epoch(
     pair = _stated_mid_time(body, trigger_time) or parse_observation_epoch(body)
     if pair is None:
         return
-    mjd, iso = pair
     for row in pending:
-        row.obs_mjd = mjd
-        row.obs_time = iso
+        apply_epoch(row, pair)
     extraction.extraction_meta.notes.append(
-        f"observation epoch {iso} (single circular-level time) applied to all "
+        f"observation epoch {pair[1]} (single circular-level time) applied to all "
         f"{len(extraction.photometry)} photometry row(s)"
     )
 
@@ -352,7 +656,7 @@ def resolve_inline_offsets(
         pair = epoch_from_offset(trigger_time, offsets[0].value, offsets[0].unit)
         if pair is None:
             continue
-        row.obs_mjd, row.obs_time = pair
+        apply_epoch(row, pair)
 
 
 _INLINE_MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*"
@@ -408,7 +712,7 @@ def resolve_inline_dates(
             continue
         pair = _year_for(f"{found[0][0]} {found[0][1]}", published)
         if pair is not None:
-            row.obs_mjd, row.obs_time = pair
+            apply_epoch(row, pair)
 
 
 def _line_containing(body: str, value: float) -> str | None:
@@ -454,7 +758,7 @@ def resolve_stated_window(extraction: CircularExtraction, body: str) -> None:
         return
     for row in extraction.photometry:
         if row.obs_mjd is None and row.obs_time is None:
-            row.obs_mjd, row.obs_time = pair
+            apply_epoch(row, pair)
 
 
 def resolve_relative_epochs(extraction: CircularExtraction, trigger_time: datetime | None) -> None:
@@ -475,8 +779,7 @@ def resolve_relative_epochs(extraction: CircularExtraction, trigger_time: dateti
             resolved.add(pair)
     if len(resolved) != 1:
         return
-    (mjd, iso) = next(iter(resolved))
+    pair = next(iter(resolved))
     for row in extraction.photometry:
         if row.obs_mjd is None and row.obs_time is None:
-            row.obs_mjd = mjd
-            row.obs_time = iso
+            apply_epoch(row, pair)

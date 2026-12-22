@@ -57,3 +57,17 @@ def test_input_schema_keeps_event_and_photometry() -> None:
     props = schema.get("properties", {})
     assert "event" in props
     assert "photometry" in props
+
+
+def test_the_epoch_uncertainty_is_not_asked_of_the_model() -> None:
+    """circex derives obs_mjd_error from how an epoch was stated; the page never gives it."""
+    from circex.extract.llm.prompt import llm_grammar_schema
+
+    for schema in (
+        llm_input_schema(),
+        llm_grammar_schema(),
+        llm_grammar_schema(require_fields=True),
+    ):
+        photometry = schema["$defs"]["PhotometryExt"]["properties"]
+        assert "obs_mjd_error" not in photometry
+        assert "obs_mjd" in photometry
