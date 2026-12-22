@@ -1,0 +1,305 @@
+"""Guards that hold an extraction to what its circular's text supports.
+
+The cases are the ones Fritz showed: an ATCA 95 GHz "detection" read off the
+photon flux in a Fermi-LAT circular (GCN 46412), a magnitude of a source GCN
+46400 calls unrelated, and a host's photometric redshift with no measure
+(GCN 46404).
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from structlog.testing import capture_logs
+
+from circex.extract.guards import apply_text_guards, infer_redshift_measure
+from circex.extract.hybrid import HybridExtractor
+from circex.extract.protocol import Circular
+from circex.schema import CircularExtraction
+
+GCN_46412 = (
+    "R. Gupta (NASA GSFC) and N. Di Lalla (Stanford University) report on behalf of the "
+    "Fermi-LAT Collaboration:\n\n"
+    "On December 5, 2026 Fermi-LAT detected high-energy emission from GRB 261205A, which was "
+    "also detected by Fermi-GBM (trigger 818189848 / 261205790).\n\n"
+    "The best LAT on-ground location is found to be\n\n"
+    "RA, Dec = 98.59, -29.37 (degrees, J2000)\n\n"
+    "with an error radius of 0.26 deg (90% containment, statistical error only). This was 48 "
+    "deg from the LAT boresight at the time of the GBM trigger:\n\n"
+    "T0 = 18:57:23.20 UT.\n\n"
+    "The data from the Fermi-LAT show a significant increase in the event rate after the GBM "
+    "trigger that is spatially correlated with the GBM emission with high significance. The "
+    "photon flux above 100 MeV in the time interval**0-1000 s after the GBM trigger is "
+    "(4.8 +/- 1.2) E-6**ph/cm2/s.\n\n"
+    "The estimated photon index above 100 MeV is -2.0 +/- 0.2. The highest-energy photon is a "
+    "3.6 GeV event which is observed 38 seconds after the GBM trigger.\n"
+)
+
+# GCN 46400, from the limit to the source it disowns.
+GCN_46400 = (
+    "In our difference image we do not identify any sources within the NuSTAR uncertainty "
+    "region down to a 3-sigma upper limit of:\n\n"
+    "r > 25.0 (AB)\n\n"
+    "We note the presence of a source approximately 1’ from the NuSTAR localisation in "
+    "our stacked image, not seen in our archival image, Legacy Survey DR11 or Euclid DR1 at:"
+    "\n\n"
+    "R.A (J2000) : 05:43:38.77\n"
+    "Dec. (J2000) : -40:56:28.17\n\n"
+    "For this source, we measure a magnitude of r = 24.18 +/- 0.10 (AB). Given its "
+    "significant distance from the NuSTAR localisation, we interpret this source to be "
+    "unrelated. \n\n"
+    "Our photometry was calibrated using nearby stars from the Legacy Survey and is not "
+    "corrected for Galactic extinction.\n"
+)
+
+# GCN 46401: a radio limit, for a body that does state a flux density.
+RADIO_46401 = (
+    "The Stokes I continuum image is at 8.5 GHz. From the image rms noise of 10 µJy/beam, "
+    "we derive a 3σ upper limit of 30 µJy on the flux density of an unresolved radio "
+    "counterpart.\n"
+)
+
+ATCA_95GHZ: dict[str, Any] = {
+    "telescope": "ATCA",
+    "frequency_ghz": 95.0,
+    "flux_density": 4.8,
+    "flux_density_error": 1.2,
+    "flux_density_unit": "uJy",
+    "bandpass": "radio-95GHz",
+}
+
+
+def _llm(circular_id: int, **fields: Any) -> CircularExtraction:
+    return CircularExtraction.model_validate(
+        {"circular_id": circular_id, "extraction_meta": {"extractor": "llm"}, **fields}
+    )
+
+
+def _span(snippet: str) -> dict[str, Any]:
+    return {"start": 0, "end": len(snippet), "snippet": snippet}
+
+
+# ---- radio rows ----
+
+
+def test_46412_radio_row_from_a_circular_with_no_radio_content_is_dropped() -> None:
+    extraction = _llm(
+        46412,
+        photometry=[ATCA_95GHZ],
+        provenance={"photometry[0]": _span("(4.8 +/- 1.2) E-6**ph/cm2/s")},
+    )
+    guarded = apply_text_guards(extraction, GCN_46412)
+    assert guarded.photometry == []
+    assert guarded.provenance == {}
+
+
+def test_a_radio_value_written_only_as_a_photon_flux_is_dropped() -> None:
+    # The body states a flux density, so it is the value that gives the row away.
+    body = GCN_46412 + "\n" + RADIO_46401
+    extraction = _llm(
+        46412,
+        photometry=[
+            ATCA_95GHZ,
+            {"frequency_ghz": 8.5, "limiting_flux_density": 30.0, "flux_density_unit": "uJy"},
+        ],
+    )
+    guarded = apply_text_guards(extraction, body)
+    assert [(r.frequency_ghz, r.limiting_flux_density) for r in guarded.photometry] == [(8.5, 30.0)]
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["µJy", "μJy", "uJy", "microJy", "micro-Jy", "mJy", "milliJy", "Jy", "mJy/beam"],
+)
+def test_any_flux_density_unit_admits_a_radio_row(unit: str) -> None:
+    body = f"We detect a source at 10 GHz with a flux density of 42.2 +/- 4.5 {unit}."
+    extraction = _llm(1, photometry=[{"frequency_ghz": 10.0, "flux_density": 42.2}])
+    assert len(apply_text_guards(extraction, body).photometry) == 1
+
+
+def test_a_radio_value_written_only_as_an_energy_flux_is_dropped() -> None:
+    body = (
+        "The estimated flux of the flare is around 1.4 x 10^(-10) erg/s/cm^2 in 0.5-4.0 keV. "
+        "No radio counterpart is seen to 0.03 mJy."
+    )
+    extraction = _llm(1, photometry=[{"frequency_ghz": 5.5, "flux_density": 1.4}])
+    assert apply_text_guards(extraction, body).photometry == []
+
+
+def test_a_radio_value_the_circular_writes_as_a_flux_density_stays() -> None:
+    body = "We measure a flux density of 4.8 +/- 1.2 mJy at 95 GHz with ATCA."
+    extraction = _llm(1, photometry=[ATCA_95GHZ | {"flux_density_unit": "mJy"}])
+    assert len(apply_text_guards(extraction, body).photometry) == 1
+
+
+# ---- optical rows ----
+
+
+def test_46400_magnitude_of_the_unrelated_source_is_dropped() -> None:
+    extraction = _llm(
+        46400,
+        photometry=[
+            {"filter": "r", "mag": 24.18, "mag_error": 0.10},
+            {"filter": "r", "limiting_mag": 25.0, "limiting_mag_sigma": 3.0},
+        ],
+        provenance={
+            "photometry[0]": _span("r = 24.18 +/- 0.10"),
+            "photometry[1]": _span("r > 25.0"),
+            "photometry[1].limiting_mag": _span("25.0"),
+            "redshift": _span("z"),
+        },
+    )
+    guarded = apply_text_guards(extraction, GCN_46400)
+    assert [(r.mag, r.limiting_mag) for r in guarded.photometry] == [(None, 25.0)]
+    # The surviving row's provenance follows it to its new index.
+    assert set(guarded.provenance) == {
+        "photometry[0]",
+        "photometry[0].limiting_mag",
+        "redshift",
+    }
+    assert guarded.provenance["photometry[0]"].snippet == "r > 25.0"
+
+
+def test_trailing_zeros_still_place_a_value_in_the_unrelated_passage() -> None:
+    extraction = _llm(46400, photometry=[{"filter": "r", "mag": 24.180}])
+    assert apply_text_guards(extraction, GCN_46400).photometry == []
+
+
+def test_a_magnitude_the_body_never_writes_stays() -> None:
+    extraction = _llm(46400, photometry=[{"filter": "g", "mag": 23.71}])
+    assert len(apply_text_guards(extraction, GCN_46400).photometry) == 1
+
+
+def test_a_magnitude_also_written_outside_the_passage_stays() -> None:
+    body = GCN_46400 + "\nIn a second epoch the transient itself has r = 24.18 +/- 0.15.\n"
+    extraction = _llm(46400, photometry=[{"filter": "r", "mag": 24.18}])
+    assert len(apply_text_guards(extraction, body).photometry) == 1
+
+
+def test_a_circular_without_an_unrelated_source_keeps_every_magnitude() -> None:
+    body = "We detect the afterglow at r = 24.18 +/- 0.10 (AB)."
+    extraction = _llm(1, photometry=[{"filter": "r", "mag": 24.18}])
+    assert len(apply_text_guards(extraction, body).photometry) == 1
+
+
+# ---- redshift measure ----
+
+GCN_46404_HOST = (
+    "The source is 2.3” offset from B=18.75 mag galaxy with photo_z=0.04±0.01 (Legacy "
+    "Survey, DR11). This redshift suggests a distance of ~180 Mpc, implying a peak absolute "
+    "magnitude L=-16.8 AB mag."
+)
+GCN_46409_LINES = (
+    "Detection of a number of narrow emission lines allows us to securely measure the "
+    "redshift of the host (so far not catalogued) to be z = 0.0505 +/- 0.0001.\n\n\nThe "
+    "transient spectrum is a good match to the Ca-rich SN 2016hgs."
+)
+GCN_46422_GBM = (
+    "Assuming the optical transient AT2026alij is associated with GRB261201A, using the "
+    "redshift of z=0.0505 and the power law function with an exponential high-energy cutoff "
+    "spectrum, the isotropic equivalent energy of this GRB is Eiso=(7.9 +/- 1.0)E47 erg."
+)
+
+
+def test_a_photometric_redshift_is_named_photometric() -> None:
+    extraction = _llm(46404, redshift={"redshift": 0.04, "redshift_error": 0.01})
+    guarded = apply_text_guards(extraction, GCN_46404_HOST)
+    assert guarded.redshift is not None
+    assert guarded.redshift.redshift_measure == "photometric"
+
+
+def test_a_redshift_read_from_emission_lines_is_spectroscopic() -> None:
+    extraction = _llm(46409, redshift={"redshift": 0.0505})
+    guarded = apply_text_guards(extraction, GCN_46409_LINES)
+    assert guarded.redshift is not None
+    assert guarded.redshift.redshift_measure == "spectroscopic"
+
+
+def test_a_gamma_ray_spectrum_says_nothing_about_the_measure() -> None:
+    assert infer_redshift_measure(GCN_46422_GBM, 0.0505) is None
+
+
+def test_a_stated_measure_is_left_alone() -> None:
+    extraction = _llm(46404, redshift={"redshift": 0.04, "redshift_measure": "spectroscopic"})
+    guarded = apply_text_guards(extraction, GCN_46404_HOST)
+    assert guarded.redshift is not None
+    assert guarded.redshift.redshift_measure == "spectroscopic"
+
+
+def test_a_number_that_is_not_the_redshift_lends_it_no_context() -> None:
+    # "0.04" here is a magnitude error beside the word photometric.
+    body = "Our photometric calibration gives r = 21.30 +/- 0.04 against PS1."
+    assert infer_redshift_measure(body, 0.04) is None
+
+
+# ---- contract ----
+
+
+def test_the_guard_is_pure_and_idempotent() -> None:
+    extraction = _llm(
+        46400,
+        photometry=[{"filter": "r", "mag": 24.18}, {"filter": "r", "limiting_mag": 25.0}],
+        redshift={"redshift": 0.04},
+    )
+    before = extraction.model_dump()
+    once = apply_text_guards(extraction, GCN_46400 + GCN_46404_HOST)
+    twice = apply_text_guards(once, GCN_46400 + GCN_46404_HOST)
+    assert extraction.model_dump() == before
+    assert twice.model_dump() == once.model_dump()
+    assert len(once.photometry) == 1
+
+
+def test_every_drop_is_logged_with_its_reason() -> None:
+    extraction = _llm(46412, photometry=[ATCA_95GHZ])
+    with capture_logs() as logs:
+        apply_text_guards(extraction, GCN_46412)
+    drops = [entry for entry in logs if entry["event"] == "text_guard_dropped_row"]
+    assert len(drops) == 1
+    assert drops[0]["circular_id"] == 46412
+    assert "flux density" in drops[0]["reason"]
+
+
+# ---- the hybrid extractor applies them last ----
+
+
+class _Fixed:
+    def __init__(self, result: CircularExtraction, name: str) -> None:
+        self._result, self._name = result, name
+
+    @property
+    def extractor_id(self) -> str:
+        return self._name
+
+    def extract(self, circular: Circular) -> CircularExtraction:
+        return self._result
+
+
+def test_the_hybrid_extractor_strips_what_the_text_cannot_support() -> None:
+    regex = _llm(46412, localization={"ra": 98.59, "dec": -29.37, "ra_dec_error": 0.26})
+    llm = _llm(
+        46412,
+        photometry=[ATCA_95GHZ],
+        provenance={"photometry[0]": _span("(4.8 +/- 1.2) E-6**ph/cm2/s")},
+    )
+    merged = HybridExtractor(_Fixed(regex, "regex-v1"), _Fixed(llm, "fake-llm")).extract(
+        Circular(circular_id=46412, subject="GRB 261205A: Fermi-LAT detection", body=GCN_46412)
+    )
+    assert merged.photometry == []
+    assert not any(key.startswith("photometry") for key in merged.provenance)
+    assert merged.localization is not None and merged.localization.ra_dec_error == 0.26
+
+
+def test_the_hybrid_extractor_keeps_the_limit_and_drops_the_unrelated_magnitude() -> None:
+    regex = _llm(46400)
+    llm = _llm(
+        46400,
+        photometry=[
+            {"filter": "r", "mag": 24.18, "mag_error": 0.1},
+            {"filter": "r", "limiting_mag": 25.0},
+        ],
+    )
+    merged = HybridExtractor(_Fixed(regex, "regex-v1"), _Fixed(llm, "fake-llm")).extract(
+        Circular(circular_id=46400, subject="NuSTAR Transient 261130", body=GCN_46400)
+    )
+    assert [(r.mag, r.limiting_mag) for r in merged.photometry] == [(None, 25.0)]

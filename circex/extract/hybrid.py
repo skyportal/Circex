@@ -28,6 +28,7 @@ from __future__ import annotations
 import re
 
 from circex.data.telescopes import canonicalize_telescope
+from circex.extract.guards import apply_text_guards
 from circex.extract.protocol import Circular, Extractor
 from circex.extract.regex.mag_table import infer_bandpass_for
 from circex.extract.regex.redshift import disclaimed_value
@@ -339,4 +340,5 @@ class HybridExtractor(Extractor):
             prompt_version=getattr(self._llm, "prompt_version", None),
             notes=[redshift_note] if redshift_note else [],
         )
-        return CircularExtraction(**fields)  # type: ignore[arg-type]
+        merged = CircularExtraction(**fields)  # type: ignore[arg-type]
+        return apply_text_guards(merged, circular.body)
