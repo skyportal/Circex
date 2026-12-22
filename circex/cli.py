@@ -611,6 +611,11 @@ def post(
     # ---- extract ----
     cache = cache_db if extractor != "regex" else None
     extraction = _build_extractor(extractor, cache).extract(circular)
+    # Drop rows the circular's own text cannot support (a photon flux read as a
+    # radio point, a source the circular calls unrelated) before anything posts.
+    from circex.extract.guards import apply_text_guards
+
+    extraction = apply_text_guards(extraction, circular.body)
 
     # ---- map to SkyPortal actions ----
     imap: dict[str, int] = {}

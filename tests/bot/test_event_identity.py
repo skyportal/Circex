@@ -322,11 +322,72 @@ def test_a_stated_small_error_marks_the_position_refined() -> None:
     assert actions.source is not None and actions.source.refined
 
 
-def test_refined_cues_without_an_error_mark_it_refined() -> None:
-    stub = _Stub(c1={"localization": _loc(12.4, 56.7)})
-    refined = aggregate_event(
-        [_rec(1, "GRB 261216B: optical afterglow", body="the optical afterglow at")], stub
+def test_only_a_stated_small_error_marks_a_position_refined() -> None:
+    """Cue words alone never move a source: they also fire on restated coarse
+    positions, and two cue-ranked positions would move it back and forth."""
+    cued = aggregate_event(
+        [_rec(1, "GRB 261216B: optical afterglow", body="the optical afterglow at")],
+        _Stub(c1={"localization": _loc(12.4, 56.7)}),
     )
-    assert refined.source is not None and refined.source.refined
-    plain = aggregate_event([_rec(1, "GRB 261216B: Fermi GBM Final Real-time Localization")], stub)
-    assert plain.source is not None and not plain.source.refined
+    assert cued.source is not None and not cued.source.refined
+    stated = aggregate_event(
+        [_rec(1, "GRB 261216B: optical afterglow", body="the optical afterglow at")],
+        _Stub(c1={"localization": _loc(12.4, 56.7, 0.5 / 3600)}),
+    )
+    assert stated.source is not None and stated.source.refined
+
+
+# ---- a candidate on the event's own position is the event ------------------
+
+
+def test_a_counterpart_after_the_colon_is_still_a_candidate() -> None:
+    stub = _Stub(c2={"localization": _loc(2.7626, -51.0537), "photometry": [_row(20.1)]})
+    actions = aggregate_event(
+        [
+            _rec(1, "GRB 261201A: Fermi GBM Final Real-time Localization", "GRB 261201A"),
+            _rec(2, "GRB 261201A: LCO optical observations of AT 2026alij", "GRB 261201A"),
+        ],
+        stub,
+    )
+    assert [c.id for c in actions.candidate_sources] == ["AT2026alij"]
+
+
+def test_a_candidate_on_the_events_own_position_is_folded_into_the_event() -> None:
+    """An afterglow position from one circular and the same transient under a TNS
+    name from another, 0.5 arcsec apart, are one source."""
+    stub = _Stub(
+        c1={"localization": _loc(303.73743, 81.77884, 0.5 / 3600)},
+        c2={
+            "localization": _loc(303.73743 + 0.5 / 3600 / 0.143, 81.77884),
+            "photometry": [_row(19.2)],
+            "redshift": Redshift(redshift=1.1, redshift_measure="spectroscopic"),
+        },
+    )
+    actions = aggregate_event(
+        [
+            _rec(1, "GRB 261216B: SVOM/VT optical detection", "GRB 261216B"),
+            _rec(2, "GRB 261216B: GTC spectroscopy of AT 2026xyz", "GRB 261216B"),
+        ],
+        stub,
+        default_instrument_id=4,
+    )
+    assert actions.source is not None and actions.source.id == "GRB261216B"
+    assert actions.candidate_sources == ()
+    assert {p.obj_id for p in actions.photometry} == {"GRB261216B"}
+    assert actions.redshift == (1.1, None)
+    assert "AT2026xyz" in actions.source_aliases
+
+
+def test_a_candidate_a_few_arcsec_away_stays_its_own_source() -> None:
+    stub = _Stub(
+        c1={"localization": _loc(303.73743, 81.77884, 0.5 / 3600)},
+        c2={"localization": _loc(303.73743, 81.77884 + 10 / 3600), "photometry": [_row(19.2)]},
+    )
+    actions = aggregate_event(
+        [
+            _rec(1, "GRB 261216B: SVOM/VT optical detection", "GRB 261216B"),
+            _rec(2, "GRB 261216B: GOTO observations of AT 2026xyz", "GRB 261216B"),
+        ],
+        stub,
+    )
+    assert [c.id for c in actions.candidate_sources] == ["AT2026xyz"]

@@ -23,6 +23,7 @@ cross-reference graph the extractor already recovers — no event-search API nee
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Iterable, Mapping, MutableMapping
 from dataclasses import dataclass, replace
@@ -48,6 +49,7 @@ from circex.bot.skyportal_map import (
     record_actions,
     rekey_actions,
 )
+from circex.extract.guards import apply_text_guards
 from circex.extract.protocol import Circular, Extractor
 from circex.extract.regex.regex_events import extract_gcn_xrefs_with_positions
 from circex.schema import CircularExtraction, Span
@@ -440,7 +442,11 @@ class _Position:
 
     @property
     def refined(self) -> bool:
-        return (self.error is not None and self.precise) or (self.error is None and self.score > 0)
+        # Only a stated small error earns a move of an existing source. Text cues
+        # alone also fire on restated coarse positions, and two cue-ranked optical
+        # positions a few arcsec apart would otherwise move the source back and
+        # forth as circulars of the event arrive in different orders.
+        return self.error is not None and self.precise
 
 
 def _position(
@@ -450,6 +456,18 @@ def _position(
         return None
     precise = error is None or error <= MAX_SOURCE_POSITION_ERROR_DEG
     return _Position(precise, _position_score(item.record), -item.index, ra, dec, error)
+
+
+# Two positions this close are one object reported twice: survey and afterglow
+# astrometry of one transient agree to about an arcsecond.
+SAME_OBJECT_ARCSEC = 2.0
+
+
+def _separation_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
+    """Great-circle separation of two positions [arcsec] (haversine)."""
+    r1, d1, r2, d2 = map(math.radians, (ra1, dec1, ra2, dec2))
+    h = math.sin((d2 - d1) / 2) ** 2 + math.cos(d1) * math.cos(d2) * math.sin((r2 - r1) / 2) ** 2
+    return math.degrees(2 * math.asin(min(1.0, math.sqrt(h)))) * 3600.0
 
 
 def _unique(items: Iterable[str]) -> list[str]:
@@ -479,7 +497,10 @@ def aggregate_event(
         return SkyPortalActions(
             source=None, photometry=[], redshift=None, comments=[], skipped_rows=0
         )
-    extractions = [extractor.extract(_record_to_circular(r, trigger_time)) for r in records]
+    # The text guards run on every extraction, not only the hybrid's: an LLM
+    # extractor used on its own (claude-*, ollama) needs them just as much.
+    circulars = [_record_to_circular(r, trigger_time) for r in records]
+    extractions = [apply_text_guards(extractor.extract(c), c.body) for c in circulars]
     described = [
         _describe(i, rec, ext)
         for i, (rec, ext) in enumerate(zip(records, extractions, strict=True))
@@ -561,8 +582,12 @@ def aggregate_event(
             photometry.append(point if oid == point.obj_id else replace(point, obj_id=oid))
         for candidate in part.candidate_sources:
             cid = identity.obj(candidate.id)
-            note_candidate(cid)
             pos = _position(item, candidate.ra, candidate.dec, None)
+            if cid == event_id:
+                if pos is not None:
+                    event_positions.append(pos)
+                continue
+            note_candidate(cid)
             if pos is not None:
                 candidate_positions.setdefault(cid, []).append(pos)
         skipped_reasons.extend(part.skipped_reasons)
@@ -632,6 +657,31 @@ def aggregate_event(
             )
         )
 
+    # A candidate sitting on the event's own position is the event's counterpart
+    # under its survey or TNS name, not a second object: one source, not two at
+    # the same place. Its light curve and redshift go to the event.
+    aliases = identity.aliases
+    if source is not None and source.ra is not None and source.dec is not None:
+        folded = {
+            c.id
+            for c in candidates
+            if c.ra is not None
+            and c.dec is not None
+            and _separation_arcsec(source.ra, source.dec, c.ra, c.dec) <= SAME_OBJECT_ARCSEC
+        }
+        if folded:
+            candidates = [c for c in candidates if c.id not in folded]
+            photometry = [
+                replace(p, obj_id=source.id) if p.obj_id in folded else p for p in photometry
+            ]
+            for cid in sorted(folded):
+                event_redshifts.extend(candidate_redshifts.pop(cid, []))
+            aliases = (*aliases, *(c for c in sorted(folded) if c not in aliases))
+            comments.append(
+                f"{', '.join(sorted(folded))} sits on {source.id}'s position; "
+                f"posted as {source.id}."
+            )
+
     # A later circular routinely improves on the discovery circular's guess, so
     # take the best redshift rather than the first. `max` is stable, so equally
     # good ones keep the order the circulars arrived in.
@@ -661,7 +711,7 @@ def aggregate_event(
         skipped_rows=len(skipped_reasons),
         skipped_reasons=tuple(skipped_reasons),
         candidate_sources=tuple(candidates),
-        source_aliases=identity.aliases,
+        source_aliases=aliases,
         candidate_redshifts=candidate_z,
         extractions=tuple(d.extraction for d in kept),
     )

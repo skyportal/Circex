@@ -194,8 +194,10 @@ def test_an_upper_cased_name_is_spelled_as_the_event() -> None:
         [EP261221[46547], EP261221[46546]], RegexExtractor(), default_instrument_id=4
     )
     assert actions.source_aliases == ("EP261221a",)
-    assert actions.source is not None
-    assert actions.source.id == "EP261221a"
+    # 46546's only position is the WXT one, a 3 arcmin circle, so it places no
+    # source; the event keeps the one spelling regardless.
+    assert actions.source is None
+    assert all(p.obj_id == "EP261221a" for p in actions.photometry)
 
 
 def test_a_circular_naming_both_designations_knows_both_aliases() -> None:

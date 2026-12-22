@@ -196,10 +196,13 @@ def process_circular(
     if seen is not None:
         # Live idempotency: prime `seen` once per object from SkyPortal's existing
         # photometry so restarts don't re-post; then dedup within the session.
-        if prime is not None and primed is not None and obj_id not in primed:
-            for oid, filter_name, stored in prime(obj_id):
-                _remember(seen, oid, filter_name, stored)
-            primed.add(obj_id)
+        # Every source this circular writes to is primed, candidates included:
+        # their points are deduped against what SkyPortal already holds as well.
+        if prime is not None and primed is not None:
+            for planned_id in sorted(planned - primed):
+                for oid, filter_name, stored in prime(planned_id):
+                    _remember(seen, oid, filter_name, stored)
+                primed.add(planned_id)
         fresh = []
         for point in actions.photometry:
             if _is_duplicate(seen, point):
