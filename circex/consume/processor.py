@@ -27,26 +27,121 @@ class ProcessResult:
     status: str  # posted | nothing-postable
 
 
-# A photometry point is "already present" if the source already has a point in the
-# same filter within this many days of it. Tolerant on purpose: the same stacked
-# observation gets reported at its start / mid / end epoch across circulars (a few
-# to tens of minutes apart), and an exact-mjd key would treat those as new points
-# and duplicate them. ~0.02 d = ~29 min covers that without merging genuinely
-# distinct measurements of a transient in one band. No mag in the key: SkyPortal
-# converts magsys->AB on ingest, so the stored mag differs from the posted one.
+# A photometry point is "already present" if the source already has the same
+# kind of point in the same filter within _DEDUP_MJD_TOL days of it. Tolerant in
+# time on purpose: the same stacked observation gets reported at its start / mid
+# / end epoch across circulars (a few to tens of minutes apart), and an exact-mjd
+# key would treat those as new points and duplicate them. ~0.02 d = ~29 min
+# covers that. The window alone would also merge genuinely distinct measurements
+# -- a 10-minute series, a table with two epochs 7 min apart -- so it is held in
+# by three rules:
+#   - Points from one circular are its own distinct rows and are never merged
+#     with each other; the only repeat within a circular is the identical row
+#     seen again when its event is re-aggregated, which _SAME_ROW_MJD_TOL catches.
+#   - A detection and a limit are different statements, never one point.
+#   - Two magnitudes in the same magsys must also agree within _DEDUP_MAG_TOL.
+#     SkyPortal converts magsys->AB on ingest, so a stored point is compared by
+#     magnitude only against one posted in AB; across systems the time decides.
 _DEDUP_MJD_TOL = 0.02
+_DEDUP_MAG_TOL = 0.1
+# The same row, re-derived from the same circular: an identical mjd up to float
+# noise, well under a second.
+_SAME_ROW_MJD_TOL = 1e-5
 
-# Session memory: (obj_id, filter) -> mjds already present/posted.
-SeenPhotometry = dict[tuple[str, str], list[float]]
+
+@dataclass(frozen=True)
+class SeenPoint:
+    """What dedup needs to know about a point already present or posted."""
+
+    mjd: float
+    # The magnitude in `magsys`, or the limiting magnitude for a non-detection.
+    mag: float | None = None
+    magsys: str | None = None
+    # None when unknown: a point primed with its mjd alone.
+    is_limit: bool | None = None
+    circular_id: int | None = None
+
+
+# Session memory: (obj_id, filter) -> points already present/posted.
+SeenPhotometry = dict[tuple[str, str], list[SeenPoint]]
+# What a prime callback yields per stored point; a bare mjd is still accepted.
+PrimedPoint = tuple[str, str, float | SeenPoint]
+
+
+def _seen_point(point: Any) -> SeenPoint:
+    """A posted PhotometryPoint as dedup memory keeps it."""
+    mag = getattr(point, "mag", None)
+    limit = getattr(point, "limiting_mag", None)
+    is_limit: bool | None
+    if getattr(point, "zp", None) is not None:
+        # Flux space: no magnitude to compare, and a null flux is the limit.
+        is_limit, value = getattr(point, "flux", None) is None, None
+    elif mag is not None:
+        is_limit, value = False, mag
+    elif limit is not None:
+        is_limit, value = True, limit
+    else:
+        is_limit, value = None, None
+    altdata = getattr(point, "altdata", None)
+    circular = altdata.get("circex_circular_id") if isinstance(altdata, dict) else None
+    magsys = getattr(point, "magsys", None)
+    return SeenPoint(
+        mjd=float(point.mjd),
+        mag=float(value) if value is not None else None,
+        magsys=str(magsys).lower() if magsys else None,
+        is_limit=is_limit,
+        circular_id=circular if isinstance(circular, int) else None,
+    )
+
+
+def seen_point_from_skyportal(stored: dict[str, Any]) -> SeenPoint | None:
+    """A point as SkyPortal returns it, for priming dedup memory.
+
+    SkyPortal serves magnitudes in AB unless asked otherwise, with mag null for
+    a non-detection and its depth in limiting_mag. The circular a point came
+    from is in the altdata circex wrote with it. None when it has no mjd.
+    """
+    mjd = stored.get("mjd")
+    if mjd is None:
+        return None
+    mag, limit = stored.get("mag"), stored.get("limiting_mag")
+    value = mag if mag is not None else limit
+    altdata = stored.get("altdata")
+    circular = altdata.get("circex_circular_id") if isinstance(altdata, dict) else None
+    return SeenPoint(
+        mjd=float(mjd),
+        mag=float(value) if value is not None else None,
+        magsys=str(stored.get("magsys") or "ab").lower(),
+        is_limit=mag is None,
+        circular_id=circular if isinstance(circular, int) else None,
+    )
+
+
+def _same_observation(a: SeenPoint, b: SeenPoint, tol: float = _DEDUP_MJD_TOL) -> bool:
+    """Whether two points in one (object, filter) are one observation."""
+    same_circular = a.circular_id is not None and a.circular_id == b.circular_id
+    if abs(a.mjd - b.mjd) > (_SAME_ROW_MJD_TOL if same_circular else tol):
+        return False
+    if a.is_limit is not None and b.is_limit is not None and a.is_limit != b.is_limit:
+        return False
+    if a.mag is not None and b.mag is not None and a.magsys is not None and a.magsys == b.magsys:
+        return abs(a.mag - b.mag) <= _DEDUP_MAG_TOL
+    return True
 
 
 def _is_duplicate(seen: SeenPhotometry, point: Any, tol: float = _DEDUP_MJD_TOL) -> bool:
-    mjds = seen.get((point.obj_id, point.filter))
-    return mjds is not None and any(abs(m - point.mjd) <= tol for m in mjds)
+    known = seen.get((point.obj_id, point.filter))
+    if not known:
+        return False
+    candidate = _seen_point(point)
+    return any(_same_observation(m, candidate, tol) for m in known)
 
 
-def _remember(seen: SeenPhotometry, obj_id: str, filter_name: str, mjd: float) -> None:
-    seen.setdefault((obj_id, filter_name), []).append(mjd)
+def _remember(
+    seen: SeenPhotometry, obj_id: str, filter_name: str, point: float | SeenPoint
+) -> None:
+    entry = point if isinstance(point, SeenPoint) else SeenPoint(mjd=float(point))
+    seen.setdefault((obj_id, filter_name), []).append(entry)
 
 
 def process_circular(
@@ -59,7 +154,7 @@ def process_circular(
     instrument_map: dict[str, int] | None = None,
     default_instrument_id: int | None = None,
     seen: SeenPhotometry | None = None,
-    prime: Callable[[str], Iterable[tuple[str, str, float]]] | None = None,
+    prime: Callable[[str], Iterable[PrimedPoint]] | None = None,
     primed: set[str] | None = None,
     known_ids: dict[str, str] | None = None,
     exists: Callable[[str], bool] | None = None,
@@ -102,15 +197,18 @@ def process_circular(
         # Live idempotency: prime `seen` once per object from SkyPortal's existing
         # photometry so restarts don't re-post; then dedup within the session.
         if prime is not None and primed is not None and obj_id not in primed:
-            for oid, filter_name, mjd in prime(obj_id):
-                _remember(seen, oid, filter_name, mjd)
+            for oid, filter_name, stored in prime(obj_id):
+                _remember(seen, oid, filter_name, stored)
             primed.add(obj_id)
         fresh = []
         for point in actions.photometry:
             if _is_duplicate(seen, point):
                 continue
             fresh.append(point)
-            _remember(seen, point.obj_id, point.filter, point.mjd)
+            # Remembered as it goes, so a later circular in the same batch
+            # reporting this observation again is caught; this circular's own
+            # other rows are not, by the same-circular rule.
+            _remember(seen, point.obj_id, point.filter, _seen_point(point))
         skipped = len(actions.photometry) - len(fresh)
         actions = replace(actions, photometry=fresh)
 
@@ -133,7 +231,7 @@ def run(
     group_ids: list[int],
     instrument_map: dict[str, int] | None = None,
     default_instrument_id: int | None = None,
-    prime: Callable[[str], Iterable[tuple[str, str, float]]] | None = None,
+    prime: Callable[[str], Iterable[PrimedPoint]] | None = None,
     on_result: Callable[[ProcessResult], None] | None = None,
     exists: Callable[[str], bool] | None = None,
 ) -> list[ProcessResult]:

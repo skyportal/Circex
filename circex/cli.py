@@ -999,19 +999,23 @@ def consume(
         import requests
 
         exists = _skyportal_exists(url, token)
+        from circex.consume.processor import PrimedPoint, seen_point_from_skyportal
 
-        def prime(obj_id: str) -> list[tuple[str, str, float]]:
+        def prime(obj_id: str) -> list[PrimedPoint]:
             resp = requests.get(
                 f"{url.rstrip('/')}/sources/{obj_id}/photometry",
                 headers={"Authorization": f"token {token}"},
                 timeout=30,
             )
             pts = resp.json().get("data", []) if resp.status_code < 400 else []
-            return [
-                (obj_id, p.get("filter"), p.get("mjd"))
-                for p in pts
-                if p.get("filter") and p.get("mjd") is not None
-            ]
+            # Each stored point carries its magnitude (AB, null for a limit)
+            # and source circular, so dedup can tell distinct points apart.
+            primed: list[PrimedPoint] = []
+            for p in pts:
+                if not p.get("filter") or (stored := seen_point_from_skyportal(p)) is None:
+                    continue
+                primed.append((obj_id, p["filter"], stored))
+            return primed
 
     mode = "LIVE POST" if (live and token) else "DRY-RUN (nothing sent)"
     tag = ext.extractor_id + ("+classifier" if clf else "")
