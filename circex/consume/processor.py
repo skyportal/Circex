@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from circex.bot import aggregate_event
-from circex.bot.aggregate import gather_by_xref
+from circex.bot.aggregate import gather_by_xref, remember_aliases, resolve_aliases
 from circex.bot.poster import SkyPortalPoster
 from circex.extract.protocol import Extractor
 
@@ -61,8 +61,16 @@ def process_circular(
     seen: SeenPhotometry | None = None,
     prime: Callable[[str], Iterable[tuple[str, str, float]]] | None = None,
     primed: set[str] | None = None,
+    known_ids: dict[str, str] | None = None,
+    exists: Callable[[str], bool] | None = None,
 ) -> ProcessResult:
-    """Reconstruct the circular's event, aggregate it, and post the new photometry."""
+    """Reconstruct the circular's event, aggregate it, and post the new photometry.
+
+    `known_ids` is the run's memory of the event ids it has posted (alias ->
+    id posted under) and `exists(obj_id)` asks SkyPortal whether a source is
+    already there; with them an event that a circular names by another of its
+    designations still lands on the source it already has.
+    """
     circular_id = int(record.get("circularId") or 0)
     records = gather_by_xref(circular_id, fetch, max_hops=1)
     actions = aggregate_event(
@@ -72,10 +80,23 @@ def process_circular(
         default_instrument_id=default_instrument_id,
         group_ids=group_ids,
     )
-    if actions.source is None or not (actions.photometry or actions.redshift):
-        return ProcessResult(circular_id, None, 0, 0, "nothing-postable")
+    actions = resolve_aliases(actions, known=known_ids, exists=exists)
 
-    obj_id = actions.source.id
+    # Postable means a source to write and something to write to it: a point or
+    # a redshift for the event or for one of its candidates. A candidate carries
+    # its own light curve even while the event has no position of its own.
+    planned = {s.id for s in (actions.source, *actions.candidate_sources) if s is not None}
+    has_redshift = (actions.redshift is not None and actions.source is not None) or any(
+        cid in planned for cid, _, _ in actions.candidate_redshifts
+    )
+    if not planned or not (any(p.obj_id in planned for p in actions.photometry) or has_redshift):
+        return ProcessResult(circular_id, None, 0, 0, "nothing-postable")
+    # Only points with a source to go to are posted. The rest must not be
+    # remembered as posted either, or a candidate that gains a position in a
+    # later circular would have its earlier points skipped as duplicates.
+    actions = replace(actions, photometry=[p for p in actions.photometry if p.obj_id in planned])
+
+    obj_id = (actions.source or actions.candidate_sources[0]).id
     skipped = 0
     if seen is not None:
         # Live idempotency: prime `seen` once per object from SkyPortal's existing
@@ -98,6 +119,8 @@ def process_circular(
     # provenance survives in each photometry point's altdata.
     actions = replace(actions, comments=[])
     poster.post(actions)
+    if known_ids is not None:
+        remember_aliases(known_ids, actions)
     return ProcessResult(circular_id, obj_id, len(actions.photometry), skipped, "posted")
 
 
@@ -112,10 +135,12 @@ def run(
     default_instrument_id: int | None = None,
     prime: Callable[[str], Iterable[tuple[str, str, float]]] | None = None,
     on_result: Callable[[ProcessResult], None] | None = None,
+    exists: Callable[[str], bool] | None = None,
 ) -> list[ProcessResult]:
     """Drive the consumer over a stream of circulars with session idempotency."""
     seen: SeenPhotometry = {}
     primed: set[str] = set()
+    known_ids: dict[str, str] = {}
     results: list[ProcessResult] = []
     for record in records:
         result = process_circular(
@@ -129,6 +154,8 @@ def run(
             seen=seen,
             prime=prime,
             primed=primed,
+            known_ids=known_ids,
+            exists=exists,
         )
         results.append(result)
         if on_result is not None:

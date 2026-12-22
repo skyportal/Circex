@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -642,6 +643,39 @@ def post(
     console.print(render_plan(plan) or "(no actions)")
 
 
+def _skyportal_exists(url: str, token: str) -> Callable[[str], bool]:
+    """`exists(obj_id)`: whether SkyPortal already has a source under that id.
+
+    SkyPortal answers 404 for a missing or invisible source, and may also signal
+    failure as HTTP 200 with status="error", so only an explicit success counts.
+    A network error counts as "not there" (logged): the worst outcome is the
+    event's canonical id, which is what would have been used anyway.
+    """
+    from urllib.parse import quote
+
+    import requests
+    import structlog
+
+    log = structlog.get_logger(__name__)
+
+    def exists(obj_id: str) -> bool:
+        try:
+            resp = requests.get(
+                f"{url.rstrip('/')}/sources/{quote(obj_id, safe='')}",
+                headers={"Authorization": f"token {token}"},
+                timeout=30,
+            )
+            if resp.status_code >= 400:
+                return False
+            body = resp.json()
+        except (requests.RequestException, ValueError) as exc:
+            log.warning("skyportal_exists_failed", obj_id=obj_id, error=str(exc)[:200])
+            return False
+        return isinstance(body, dict) and body.get("status") == "success"
+
+    return exists
+
+
 @app.command()
 def event(
     seed: int = typer.Option(
@@ -679,7 +713,7 @@ def event(
     """
     import json as _json
 
-    from circex.bot import aggregate_event, gather_by_xref
+    from circex.bot import aggregate_event, gather_by_xref, resolve_aliases
     from circex.bot.poster import SkyPortalPoster, render_plan
     from circex.fetch.gcn_poller import fetch_circular
 
@@ -734,6 +768,11 @@ def event(
         group_ids=gids,
         event_name=event_name or None,
     )
+    # Live, write to whichever of the event's ids SkyPortal already has, so one
+    # event never becomes two sources. An explicit --event-name is the caller's
+    # choice and is left alone.
+    if live and token and url and not event_name:
+        actions = resolve_aliases(actions, exists=_skyportal_exists(url, token))
 
     poster = SkyPortalPoster(
         base_url=url or "https://skyportal.example/api", token=token or None, live=live
@@ -746,6 +785,8 @@ def event(
     console.print(
         f"circulars={len(records)}  extractor={extractor}  "
         f"source={src.id if src else 'NONE (no position found)'}  "
+        f"aliases={','.join(actions.source_aliases) or '-'}  "
+        f"candidates={','.join(c.id for c in actions.candidate_sources) or '-'}  "
         f"photometry={len(actions.photometry)}  redshift={'yes' if actions.redshift else 'no'}  "
         f"comments={len(actions.comments)}  skipped_rows={actions.skipped_rows}\n"
     )
@@ -953,8 +994,11 @@ def consume(
         raise typer.BadParameter("pass --from-dir or --kafka")
 
     prime = None
+    exists = None
     if live and token and url:
         import requests
+
+        exists = _skyportal_exists(url, token)
 
         def prime(obj_id: str) -> list[tuple[str, str, float]]:
             resp = requests.get(
@@ -993,6 +1037,7 @@ def consume(
         default_instrument_id=default_instrument_id,
         prime=prime,
         on_result=report,
+        exists=exists,
     )
 
 

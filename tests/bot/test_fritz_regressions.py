@@ -1,0 +1,643 @@
+"""End-to-end regressions from the Fritz cross-check of Circex's SkyPortal uploads.
+
+Each test replays real GCN circulars (public; excerpts copied verbatim, author
+lists and boilerplate trimmed) through the regex extractor, the event aggregate,
+the poster's plan and, where the finding was about a stream, the consumer. The
+findings: one event split across several source ids, a retraction still making
+a source, cited circulars about other events pulling their data in, and
+counterpart candidates merged into the trigger.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from circex.bot import aggregate_event, gather_by_xref
+from circex.bot.poster import SkyPortalPoster
+from circex.bot.skyportal_map import SkyPortalActions
+from circex.consume import process_circular, run
+from circex.extract.protocol import Circular
+from circex.extract.regex import RegexExtractor
+from circex.schema import CircularExtraction
+
+
+def _rec(cid: int, event_id: str | None, subject: str, body: str) -> dict[str, Any]:
+    return {"circularId": cid, "eventId": event_id, "subject": subject, "body": body}
+
+
+def _plan(actions: SkyPortalActions) -> list[tuple[str, str, dict[str, Any]]]:
+    return [(r["method"], r["path"], r["payload"]) for r in SkyPortalPoster().post(actions)]
+
+
+def _source_ids(plan: list[tuple[str, str, dict[str, Any]]]) -> list[str]:
+    return [p["id"] for m, path, p in plan if (m, path) == ("POST", "/sources")]
+
+
+def _photometry_ids(plan: list[tuple[str, str, dict[str, Any]]]) -> set[str]:
+    return {p["obj_id"] for m, path, p in plan if (m, path) == ("POST", "/photometry")}
+
+
+class _StatedError:
+    """The regex extractor, plus the error radius a circular states in degrees.
+
+    Another change teaches the extractor to read "with a statistical uncertainty
+    of 15.4 degrees"; until then these tests supply it, so that they test the
+    aggregate's handling of a stated region and not the parser.
+    """
+
+    extractor_id = "regex+stated-error"
+
+    def __init__(self) -> None:
+        self._inner = RegexExtractor()
+
+    def extract(self, circular: Circular) -> CircularExtraction:
+        extraction = self._inner.extract(circular)
+        stated = re.search(r"uncertainty of ([\d.]+) degrees", circular.body)
+        loc = extraction.localization
+        if stated and loc is not None and loc.ra_dec_error is None:
+            loc.ra_dec_error = float(stated.group(1))
+        return extraction
+
+
+class _Recorder(SkyPortalPoster):
+    """A dry-run poster that keeps every plan it made."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.plans: list[list[dict[str, Any]]] = []
+
+    def post(self, actions: SkyPortalActions) -> list[dict[str, Any]]:
+        plan = super().post(actions)
+        self.plans.append(plan)
+        return plan
+
+
+# ---- EP261221a: one transient, three ids on Fritz --------------------------
+
+EP261221 = {
+    46546: _rec(
+        46546,
+        "EP261221a",
+        "EP261221a: Einstein Probe detection of an X-ray transient",
+        "We report on the detection of an X-ray transient by the Wide-field X-ray Telescope "
+        "(WXT) on board the Einstein Probe (EP) mission, designated EP261221a. The transient "
+        "triggered EP-WXT (ID: 01709323409) at 2026-12-21T11:14:22 (UTC). The WXT position of "
+        "the source is R.A. = 33.939 deg, DEC = 17.759 deg (J2000) with an uncertainty of 3 "
+        "arcmin in radius (90% C.L. statistical and systematic).\n\n"
+        "No autonomous follow-up observation with the Follow-up X-ray Telescope (FXT) was "
+        "performed after the WXT onboard trigger. A Target-of-Opportunity observation with the "
+        "FXT was scheduled and carried out. Within the WXT error circle, an uncatalogued X-ray "
+        "source was detected at R.A. = 33.9493 deg, DEC = 17.7637 deg (J2000) with an "
+        "uncertainty of 20 arcsec in radius (90% C.L. statistical and systematic).",
+    ),
+    # No eventId, and a subject naming only the trigger number: the name comes
+    # from the extractor, which upper-cases it to "EP261221A".
+    46547: _rec(
+        46547,
+        None,
+        "EP-WXT trigger 01709323409:Xinglong  optical observations upper limits",
+        "Xinglong optical non-detection within the FXT error circleEinstein Probe/WXT discovered "
+        "the X-ray transient EP261221a (Ni et al., GCN Circ. 46546). FXT follow-up found an "
+        "uncatalogued X-ray source within the WXT error circle, a possible counterpart with a "
+        "20-arcsec error radius at 90% confidence (Ni et al., GCN Circ. 46546).\n\n"
+        "Xinglong imaging detected no optical counterpart within the FXT error circle down to "
+        "the achieved g-band limiting magnitude.",
+    ),
+    46548: _rec(
+        46548,
+        "EP261221a",
+        "EP261221a: J-band infrared counterpart candidate by the SYSU 80cm infrared telescope",
+        "We observed the field of EP261221a, detected by Einstein Probe (EP; K. R. Ni et al., "
+        "GCN 46546), using the Sun Yat-sen University (SYSU) 80 cm infrared telescope in the J "
+        "band. Our observations were carried out on 2026-12-21 from 13:17:57 to 13:27:51 UT "
+        "(from ~123.6 to ~133.5 minutes after the EP-WXT trigger) under cloudy conditions, using "
+        "stacked images in the J band (27 x 20 s, 540 s total exposure).\n\n"
+        "In the stacked image, we detect a point-like near-infrared source at the following "
+        "coordinates (J2000):\nRA = 02:15:48.5 (33.9522 deg) \nDec = +17:45:48.5 (+17.7635 deg) "
+        "\n\nThe source is located approximately 10 arcsec from the reported EP-FXT position "
+        "(RA = 33.9493 deg, Dec = +17.7637 deg; K. R. Ni et al., GCN 46546), within the quoted "
+        "20 arcsec error radius (90% confidence), and we measure the following magnitude using "
+        "PSF photometry:\nJ = 17.08 +/- 0.13 mag (Vega).",
+    ),
+    46552: _rec(
+        46552,
+        "GRB 261221A",
+        "GRB 261221A / EP261221a : Fermi-GBM Sub-Threshold Detection",
+        "Fermi-GBM had full spatial and temporal coverage of the transient EP261221a detected by "
+        "EP (Ni et al., GCN 46546). There was no Fermi-GBM onboard trigger around the EP trigger "
+        "time (T0 = 2026-12-21T11:14:22 UTC).",
+    ),
+    46553: _rec(
+        46553,
+        "EP261221a",
+        "EP261221a: TNG NIR afterglow detection",
+        "We observed the field of GRB EP261221a, detected by EP/WXT (Ni et al., GCN 46546) with "
+        "the Italian 3.6m TNG telescope equipped with the near-infrared camera NICS.\n"
+        "The observations were carried out in the J band, started on 2026-12-21 at 19:11:27 UT "
+        "(i.e. 8.0 hr after the burst) and lasted for about 1.2 hr.\n\n"
+        "From preliminary photometry, we detect the NIR counterpart (Zhou et al., GCN 46548) "
+        "with the following magnitude:\n\n"
+        "J = 19.0 +/- 0.1 (Vega; calibrated against the 2MASS catalogue),\n"
+        " at a mid-time of 8.6 hr after the trigger.",
+    ),
+    # Cites the GBM circular, so its aggregate knows the GRB name too.
+    46557: _rec(
+        46557,
+        "EP261221a",
+        "EP261221a: Gemini GMOS-S z-band detection",
+        "We observed the counterpart of EP261221a (Ni et al., GCN 46546, Zhou et al., GCN 46548, "
+        "Brivio et al., GCN 46553), also known as GRB 261221A (Ravasio et al., GCN 46552), with "
+        "GMOS on Gemini-S. Observations began at 22-12-2026 00:51:03 UT (13.6 hours post "
+        "trigger) and consisted of 16 short (60 s) exposures to avoid saturating the detector "
+        "given the bright Moon. At the location of the infrared counterpart reported by Zhou et "
+        "al. (GCN 46548) we clearly detect a source with a magnitude of z~20.9 (AB).",
+    ),
+}
+
+
+def _fetch_from(db: dict[int, dict[str, Any]]):
+    return lambda cid: db.get(cid)
+
+
+def test_the_ep261221_circulars_name_one_source() -> None:
+    """GCN 46547's body writes the name the regex upper-cases, and 46552 adds a GRB name;
+    Fritz got EP261221a, EP261221A and GRB261221A. The stream must write only one."""
+    poster = _Recorder()
+    results = run(
+        iter(EP261221[cid] for cid in sorted(EP261221)),
+        extractor=RegexExtractor(),
+        poster=poster,
+        fetch=_fetch_from(EP261221),
+        group_ids=[1],
+        default_instrument_id=4,
+    )
+    posted = [r for r in results if r.status == "posted"]
+    assert posted, "the trio must post something"
+    assert {r.obj_id for r in posted} == {"EP261221a"}
+    ids = {
+        req["payload"]["id"] for plan in poster.plans for req in plan if req["path"] == "/sources"
+    }
+    assert ids == {"EP261221a"}
+    points = {
+        req["payload"]["obj_id"]
+        for plan in poster.plans
+        for req in plan
+        if req["path"] == "/photometry"
+    }
+    assert points == {"EP261221a"}
+
+
+def test_an_upper_cased_name_is_spelled_as_the_event() -> None:
+    """Seeded by GCN 46547 the event used to be named "EP261221A", a second source."""
+    actions = aggregate_event(
+        [EP261221[46547], EP261221[46546]], RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source_aliases == ("EP261221a",)
+    assert actions.source is not None
+    assert actions.source.id == "EP261221a"
+
+
+def test_a_circular_naming_both_designations_knows_both_aliases() -> None:
+    actions = aggregate_event(
+        [EP261221[46552], EP261221[46546]], RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source_aliases == ("GRB261221A", "EP261221a")
+
+
+def test_the_gemini_circular_lands_on_the_source_skyportal_already_has() -> None:
+    """GCN 46557's aggregate is canonically GRB261221A (it gathers 46552); SkyPortal
+    already has EP261221a, so that is where its writes go."""
+    poster = _Recorder()
+    result = process_circular(
+        EP261221[46557],
+        extractor=RegexExtractor(),
+        poster=poster,
+        fetch=_fetch_from(EP261221),
+        group_ids=[1],
+        default_instrument_id=4,
+        exists=lambda obj_id: obj_id == "EP261221a",
+    )
+    assert result.status == "posted"
+    assert result.obj_id == "EP261221a"
+    assert {req["payload"]["id"] for req in poster.plans[0] if req["path"] == "/sources"} == {
+        "EP261221a"
+    }
+
+
+def test_without_an_existing_alias_the_canonical_grb_name_is_used() -> None:
+    result = process_circular(
+        EP261221[46557],
+        extractor=RegexExtractor(),
+        poster=SkyPortalPoster(),
+        fetch=_fetch_from(EP261221),
+        group_ids=[1],
+        default_instrument_id=4,
+        exists=lambda obj_id: False,
+    )
+    assert result.obj_id == "GRB261221A"
+
+
+# ---- sb26121801: a retraction must not make a source ------------------------
+
+SB26121801 = {
+    46491: _rec(
+        46491,
+        "sb26121801",
+        "SVOM trigger sb26121801 is not a GRB",
+        "At 2026-12-18T11:36:02 SVOM issued an alert with burst-id: sb26121801 (GCN #46486).\n\n"
+        "After dedicated analysis of ECLAIRs shadowgram, we discovered this event is not a "
+        "transient event but caused by coding noise from Cyg X-2 visible in the field of view.",
+    ),
+    46486: _rec(
+        46486,
+        "GRB 261218C",
+        "GRB 261218C: SVOM detection of a possible burst",
+        "At 2026-12-18T11:36:02 UTC (T0), SVOM/ECLAIRs triggered and located the gamma-ray "
+        "burst GRB 261218C (SVOM burst-id sb26121801).\n\n"
+        "The localization of the best alert is R.A., Dec. 64.3993, 81.1646 degrees:\n"
+        "R.A. (J2000) = 4h17m35.84s\nDec. (J2000) = 81d09m52.57s\n with a 90% confidence level "
+        "(C.L.) radius of 9.21 arcmin (including systematic error of 2 arcmin added in "
+        "quadrature).",
+    ),
+}
+
+
+def test_the_svom_retraction_creates_no_source() -> None:
+    """GCN 46491 withdraws sb26121801; Fritz still got a source at 46486's position."""
+    records = gather_by_xref(46491, _fetch_from(SB26121801))
+    actions = aggregate_event(records, RegexExtractor(), default_instrument_id=4, group_ids=[1])
+    assert actions.source is None
+    assert actions.candidate_sources == ()
+    assert actions.photometry == []
+    assert any("withdraws" in c for c in actions.comments)
+    assert _plan(actions) == []
+
+
+# ---- cross-references to other events --------------------------------------
+
+GRB251222A = {
+    43203: _rec(
+        43203,
+        "GRB 251222A",
+        "GRB 251222A / EP251222b: SVOM/VT optical rebrightening",
+        "SVOM/VT performed an automatic slew on the burst GRB 251222A (SVOM trigger "
+        "reference:sb25122206) triggered by SVOM/ECLAIRs (Yang et al., GCN 43188). The "
+        "observation began at 2025-12-22T17:09:44 UTC, i.e. 238 seconds after T0, in the VT_B "
+        "(400nm-650nm) and VT_R (650nm-1000nm) channels simultaneously.\n\n"
+        "With the data received, the optical counterpart (Palmerio et al., GCN 43819; An et al., "
+        "GCN 43194) was rising at early time to the peak of VT_R~17.37+/-0.02 mag at 389 sec. "
+        "The measurements are derived in AB magnitude as follows: \n\n\n"
+        " mid-time   |  exposure time   | band | mag (AB)\n"
+        "------------|----------------- |-------------------\n"
+        "  263 sec   |  50 sec          | VT_B |  18.27+/-0.03\n"
+        "  263 sec   |  50 sec          | VT_R |  17.57+/-0.02\n",
+    ),
+    # Cited by 43203 through a typo (the real citation is GCN 43189): another
+    # event entirely, whose limits Fritz shows on GRB251222A.
+    43819: _rec(
+        43819,
+        "sb26021801",
+        "sb26021801: SVOM/C-GFT upper limit",
+        "We observed the field of sb26021801 detected by SVOM/ECLAIRs (Tan et al., GCN 43778) "
+        "with LATIOS on SVOM/C-GFT. Observations started at 2026-02-18T16:23:38 UTC, ~11.14 hr "
+        "after the trigger. \n\n"
+        "| Mid_t - T0 (hr)| Exposure Time (s) | Band | Upper Limit (AB) |\n"
+        "|----------------|-------------------|------|------------------|\n"
+        "| 11.67          | 20×90              | i    |  20.7           |\n"
+        "| 11.95          | 20×90              | g    |  20.7           |\n"
+        "| 12.23          | 20×90              | r    |  20.9           |\n",
+    ),
+}
+
+
+def test_a_mistyped_citation_does_not_bring_another_events_limits() -> None:
+    records = gather_by_xref(43203, _fetch_from(GRB251222A))
+    assert [r["circularId"] for r in records] == [43203, 43819]
+    actions = aggregate_event(records, RegexExtractor(), default_instrument_id=4)
+    assert actions.source_aliases == ("GRB251222A", "EP251222b")
+    assert {p.altdata["circex_circular_id"] for p in actions.photometry} == {43203}
+    assert [e.circular_id for e in actions.extractions] == [43203]
+    assert any("GCN 43819 (sb26021801)" in c for c in actions.comments)
+
+
+def test_a_comparison_citation_of_another_burst_is_left_out() -> None:
+    """A comparison ("fainter than GRB 221009A (GCN 32632)") is a citation, not
+    the same event: GRB 221009A's position, light curve and redshift stay off."""
+    db = {
+        46900: _rec(
+            46900,
+            "GRB 261230A",
+            "GRB 261230A: optical afterglow",
+            "We detect the optical afterglow of GRB 261230A at RA = 150.1234, Dec = +20.4321 "
+            "(J2000). Observed on 2026-12-30 03:00 UTC, r = 19.5 +/- 0.05, much fainter than "
+            "GRB 221009A at a similar epoch (GCN 32632).",
+        ),
+        # A stand-in for the cited circular: its own name, position, photometry
+        # and redshift, all of which must stay with GRB 221009A.
+        32632: _rec(
+            32632,
+            "GRB 221009A",
+            "GRB 221009A: optical afterglow and redshift",
+            "The optical afterglow of GRB 221009A is at RA = 288.26452, Dec = +19.77350 (J2000). "
+            "Observed on 2022-10-10 03:00 UTC, r = 16.6 +/- 0.05. Absorption lines give a "
+            "redshift z = 0.151.",
+        ),
+    }
+    actions = aggregate_event(
+        gather_by_xref(46900, _fetch_from(db)), RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source is not None
+    assert actions.source.id == "GRB261230A"
+    assert abs(actions.source.ra - 150.1234) < 1e-6
+    assert {p.altdata["circex_circular_id"] for p in actions.photometry} == {46900}
+    assert actions.redshift is None
+    assert any("GCN 32632 (GRB221009A)" in c for c in actions.comments)
+
+
+EP261216 = {
+    46465: _rec(
+        46465,
+        "EP261216a",
+        "EP261216a: Global MASTER-Net observations report",
+        "MASTER-Tunka robotic telescope located in Russia (Applied Physics Institute, Irkutsk "
+        "State University) was pointed to the EP261216a ( EP Team at NAOC/CAS et al., GCN "
+        "46462) errorbox  89 sec after notice time and 2480 sec after trigger time at "
+        "2026-12-16 12:54:31 UT, with upper limit up to  15.7 mag.",
+    ),
+    46462: _rec(
+        46462,
+        "EP261216a",
+        "EP261216a/GRB 261216B: Einstein Probe detection of an X-ray transient",
+        "We report on the detection of an X-ray transient by the Wide-field X-ray Telescope "
+        "(WXT) on board the Einstein Probe (EP) mission, designated EP261216a. We note that "
+        "EP261216a is spatially consistent with GRB 261216B previously reported by Zhao et al., "
+        "GCN 46456.",
+    ),
+}
+
+
+def test_designations_that_share_a_subject_are_one_event() -> None:
+    """ "EP261216a/GRB 261216B" ties the EP name to the GRB name, which wins."""
+    actions = aggregate_event(
+        gather_by_xref(46465, _fetch_from(EP261216)), RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source_aliases == ("GRB261216B", "EP261216a")
+
+
+# ---- GRB 261201A: two candidates in a 15-degree GBM box --------------------
+
+GRB261201A = {
+    46395: _rec(
+        46395,
+        "GRB 261201A",
+        "GRB 261201A: Fermi GBM Final Real-time Localization",
+        "At 03:00:07 UT on 1 Dec 2026, the Fermi Gamma-ray Burst Monitor (GBM) triggered and "
+        "located GRB 261201A (trigger 817786812.027794 / 261201125).\n\n"
+        "The on-ground calculated location, using the Fermi GBM trigger data, is RA = 352.3, "
+        "Dec = -45.4 (J2000 degrees, equivalent to J2000 23h 29m, -45d 23'), with a statistical "
+        "uncertainty of 15.4 degrees.",
+    ),
+    46404: _rec(
+        46404,
+        "GRB 261201A",
+        "GRB 261201A: GOTO detects two fading optical sources within the Fermi localisation "
+        "of a short GRB",
+        "We report on optical observations with the Gravitational-wave Optical Transient "
+        "Observer (GOTO; Steeghs et al. 2022, Dyer et al. 2024) in response to the Fermi/GBM "
+        "alert GRB 261201A (Fermi GBM Team, GCN #46395), a short GRB.\n\n"
+        "Observations covering the localisation area began at 2026-12-01 09:56:47 UT, (+6.94h "
+        "post trigger) and continued through to 2026-12-03 11:56:27 UT (+56.94h post trigger)."
+        "\n\nWithin the GRB localisation, we identify 2 fading transients with constraining "
+        "pre-trigger limits.\n\n"
+        "GOTO26ncg/AT2026alij (RA,Dec = 2.762596, -51.05367) is located within the 49% credible "
+        "region and was detected at L=19.58±0.08 AB mag at 2026-12-01 10:28:34 UT (t0 +7.47h). "
+        "Two further detections were made: L=19.44 ± 0.06 AB mag (t0 +8.59h) and L=19.54 ± 0.09 "
+        "(+9.71h). In pre-trigger stacked ATLAS data (forced photometry service, Shingles et al. "
+        "(2021)) taken between 2026-11-30 19:37:18 UT and 2026-11-30 20:07:04 UT (t0 -7.38h) we "
+        "do not detect a transient with a 5-sigma limit m_o > 20.3 mag.\n"
+        "The source is 2.3” offset from B=18.75 mag galaxy with photo_z=0.04±0.01 (Legacy "
+        "Survey, DR11).\n\n"
+        "GOTO26nca/AT2026alhu (RA,Dec = 14.297061, -36.5905) is located within the 75% credible "
+        "region and was detected at L=19.71±0.11 AB mag at 2026-12-01 10:08:48 UT (t0 + 7.14h). "
+        "Two further detections were made with L= 19.64 ± 0.07 (+7.71h) and L=20.06 ± 0.18 "
+        "(+55.18h). The transient is not detected in images taken at 2026-11-30 10:11:52 UT "
+        "(-16.8h) with 5-sigma limit L>20.44 AB mag.\n"
+        "It is 5.7” offset from the B=15.59 mag galaxy ESO 351-G 024 with spec_z=0.0567±0.0005 "
+        "(1998MNRAS.300..417R ) implying a distance of ~260 Mpc.\n\n"
+        "We stress that given the current dataset, we cannot rule out unrelated SN phenomena.",
+    ),
+    46408: _rec(
+        46408,
+        "GRB 261201A",
+        "GRB 261201A: LCO optical observations of AT 2026alij",
+        "We observed the transient AT 2026alij (O'Neill et al., GCN 46404), identified by GOTO as "
+        "a potential candidate counterpart to the short GRB 261201A (Fermi GBM team, GCN 46395). "
+        "We used the 1-m telescopes located at Sutherland Observatory (South Africa) equipped "
+        "with the SINISTRO instrument. Observations consisted of 6 x 300 s exposures in the SDSS "
+        "r band, though only the first 3 images were usable. Observations started at 21:02:55 "
+        "UT on 2026 December 4.\n\n"
+        "After performing image subtraction of our data against Dark Energy Survey archival "
+        "images, we detect AT 2026alij with an AB magnitude:\n\n"
+        "r  = 21.0 +/- 0.04 (mid-time 3.76 d post trigger)",
+    ),
+    46409: _rec(
+        46409,
+        "GRB 261201A",
+        "GRB 261201A: ENGRAVE VLT/X-shooter classification of the type-Ib SN 2026alij (likely "
+        "Ca-rich)",
+        "We observed AT 2026alij, the fast fading transient discovered by O’Neill et al. (GCN "
+        "46404; see also Sanchez-Sierras et al., GCN 46408), contained in the sky localisation "
+        "region of the short GRB 261201A (Fermi GBM team, GCN 46395). Our data were secured "
+        "using the X-shooter spectrograph, covering the wavelength range 3000-21000 AA, and our "
+        "observations began on 2026 December 5 at 01:21:25 UT (3.93 days after the Fermi "
+        "trigger).\n\n\n"
+        "In our acquisition image, we measure a magnitude r = 20.65 +/- 0.10 (AB), though we "
+        "caution that this value is likely affected by the underlying host galaxy contribution."
+        "\n\nDetection of a number of narrow emission lines allows us to securely measure the "
+        "redshift of the host (so far not catalogued) to be z = 0.0505 +/- 0.0001.\n\n\n"
+        "The transient spectrum is a good match to the Ca-rich SN 2016hgs (De et al. 2018, "
+        "doi:10.3847/1538-4357/aadf8e) at -4 to -5 days before peak.",
+    ),
+    46425: _rec(
+        46425,
+        "GRB 261201A",
+        "GRB 261201A: T80S Optical Follow up of AT 2026alhu",
+        "We obtained optical imaging of AT 2026alhu (GOTO26nca; O'Neill et al., GCN 46404), one "
+        "of two fading transients reported in the Fermi GBM localization of the short GRB "
+        "261201A (Fermi GBM Team, GCN 46395), with the T80S 0.8-m robotic telescope and T80S-Cam "
+        "imager (1.4x1.4 deg) at Cerro Tololo.\n\n"
+        "We detect AT 2026alhu in both difference images at the GOTO position (RA, Dec = "
+        "00:57:11.29, -36:35:25.8; J2000). PSF photometry on the subtracted frames gives:\n\n"
+        "MJD | Filter | Mag | Uncertainty \n"
+        "61380.06586 | r | 20.4 | 0.1 \n"
+        "61380.08585 | i | 20.2 | 0.1\n\n"
+        "The source is consistent with being in ESO 351-G 024 (z = 0.0567; O'Neill et al., GCN "
+        "46404).",
+    ),
+}
+
+# The seed: a late circular citing the whole flurry, about one of the candidates.
+GRB261201A_SEED = _rec(
+    46558,
+    "GRB 261201A",
+    "GRB 261201A / SN 2026alij: WS1000 R,V SN optical observations",
+    "We observed the SN 2026alij (GOTO26ncg/AT2026alij) initially detected in gamma-rays as GRB "
+    "261201A by Fermi/GBM, GCN 46395) and discovered in optic (O'Neill et al. GCN 46404) with "
+    "the 1-m WS1000 telescope of the Obstech observatory in Chile.\n\n"
+    "With the exception of the observations from 2026 December 6, for which only an upper limit "
+    "was obtained, we detected a transient at the location reported by (O'Neill et al. GCN "
+    "46404): RA, Dec (J2000) = 2.762596, -51.05367), later  observed by (Sanchez-Sierras et "
+    "al., GCN 46408; Santos et al., GCN 46425).\n\n"
+    "At the redshift of z = 0.0505 (Cheng et al., GCN 46409), the Rc = 19.47 at 16.1 days in our "
+    "observations corresponds to an absolute magnitude of SN about M_R = -17.4.",
+)
+
+
+def _grb261201a_actions() -> SkyPortalActions:
+    records = [GRB261201A_SEED, *GRB261201A.values()]
+    return aggregate_event(records, _StatedError(), default_instrument_id=4, group_ids=[1])
+
+
+def test_the_gbm_centroid_is_not_a_source() -> None:
+    actions = _grb261201a_actions()
+    assert actions.source is None
+    assert actions.source_aliases == ("GRB261201A",)
+    assert any("error region (15.400 deg)" in c for c in actions.comments)
+    plan = _plan(actions)
+    assert "GRB261201A" not in _source_ids(plan)
+    assert not [path for m, path, _ in plan if path.startswith("/sources/GRB261201A")]
+
+
+def test_each_candidate_becomes_its_own_source() -> None:
+    actions = _grb261201a_actions()
+    candidates = {c.id: (round(c.ra, 4), round(c.dec, 4)) for c in actions.candidate_sources}
+    assert candidates == {"AT2026alij": (2.7626, -51.0537), "AT2026alhu": (14.297, -36.5905)}
+
+
+def test_each_candidate_carries_its_own_photometry() -> None:
+    actions = _grb261201a_actions()
+    by_object: dict[str, set[tuple[int, float | None]]] = {}
+    for point in actions.photometry:
+        by_object.setdefault(point.obj_id, set()).add(
+            (point.altdata["circex_circular_id"], point.mag)
+        )
+    assert set(by_object) == {"AT2026alij", "AT2026alhu"}
+    # GOTO's discovery points split by the paragraph naming each candidate.
+    assert {(46404, 19.58), (46404, 19.44), (46404, 19.54)} <= by_object["AT2026alij"]
+    assert {(46404, 19.71), (46404, 19.64), (46404, 20.06)} <= by_object["AT2026alhu"]
+    # Follow-ups about one candidate go to it, never to the other or to the GRB.
+    assert (46408, 21.0) in by_object["AT2026alij"]
+    assert (46409, 20.65) in by_object["AT2026alij"]
+    assert not {c for c, _ in by_object["AT2026alhu"]} & {46408, 46409}
+    plan = _plan(actions)
+    assert _photometry_ids(plan) == {"AT2026alij", "AT2026alhu"}
+
+
+def test_the_spectroscopic_redshift_goes_to_its_candidate() -> None:
+    actions = _grb261201a_actions()
+    z = {cid: value for cid, value, _ in actions.candidate_redshifts}
+    assert z["AT2026alij"] == 0.0505
+    assert z["AT2026alhu"] == 0.0567
+    plan = _plan(actions)
+    assert ("PATCH", "/sources/AT2026alij") in [(m, p) for m, p, _ in plan]
+    patch = next(pl for m, p, pl in plan if (m, p) == ("PATCH", "/sources/AT2026alij"))
+    assert patch["redshift"] == 0.0505
+
+
+def test_a_multi_candidate_report_seeded_alone_still_splits_by_paragraph() -> None:
+    """GCN 46404 is the first circular naming the candidates; the stream sees it
+    with only the GBM circular behind it.
+
+    The extractor reads one position from it, in AT2026alij's paragraph, so only
+    that candidate can be created yet. AT2026alhu's points are still its own and
+    wait for a position rather than landing on the GRB.
+    """
+    actions = aggregate_event(
+        [GRB261201A[46404], GRB261201A[46395]], _StatedError(), default_instrument_id=4
+    )
+    assert actions.source is None
+    assert [c.id for c in actions.candidate_sources] == ["AT2026alij"]
+    assert {p.obj_id for p in actions.photometry} == {"AT2026alij", "AT2026alhu"}
+    assert any("Candidate AT2026alhu not created" in c for c in actions.comments)
+    assert _photometry_ids(_plan(actions)) == {"AT2026alij"}
+
+
+# ---- IceCube-261123A: the candidate's point is not the neutrino's -------------
+
+ICECUBE261123A = {
+    46345: _rec(
+        46345,
+        "IceCube-261123A",
+        "IceCube-261123A - IceCube observation of a high-energy neutrino candidate track-like "
+        "event",
+        "On 26-11-23 at 06:54:16.99 UT IceCube detected a track-like event with a moderate "
+        "probability of being of astrophysical origin. \n\n"
+        "Date: 26-11-23\nTime: 06:54:16.99 UT\nRA: 320.45 (+1.59/-1.35 deg 90% PSF containment) "
+        "J2000\nDec: 24.58 (+1.68/-1.56 deg 90% PSF containment) J2000",
+    ),
+    46370: _rec(
+        46370,
+        "IceCube-261123A",
+        "IceCube-261123A: One candidate from the Zwicky Transient Facility",
+        "As part of the ZTF neutrino follow up program (Stein et al. 2023), we observed the "
+        "localization region of the neutrino event IceCube-261123A (Zegarelli et. al, GCN 46345) "
+        "with the Palomar 48-inch telescope, equipped with the 47 square degree ZTF camera "
+        "(Bellm et al. 2019, Graham et al. 2019). We started observations in the g- and r-band "
+        "beginning at 2026-11-24 01:35 UTC, approximately 18.7 hours after event time.\n\n"
+        "+---------------------------------------------------------------------------------+\n"
+        "| ZTF Name     | IAU Name   | RA (deg)    | DEC (deg)   | Filter | Mag   | MagErr |\n"
+        "+---------------------------------------------------------------------------------+\n"
+        "| ZTF26accqpcr | AT2026ahvn | 320.8718982 | +25.3739940 | r      | 19.29 | 0.05   |\n"
+        "+---------------------------------------------------------------------------------+\n",
+    ),
+    46386: _rec(
+        46386,
+        "IceCube-261123A",
+        "Classification of AT 2026ahvn in the errorbox of IceCube-261123A",
+        "We report the classification of AT2026ahvn (Sollerman et al., TNSTR4416), transient "
+        "candidate within the error area of the IceCube-261123A high-energy neutrino track-like "
+        "event (Zegarelli, GCN 46345) identified by Eranhalodi et al., GCN 46370.\n\n"
+        "The spectrum is consistent with a type I SN about 15-20 days after peak. The redshift is "
+        "uncertain and no secure host association is available, as the transient appears "
+        "hostless. We derive good matches at z = 0.075 with a SN Ia and at z = 0.1 with a SN "
+        "Ic-BL.",
+    ),
+    46398: _rec(
+        46398,
+        "IceCube-261123A",
+        "IceCube-261123A: Classification of SN 2026ahvn as a Type Ia supernova",
+        "We observed ZTF26accqpcr/SN 2026ahvn, reported as a possible counterpart (Eranhalodi et "
+        "al., GCN 46370) to IceCube-261123A (Zegarelli et al., GCN 46345).\n\n"
+        "The spectrum matches well to templates of a Type Ia supernova, and the transient is "
+        "therefore unrelated to the neutrino.",
+    ),
+    46429: _rec(
+        46429,
+        "IceCube-261123A",
+        "IceCube-261123A: BOOTES-4/MET optical upper limit at the position of SN 2026ahvn",
+        "We observed the position of SN 2026ahvn (ZTF26accqpcr, originally AT 2026ahvn) with the "
+        "BOOTES-4/MET robotic telescope at Lijiang Observatory, China. ZTF reported the transient "
+        "at RA = 320.871898 deg, Dec = +25.373994 deg within the 90% localization region of "
+        "IceCube-261123A (Eranhalodi et al., GCN 46370; Zegarelli et al., GCN 46345).\n"
+        "Observations began on 2026 December 5 at 13:05:39 UT. We obtained 20 unfiltered "
+        "exposures of 60 s each. In the coadded image, we find no significant source at the "
+        "reported position of the supernova, to a 5-sigma limiting magnitude of 19.57.",
+    ),
+}
+
+
+def test_the_ztf_candidates_photometry_is_not_the_neutrinos() -> None:
+    records = [ICECUBE261123A[46429], *(ICECUBE261123A[c] for c in (46370, 46345, 46398, 46386))]
+    actions = aggregate_event(records, RegexExtractor(), default_instrument_id=4, group_ids=[1])
+    assert actions.source_aliases == ("IceCube-261123A",)
+    assert {p.obj_id for p in actions.photometry} == {"AT2026ahvn"}
+    assert [c.id for c in actions.candidate_sources] == ["AT2026ahvn"]
+    candidate = actions.candidate_sources[0]
+    assert (round(candidate.ra, 4), round(candidate.dec, 4)) == (320.8719, 25.374)
+    # The ZTF position is the candidate's, never the neutrino's.
+    assert actions.source is None or abs(actions.source.ra - 320.8719) > 0.1
+    assert {cid for cid, _, _ in actions.candidate_redshifts} <= {"AT2026ahvn"}
+    plan = _plan(actions)
+    assert _photometry_ids(plan) == {"AT2026ahvn"}
+    assert "IceCube-261123A" not in _photometry_ids(plan)

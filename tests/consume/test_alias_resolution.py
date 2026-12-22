@@ -1,0 +1,247 @@
+"""Tests for the consumer's alias resolution and what counts as postable (circex/consume)."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Any
+
+from circex.bot import remember_aliases, resolve_aliases
+from circex.bot.poster import SkyPortalPoster
+from circex.bot.skyportal_map import PhotometryPoint, SkyPortalActions, SourceUpsert
+from circex.consume import process_circular, run
+from circex.extract.protocol import Circular
+from circex.schema import CircularExtraction, ExtractionMeta, Localization, PhotometryExt
+
+
+def _point(obj_id: str) -> PhotometryPoint:
+    return PhotometryPoint(
+        obj_id=obj_id,
+        mjd=61395.8,
+        filter="2massj",
+        magsys="vega",
+        instrument_id=1,
+        mag=19.0,
+        magerr=0.1,
+        limiting_mag=19.0,
+    )
+
+
+def _event(aliases: tuple[str, ...]) -> SkyPortalActions:
+    return SkyPortalActions(
+        source=SourceUpsert(id=aliases[0], ra=33.95, dec=17.76),
+        photometry=[_point(aliases[0])],
+        redshift=None,
+        comments=[],
+        skipped_rows=0,
+        source_aliases=aliases,
+    )
+
+
+def test_an_alias_posted_earlier_in_the_run_wins() -> None:
+    actions = resolve_aliases(_event(("GRB261221A", "EP261221a")), known={"EP261221a": "EP261221a"})
+    assert actions.source is not None and actions.source.id == "EP261221a"
+    assert [p.obj_id for p in actions.photometry] == ["EP261221a"]
+
+
+def test_skyportal_is_asked_in_priority_order() -> None:
+    asked: list[str] = []
+
+    def exists(obj_id: str) -> bool:
+        asked.append(obj_id)
+        return obj_id == "EP261221a"
+
+    actions = resolve_aliases(_event(("GRB261221A", "EP261221a")), exists=exists)
+    assert actions.source is not None and actions.source.id == "EP261221a"
+    assert asked == ["GRB261221A", "EP261221a"]
+
+
+def test_when_the_canonical_id_exists_nothing_moves() -> None:
+    original = _event(("GRB261221A", "EP261221a"))
+    assert resolve_aliases(original, exists=lambda _: True) is original
+
+
+def test_with_nothing_existing_the_canonical_id_stays() -> None:
+    original = _event(("GRB261221A", "EP261221a"))
+    assert resolve_aliases(original, exists=lambda _: False) is original
+
+
+def test_a_single_alias_is_left_alone_without_session_memory() -> None:
+    asked: list[str] = []
+    original = _event(("EP261221a",))
+    assert resolve_aliases(original, exists=lambda i: asked.append(i) or True) is original
+    assert asked == []
+
+
+def test_session_memory_carries_an_alias_learned_earlier() -> None:
+    """Posted as GRB261221A by an aggregate that knew both names; a later one
+    knowing only the EP name follows it."""
+    known: dict[str, str] = {}
+    remember_aliases(known, _event(("GRB261221A", "EP261221a")))
+    assert known == {"GRB261221A": "GRB261221A", "EP261221a": "GRB261221A"}
+    actions = resolve_aliases(_event(("EP261221a",)), known=known)
+    assert actions.source is not None and actions.source.id == "GRB261221A"
+
+
+def test_nothing_is_remembered_without_a_source() -> None:
+    known: dict[str, str] = {}
+    remember_aliases(known, replace(_event(("GRB261221A",)), source=None))
+    assert known == {}
+
+
+# ---- what the consumer posts ------------------------------------------------
+
+
+class _Stub:
+    extractor_id = "stub"
+
+    def __init__(self, by_id: dict[int, dict[str, Any]]) -> None:
+        self._by_id = by_id
+
+    def extract(self, circular: Circular) -> CircularExtraction:
+        return CircularExtraction(
+            circular_id=circular.circular_id,
+            extraction_meta=ExtractionMeta(extractor="stub"),
+            **self._by_id.get(circular.circular_id, {}),
+        )
+
+
+def _row(mag: float, mjd: float) -> PhotometryExt:
+    return PhotometryExt(filter="r", bandpass="sdssr", mag=mag, mag_error=0.1, obs_mjd=mjd)
+
+
+class _Recorder(SkyPortalPoster):
+    def __init__(self) -> None:
+        super().__init__()
+        self.plans: list[list[dict[str, Any]]] = []
+
+    def post(self, actions: SkyPortalActions) -> list[dict[str, Any]]:
+        plan = super().post(actions)
+        self.plans.append(plan)
+        return plan
+
+
+def test_a_candidate_is_posted_while_the_event_has_no_position() -> None:
+    """The consumer used to call this nothing-postable: no event source."""
+    records = {
+        1: {"circularId": 1, "eventId": "GRB 261201A", "subject": "GRB 261201A: GBM", "body": ""},
+        2: {
+            "circularId": 2,
+            "eventId": "GRB 261201A",
+            "subject": "GRB 261201A: LCO optical observations of AT 2026alij",
+            "body": "cites GCN 1",
+        },
+    }
+    stub = _Stub(
+        {
+            1: {"localization": Localization(ra=352.3, dec=-45.4, ra_dec_error=15.4)},
+            2: {
+                "localization": Localization(ra=2.7626, dec=-51.0537),
+                "photometry": [_row(21.0, 61378.9)],
+            },
+        }
+    )
+    poster = _Recorder()
+    result = process_circular(
+        records[2],
+        extractor=stub,
+        poster=poster,
+        fetch=records.get,
+        group_ids=[1],
+        default_instrument_id=1,
+        seen={},
+    )
+    assert result.status == "posted"
+    assert result.obj_id == "AT2026alij"
+    assert result.photometry_posted == 1
+    assert [(r["method"], r["path"]) for r in poster.plans[0]] == [
+        ("POST", "/sources"),
+        ("POST", "/photometry"),
+    ]
+
+
+def test_points_waiting_for_a_source_are_posted_once_it_has_one() -> None:
+    """A candidate's first circular has no position for it; its points must not
+    be remembered as posted, or the circular that finally places it skips them."""
+    records = {
+        1: {
+            "circularId": 1,
+            "eventId": "GRB 261201A",
+            "subject": "GRB 261201A: XRT afterglow",
+            "body": "",
+        },
+        2: {
+            "circularId": 2,
+            "eventId": "GRB 261201A",
+            "subject": "GRB 261201A: LCO optical observations of AT 2026alij",
+            "body": "cites GCN 1",
+        },
+        3: {
+            "circularId": 3,
+            "eventId": "GRB 261201A",
+            "subject": "GRB 261201A / SN 2026alij: position",
+            "body": "cites GCN 2",
+        },
+    }
+    stub = _Stub(
+        {
+            1: {
+                "localization": Localization(ra=150.0, dec=20.0),
+                "photometry": [_row(18.0, 61376.0)],
+            },
+            2: {"photometry": [_row(21.0, 61378.9)]},
+            3: {"localization": Localization(ra=2.7626, dec=-51.0537)},
+        }
+    )
+    poster = _Recorder()
+    results = run(
+        iter([records[1], records[2], records[3]]),
+        extractor=stub,
+        poster=poster,
+        fetch=records.get,
+        group_ids=[1],
+        default_instrument_id=1,
+    )
+    alij_points = [
+        req["payload"]["mag"]
+        for plan in poster.plans
+        for req in plan
+        if req["path"] == "/photometry" and req["payload"]["obj_id"] == "AT2026alij"
+    ]
+    assert alij_points == [21.0]
+    assert results[2].status == "posted"
+
+
+def test_run_hands_the_exists_callback_to_each_circular() -> None:
+    records = {
+        1: {
+            "circularId": 1,
+            "eventId": "GRB 261221A",
+            "subject": "GRB 261221A / EP261221a : Fermi-GBM",
+            "body": "",
+        }
+    }
+    stub = _Stub(
+        {
+            1: {
+                "localization": Localization(ra=33.95, dec=17.76),
+                "photometry": [_row(19.0, 61395.8)],
+            }
+        }
+    )
+    asked: list[str] = []
+
+    def exists(obj_id: str) -> bool:
+        asked.append(obj_id)
+        return obj_id == "EP261221a"
+
+    results = run(
+        iter([records[1]]),
+        extractor=stub,
+        poster=SkyPortalPoster(),
+        fetch=records.get,
+        group_ids=[1],
+        default_instrument_id=1,
+        exists=exists,
+    )
+    assert results[0].obj_id == "EP261221a"
+    assert asked == ["GRB261221A", "EP261221a"]
