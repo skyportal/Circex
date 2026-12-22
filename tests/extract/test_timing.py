@@ -831,3 +831,79 @@ def test_apply_epoch_sets_and_clears_the_flag() -> None:
     assert row.obs_mjd_error == 0.5
     apply_epoch(row, (61390.477, "2026-12-16T11:27:00Z"))
     assert row.obs_mjd_error is None
+
+
+# ---- what is not an exposure time, found across the December 2026 circulars ----
+
+
+def test_a_mission_launch_date_is_not_an_observation_epoch() -> None:
+    # The boilerplate closing every EP circular (GCN 46282); with the trigger
+    # time stepped over, nothing else in it dates an exposure.
+    text = (
+        "The transient triggered EP-WXT (ID: 01709322538) at 2026-11-15T00:22:13 (UTC).\n\n"
+        "Launched on January 9, 2024, EP is a space X-ray observatory to monitor the "
+        "soft X-ray sky."
+    )
+    assert parse_observation_epoch(text) is None
+
+
+def test_the_ends_of_a_data_span_are_not_an_observation_epoch() -> None:
+    # GCN 46402 (Fermi-LAT)
+    text = (
+        "A new 6.0 sigma excess of gamma rays was detected in an analysis of the "
+        "integrated LAT data (100 MeV - 1 TeV) between 2008-08-04 and 2026-11-23."
+    )
+    assert parse_observation_epoch(text) is None
+
+
+def test_two_observations_are_not_a_span() -> None:
+    # GCN 46420: "and" joins two exposures here, so the first one stands.
+    text = (
+        "The first and second ToO observations started at 2026-12-06T10:08:15.917 UTC "
+        "and 2026-12-07T23:22:58.917 UTC, about 15.18 hr and 28.43 hr post trigger."
+    )
+    result = parse_observation_epoch(text)
+    assert result is not None and result[1].startswith("2026-12-06T10:08:15")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # GCN 46258 (MASTER): an offset from the trigger, then the exposure's time.
+        (
+            "MASTER-Kislovodsk robotic telescope was pointed to the GRB261113.60 16 sec "
+            "after notice time and 74 sec after trigger time at 2026-11-13 14:32:14 UT. "
+            "On our first (10s exposition) image the error box is covered.",
+            "2026-11-13T14:32:14Z",
+        ),
+        # GCN 46405: the trigger named again inside a bracketed aside.
+        (
+            "MASTER-Tavrida started inspect of the Fermi GRB261204.20 (trigger No "
+            "818052300,22h 43m 57.36s , +35d 11m 31.2s, R=4.93) errorbox 29640 sec after "
+            "trigger time at 2026-12-04 12:58:55 UT, with upper limit up to 19.1.",
+            "2026-12-04T12:58:55Z",
+        ),
+        # GCN 46547: the offset comes after the datetime.
+        (
+            "We obtained g-band images with the Xinglong 2.16-m telescope. The stack "
+            "midpoint was on 2026 December 21 at 12:11:26 UT, 0.95 h after the EP/WXT "
+            "trigger (Ni et al., GCN Circ. 46546).",
+            "2026-12-21T12:11:26Z",
+        ),
+    ],
+)
+def test_an_exposure_dated_from_the_trigger_is_read(text: str, expected: str) -> None:
+    result = parse_observation_epoch(text)
+    assert result is not None
+    assert result[1] == expected
+
+
+def test_a_t_minus_t0_column_header_does_not_make_its_rows_trigger_times() -> None:
+    # GCN 46522: the "t_mid-T0" header measures from the trigger, it does not date it.
+    text = (
+        "The observation details are as follows.\n\n"
+        "Date       UT_start  t_mid-T0  exp.  filter obj   +/- err  UL    tel.\n"
+        "2026-12-18 19:51:10  0.20057   2*300 Rc     20.99 +/- 0.09 22.5  1-m\n"
+    )
+    result = parse_observation_epoch(text)
+    assert result is not None and result[1] == "2026-12-18T19:51:10Z"

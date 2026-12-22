@@ -210,10 +210,17 @@ _WITHIN_SENTENCE = r"(?:(?!(?<![A-Z])\.\s+[A-Z])[\s\S]){0,200}?"
 # 02:09:00 UT". Captures the first datetime that follows an observation verb.
 # "Trigger" is not one: a circular dates the trigger as often as its own
 # exposures, usually first, and reading T0 as the epoch stamps every row at the
-# burst itself.
+# burst itself. An offset from the trigger is, though: "74 sec after trigger
+# time at 2026-11-13 14:32:14 UT" dates an exposure that long after T0.
+# The nouns sharing a stem ("observatory", "detector", "imager") are left out:
+# "EP is a space X-ray observatory" says nothing about when anything was seen.
+_AFTER_TRIGGER = (
+    r"\d\s*(?:s|sec|seconds?|ks|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\s+"
+    r"after\s+(?:the\s+)?(?:[\w/-]+\s+){0,2}?trigger"
+)
 _VERB = (
-    r"(?:observ|imag|obtain|acquir|expos|integrat|detect|begin|began"
-    r"|start|monitor|carried\s+out|on\s+target)\w*"
+    r"(?:observ(?!ator)|imag(?!er)|obtain|acquir|expos|integrat|detect(?!or)|begin|began"
+    rf"|start|monitor|carried\s+out|on\s+target|{_AFTER_TRIGGER})\w*"
 )
 _VERB_RE = re.compile(_VERB, re.IGNORECASE)
 # "Observations started at 23:15 UT on August 18th 2017" puts the time before
@@ -254,9 +261,9 @@ _TRIGGER_FACILITY = (
     r"|Konus(?:-Wind)?|MAXI|AGILE|GECAM|Insight-HXMT|HXMT|IPN|CALET|AstroSat|IceCube"
     r"|LIGO|Virgo|KAGRA|LVK)"
 )
-# "T0", "T_0", "T_{0}", but not "T0+5 min", which is an offset rather than the
-# trigger's own time.
-_T0 = r"\bT_?\{?0\}?(?!\w|\s*[-+]\s*\d)"
+# "T0", "T_0", "T_{0}", but not "T0+5 min" or a "t-T0" column header, which
+# measure from the trigger rather than date it.
+_T0 = r"(?<![-\u2212\u2013])\bT_?\{?0\}?(?!\w|\s*[-+]\s*\d)"
 # Words that put the datetime they lead up to on the trigger.
 _TRIGGER_CUE_RE = re.compile(
     rf"\btrigger(?:ed|s|ing)?\b|{_T0}|\bburst\s+time\b"
@@ -293,13 +300,15 @@ _SENTENCE_END_RE = re.compile(r"(?<![A-Z])\.\s+[A-Z]|\n[ \t]*\n")
 
 
 def _clause_before(text: str, at: int) -> str:
-    """The clause leading up to `at`.
+    """The clause leading up to `at`, with any bracketed aside taken out.
 
     It runs back to a sentence end, a comma or semicolon, or the bracket `at`
-    sits inside. A bracketed aside on the way (a citation, a trigger ID) is
-    stepped over rather than ending it, since its commas are its own.
+    sits inside. A bracketed aside on the way (a citation, "(trigger No
+    818052300, ...)") is stepped over rather than ending it, and left out, since
+    its commas and its words are its own.
     """
     depth = 0
+    kept: list[str] = []
     i = at - 1
     stop = max(0, at - _CLAUSE_CHARS)
     while i >= stop:
@@ -310,10 +319,25 @@ def _clause_before(text: str, at: int) -> str:
             if depth == 0:
                 break
             depth -= 1
-        elif depth == 0 and (ch in ",;" or _SENTENCE_END_RE.match(text, i)):
-            break
+        elif depth == 0:
+            if ch in ",;" or _SENTENCE_END_RE.match(text, i):
+                break
+            kept.append(ch)
         i -= 1
-    return text[i + 1 : at]
+    return "".join(reversed(kept))
+
+
+def _trigger_cues(segment: str) -> list[int]:
+    """Where `segment` names the trigger as the thing a datetime dates.
+
+    A trigger measured from ("2.4 hours after the BAT trigger") dates nothing,
+    and is left out.
+    """
+    return [
+        cue.start()
+        for cue in _TRIGGER_CUE_RE.finditer(segment)
+        if _OFFSET_BEFORE_CUE_RE.search(segment[: cue.start()]) is None
+    ]
 
 
 def _is_trigger_epoch(text: str, start: int, end: int) -> bool:
@@ -328,15 +352,54 @@ def _is_trigger_epoch(text: str, start: int, end: int) -> bool:
     if _TRIGGER_MARK_AFTER_RE.match(text, end):
         return True
     clause = _clause_before(text, start)
-    trigger_at = -1
-    for cue in _TRIGGER_CUE_RE.finditer(clause):
-        if _OFFSET_BEFORE_CUE_RE.search(clause[: cue.start()]) is None:
-            trigger_at = cue.start()
-    if trigger_at < 0:
+    cues = _trigger_cues(clause)
+    if not cues:
         return False
     observed_at = max((verb.start() for verb in _VERB_RE.finditer(clause)), default=-1)
     # "detected by Fermi" is both a verb and a trigger cue; the trigger wins.
-    return trigger_at >= observed_at
+    return cues[-1] >= observed_at
+
+
+# "Launched on January 9, 2024, EP is a space X-ray observatory": the mission's
+# own history, in the boilerplate closing many circulars.
+_LAUNCH_RE = re.compile(r"\blaunch(?:ed|es|ing)?\b", re.IGNORECASE)
+# "between 2008-08-04 and 2026-11-23": the ends of a span of data, not of an
+# exposure, when they are days apart. Only "between" or "from" opens one: "the
+# two observations started at D1 and D2" names two exposures, not a span.
+_SPAN_SEPARATOR = r"(?:\s+(?:and|to|until)\s+|\s*[-\u2013]\s*)"
+_SPAN_OPENS_RE = re.compile(r"\b(?:between|from)\s+\Z", re.IGNORECASE)
+_SPAN_END_AFTER_RE = re.compile(
+    rf"\s*(?:UTC?\b)?{_SPAN_SEPARATOR}(?P<other>{_DATE}{_TIME})", re.IGNORECASE
+)
+_SPAN_START_BEFORE_RE = re.compile(
+    rf"\b(?:between|from)\s+(?P<other>{_DATE}{_TIME})\s*(?:UTC?\b)?{_SPAN_SEPARATOR}\Z",
+    re.IGNORECASE,
+)
+
+
+def _is_span_end(text: str, start: int, end: int, here: float) -> bool:
+    """Whether the datetime at text[start:end] opens or closes a span a day or more long."""
+    opens = _SPAN_OPENS_RE.search(text, max(0, start - 20), start) is not None
+    after = _SPAN_END_AFTER_RE.match(text, end) if opens else None
+    before = _SPAN_START_BEFORE_RE.search(text, max(0, start - 80), start)
+    for m in (after, before):
+        other = epoch_from_absolute(m.group("other")) if m is not None else None
+        if other is not None and abs(other[0] - here) >= 1.0:
+            return True
+    return False
+
+
+def _is_exposure_epoch(text: str, start: int, end: int, here: float) -> bool:
+    """Whether the datetime at text[start:end], stating MJD `here`, can date an exposure.
+
+    Not when it is the trigger's time, the mission's launch date, or one end of
+    a span of data days long.
+    """
+    if _is_trigger_epoch(text, start, end):
+        return False
+    if _LAUNCH_RE.search(_clause_before(text, start)) is not None:
+        return False
+    return not _is_span_end(text, start, end, here)
 
 
 def _epoch_at(text: str, start: int, end: int) -> tuple[float, str] | None:
@@ -360,10 +423,8 @@ def _epoch_at(text: str, start: int, end: int) -> tuple[float, str] | None:
 
 def _time_first_epochs(text: str) -> Iterator[tuple[int, tuple[float, str]]]:
     for m in _TIME_FIRST_RE.finditer(text):
-        if _is_trigger_epoch(text, m.start(), m.end()):
-            continue
         pair = epoch_from_absolute(f"{m.group('date')} {m.group('clock')}")
-        if pair is not None:
+        if pair is not None and _is_exposure_epoch(text, m.start(), m.end(), pair[0]):
             yield m.start(), pair
 
 
@@ -380,25 +441,22 @@ def _verb_first_epochs(text: str) -> Iterator[tuple[int, tuple[float, str]]]:
         pos = verb.end()
         while (m := _DATETIME_RE.search(text, pos)) is not None and m.start() <= reach:
             pos = m.end()
-            if _is_trigger_epoch(text, m.start(), m.end()):
-                continue
             pair = _epoch_at(text, m.start(), m.end())
-            if pair is not None:
+            if pair is not None and _is_exposure_epoch(text, m.start(), m.end(), pair[0]):
                 yield m.start(), pair
 
 
 def _date_first_epochs(text: str) -> Iterator[tuple[int, tuple[float, str]]]:
     for m in _OBS_EPOCH_REVERSED_RE.finditer(text):
         start, end = m.start("date"), m.end("date")
-        if _is_trigger_epoch(text, start, end):
+        pair = _epoch_at(text, start, end)
+        if pair is None or not _is_exposure_epoch(text, start, end, pair[0]):
             continue
         # "On 2026-01-01 at 12:00 UT Swift/BAT triggered ..., and we observed":
         # the date belongs to whatever the sentence says first.
-        if _TRIGGER_CUE_RE.search(text, end, m.start("verb")) is not None:
+        if _trigger_cues(text[end : m.start("verb")]):
             continue
-        pair = _epoch_at(text, start, end)
-        if pair is not None:
-            yield start, pair
+        yield start, pair
 
 
 def _acquisition_epochs(text: str) -> Iterator[tuple[int, tuple[float, str]]]:
@@ -410,10 +468,8 @@ def _acquisition_epochs(text: str) -> Iterator[tuple[int, tuple[float, str]]]:
 
 def _mjd_epochs(text: str) -> Iterator[tuple[int, tuple[float, str]]]:
     for m in _MJD_MENTION_RE.finditer(text):
-        if _is_trigger_epoch(text, m.start(), m.end()):
-            continue
         mjd = float(m.group("mjd"))
-        if _MJD_LO < mjd < _MJD_HI:
+        if _MJD_LO < mjd < _MJD_HI and _is_exposure_epoch(text, m.start(), m.end(), mjd):
             yield m.start(), _to_pair(mjd)
 
 
