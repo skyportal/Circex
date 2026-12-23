@@ -179,14 +179,48 @@ class _Described:
         return str(self.record.get("body") or "")
 
 
-# An SVOM burst id as a GRB circular gives it for its own trigger: "(SVOM
-# burst-id sb26121801)", "The SVOM burst id is sb26111302", "(sb26112202, Ber...",
-# "SVOM/ECLAIRs trigger sb26111302", "SVOM trigger reference:sb25122206".
 _BURST_ID = re.compile(r"(?<![A-Za-z0-9])sb\d{8}(?![A-Za-z0-9])")
-_OWN_BURST_ID = re.compile(
-    r"(?i:burst[-\s]?id\s*(?:is\s*)?[:=]?\s*|trigger(?:\s+reference)?\s*[:=]?\s*|\(\s*)"
+# An SVOM burst id attached to the GRB name it belongs to, as SVOM and its
+# follow-up teams write it: "GRB 261218C (SVOM burst-id sb26121801)", "GRB
+# 261104A triggered by SVOM/ECLAIRs (sb26110402, ...", "GRB 251222A (SVOM trigger
+# reference:sb25122206)", "GRB 261104A, detected by SVOM/ECLAIRs (Bernardini et
+# al., GCN 46150; SVOM burst-id sb26110402)". Group 1 is the GRB name, group 2
+# the id. A bare "trigger sb..." elsewhere in the body is not enough: "unlike
+# the earlier SVOM trigger sb26121801 (GCN 46491)" cites another trigger.
+_GRB_BURST_ID = re.compile(
+    r"(?<![A-Za-z0-9])(GRB\s?\d{6}[A-Za-z]?)(?![A-Za-z0-9])"
+    r"(?i:\s*,?\s*(?:(?:triggered|detected)\s+by\s+SVOM(?:/\s?ECLAIRs)?\s*)?"
+    r"\(\s*(?:[^();]{0,80};\s*)?"
+    r"(?:(?:detected\s+by\s+)?SVOM(?:/\s?ECLAIRs)?\s+"
+    r"(?:burst[-\s]?id|trigger(?:\s+reference)?)\s*[:=]?\s*)?)"
     r"(sb\d{8})(?![A-Za-z0-9])"
 )
+# The two ways SVOM teams state their own trigger's id without its GRB name:
+# "After the trigger by SVOM/ECLAIRs (sb26111302) at ..." and "The SVOM burst
+# id is sb26111302."
+_OWN_TRIGGER_BURST_ID = re.compile(
+    r"(?i:\bafter\s+the\s+trigger\s+by\s+SVOM(?:/\s?ECLAIRs)?\s*\(\s*"
+    r"|\bthe\s+SVOM\s+burst[-\s]?id\s+is\s+)"
+    r"(sb\d{8})(?![A-Za-z0-9])"
+)
+
+
+def _own_burst_id(body: str, grb: str) -> str | None:
+    """The SVOM burst id a body gives for the circular's own GRB, if it gives one.
+
+    Only a body naming a single burst id and no GRB but `grb` qualifies: with a
+    second id or another burst in the text, an id may be the other trigger's,
+    cited ("4.5 h after the false trigger of GRB 261218C (sb26121801)").
+    """
+    if len(set(_BURST_ID.findall(body))) != 1:
+        return None
+    if any(d != grb for d in find_designations(body) if family(d) == "GRB"):
+        return None
+    for match in _GRB_BURST_ID.finditer(body):
+        if canonical_designation(match.group(1)) == grb:
+            return canonical_designation(match.group(2))
+    own = _OWN_TRIGGER_BURST_ID.search(body)
+    return canonical_designation(own.group(1)) if own else None
 
 
 def _stated_designations(record: dict[str, Any]) -> list[str]:
@@ -203,13 +237,11 @@ def _stated_designations(record: dict[str, Any]) -> list[str]:
     for designation in find_designations(str(record.get("subject") or "")):
         if designation not in out:
             out.append(designation)
-    families = [family(d) for d in out]
-    if families.count("GRB") == 1 and "sb" not in families:
-        body = str(record.get("body") or "")
-        # Only when the body names a single burst id: a second one is another
-        # trigger, cited, and there is no telling which is whose.
-        if len(set(_BURST_ID.findall(body))) == 1 and (own := _OWN_BURST_ID.search(body)):
-            out.append(canonical_designation(own.group(1)))
+    grbs = [d for d in out if family(d) == "GRB"]
+    if len(grbs) == 1 and not any(family(d) == "sb" for d in out):
+        own = _own_burst_id(str(record.get("body") or ""), grbs[0])
+        if own is not None:
+            out.append(own)
     return out
 
 
@@ -467,12 +499,17 @@ def _identify(
 
     # Triggers first; a circular naming only counterparts is kept when one of
     # them is tied to this event by a circular that names both.
+    taken = {family(a) for a in aliases} - {"other"}
     linked: set[str] = set()
     pending: list[_Described] = []
     for item in described:
-        if item is not seed and _repeated_families(item.events):
-            # About several triggers at once: nothing in it can be told to be
-            # this event's rather than the other's.
+        if item is not seed and (
+            _repeated_families(item.events) or {family(n) for n in item.events - aliases} & taken
+        ):
+            # About several triggers at once, or naming the event beside a
+            # second trigger of a family it already has a name in (GRB 261218D
+            # "/ sb26121801" where the event is sb26121802): nothing in it can
+            # be told to be this event's rather than the other's.
             dropped.append((item.circular_id, sorted(item.events)))
         elif item is seed or item.events & aliases:
             kept.add(item.index)

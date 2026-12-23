@@ -300,6 +300,138 @@ def test_a_grb_circular_citing_another_burst_id_takes_neither() -> None:
     assert actions.source_aliases == ("GRB261218C",)
 
 
+# GRB 261218D is another SVOM burst of the same day (sb26121802), 3.5 h after the
+# false trigger sb26121801, about 4 deg away. 46496 and 46487 are real (trimmed);
+# 46610 is a follow-up that mentions the false trigger in passing.
+GRB261218D = {
+    46496: _rec(
+        46496,
+        "GRB 261218D",
+        "GRB 261218D: SVOM detection of a burst",
+        "At 2026-12-18T15:09:34 UTC (T0), SVOM/ECLAIRs triggered and located the gamma-ray "
+        "burst GRB 261218D (SVOM burst-id sb26121802).\n\n"
+        "The localization of the best alert is R.A., Dec. 313.0186, 76.9605 degrees (J2000) "
+        "with a 90% confidence level (C.L.) radius of 5.42 arcmin (including systematic error "
+        "of 2 arcmin added in quadrature).",
+    ),
+    46487: _rec(
+        46487,
+        "GRB 261218C",
+        "GRB 261218C: SVOM/COLIBRÍ  (FM-GFT) optical upper limit",
+        "We imaged the field of the SVOM GRB 261218C (Liang et al., GCN Circ. 46486) using the "
+        "DDRAGO wide-field imager on the SVOM/COLIBRÍ (FM-GFT) telescope. We observed from "
+        "2026-12-18T11:44:01.495 to 2026-12-18T12:03:18.975 UTC (from 499 to 1657 seconds "
+        "after the trigger) and obtained 960 seconds of exposure in the r filter.\n\n"
+        "In the stacked image, we do not detect any new source at the ECLAIRs source position "
+        "(Liang et al., GCN Circ. 46486) down to the following 3/5-sigma limit:\n\n"
+        "r > 23.60 (3σ), 23.04 (5σ)",
+    ),
+    **SB26121801,
+}
+_AFTERGLOW_46610 = (
+    "The optical afterglow is detected at RA = 20:51:43.94, Dec = +76:59:19.1 (J2000) with an "
+    "uncertainty of 0.5 arcsec.\n"
+    "Starting at 2026-12-18T16:00:00 UT we measure r = 18.50 +/- 0.10 mag (AB).\n"
+)
+
+
+def _grb261218d_follow_up(mention: str) -> dict[str, Any]:
+    return _rec(
+        46610,
+        "GRB 261218D",
+        "GRB 261218D: 1m optical afterglow detection",
+        "We observed the field of GRB 261218D (Pillas et al., GCN 46496) with the 1m telescope"
+        + mention
+        + "\n"
+        + _AFTERGLOW_46610,
+    )
+
+
+def test_a_cited_svom_trigger_is_not_the_circulars_own_burst_id() -> None:
+    """A follow-up citing "the earlier SVOM trigger sb26121801 (GCN 46491)" cites
+    the false trigger; the id used to become GRB 261218D's burst id, so the
+    gathered retraction of sb26121801 withdrew GRB 261218D's real afterglow."""
+    db = {
+        **GRB261218D,
+        46610: _grb261218d_follow_up(
+            ". Unlike the earlier SVOM trigger sb26121801 (Liang et al., GCN 46491), this "
+            "burst shows a bright optical afterglow."
+        ),
+    }
+    records = gather_by_xref(46610, _fetch_from(db))
+    assert [r["circularId"] for r in records] == [46610, 46496, 46491]
+    actions = aggregate_event(records, RegexExtractor(), default_instrument_id=4, group_ids=[1])
+    assert actions.source_aliases == ("GRB261218D", "sb26121802")
+    assert actions.source is not None and actions.source.id == "GRB261218D"
+    assert [p.mag for p in actions.photometry] == [18.5]
+    assert not any("withdraws" in c for c in actions.comments)
+    assert any("GCN 46491 (sb26121801)" in c for c in actions.comments)
+
+
+def test_a_burst_id_given_for_another_grb_is_not_the_circulars_own() -> None:
+    """In "after the false trigger of GRB 261218C (sb26121801)" the id is the
+    other burst's; the run used to remember sb26121801 as GRB261218D and then post
+    GRB 261218C's limits (46487, 46489) to it."""
+    db = {
+        **GRB261218D,
+        46489: _rec(
+            46489,
+            "GRB 261218C",
+            "GRB 261218C: SVOM/C-GFT optical upper limit",
+            "We observed the field of GRB 261218C (SVOM burst-id sb26121801) detected by SVOM/ "
+            "ECLAIRs (Liang et al., GCN 46486) with LATIOS on SVOM/C-GFT. Observations started "
+            "at 2026-12-18T11:38:30  UTC, ~ 148 s after the trigger.\n\n"
+            "i > 19.0 AB (5-sigma, mid-time 562 s after the trigger).",
+        ),
+        46610: _grb261218d_follow_up(
+            ", about 4.5 h after the false trigger of GRB 261218C (sb26121801)."
+        ),
+    }
+    actions = aggregate_event([db[46610]], RegexExtractor(), default_instrument_id=4)
+    assert actions.source_aliases == ("GRB261218D",)
+
+    poster = _Recorder()
+    known: dict[str, str] = {}
+    for cid in (46496, 46610, 46487, 46489):
+        process_circular(
+            db[cid],
+            extractor=RegexExtractor(),
+            poster=poster,
+            fetch=_fetch_from(db),
+            group_ids=[1],
+            default_instrument_id=4,
+            seen={},
+            known_ids=known,
+            placed={},
+        )
+    assert "sb26121801" not in known
+    limits = [
+        req["payload"]
+        for plan in poster.plans
+        for req in plan
+        if req["path"] == "/photometry" and req["payload"].get("mag") is None
+    ]
+    assert limits == []  # GRB 261218C has no source: its only position is a 9-arcmin box
+
+
+def test_a_gathered_circular_giving_the_event_a_second_burst_id_is_left_out() -> None:
+    """A subject naming GRB 261218D with sb26121801 contradicts 46496's
+    sb26121802; nothing in it can be told to be GRB 261218D's."""
+    odd = _rec(
+        46611,
+        "GRB 261218D",
+        "GRB 261218D / sb26121801: optical afterglow",
+        "We observed the field of GRB 261218D (Pillas et al., GCN 46496).\n" + _AFTERGLOW_46610,
+    )
+    actions = aggregate_event(
+        [GRB261218D[46496], odd, GRB261218D[46491]], RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source_aliases == ("GRB261218D", "sb26121802")
+    assert [e.circular_id for e in actions.extractions] == [46496]
+    assert actions.photometry == []
+    assert any("GCN 46611 (GRB261218D, sb26121801)" in c for c in actions.comments)
+
+
 # ---- cross-references to other events --------------------------------------
 
 GRB251222A = {
