@@ -366,22 +366,93 @@ _NOT_OWN_ERROR_RE = re.compile(
 _OTHER_REGION_BEFORE_PAREN_RE = re.compile(
     r"\b(?:within|inside|outside|consistent\s+with|compatible\s+with|coinciden\w*\s+with)\b"
     r"|\bthe\s+(?:[\w/.+-]+\s+){0,4}?"
-    r"(?:error\s+(?:circle|region|box|ellipse)|position|localization|localisation|region)"
+    r"(?:error\s+(?:circle|region|box|ellipse|radius)|position|localization|localisation|region)"
     r"(?:\s+of\s+(?:the\s+)?[\w/.+-]+(?:\s+[\w/.+-]+)?)?\s*$",
     re.IGNORECASE,
 )
 # A clause whose subject is another instrument's localization states that
 # one's error: "; the Swift/XRT enhanced position has an uncertainty of 3.5
-# arcsec". The words that may qualify the position's own restatement are few.
+# arcsec", ", and the EP-WXT error radius is 3 arcmin". The words that may
+# qualify the position's own restatement, or the kind of error it states, are
+# few.
 _NAMED_REGION_RE = re.compile(
     r"\bthe\s+(?P<qualifiers>(?:[\w/.+-]+\s+){1,4}?)"
-    r"(?:position|localization|localisation|error\s+(?:circle|region|box|ellipse))\b",
+    r"(?:position|localization|localisation|error\s+(?:circle|region|box|ellipse|radius))\b",
     re.IGNORECASE,
 )
 _OWN_POSITION_QUALIFIERS = frozenset(
     {"best", "refined", "final", "optical", "source", "transient", "counterpart", "afterglow"}
     | {"measured", "derived", "astrometric", "our", "its", "same", "new", "above", "this"}
+    | {"statistical", "systematic", "total", "combined", "estimated", "positional", "nominal"}
 )
+
+# The missions and instruments whose regions an optical position is reported
+# against. Their acronyms are matched as written: "EP" is Einstein Probe, "ep"
+# is nothing.
+_INSTRUMENT_WORD = (
+    r"(?:EP|WXT|FXT|XRT|BAT|UVOT|GBM|LAT|MXT|ECLAIRs|GRM|GECAM|NuSTAR|INTEGRAL|IBIS|Konus|Wind"
+    r"|IPN|MAXI|IceCube|KM3NeT|LIGO|Virgo|KAGRA|LVK|AGILE|HXMT|Insight|AstroSat|CZTI|Chandra"
+    r"|XMM|Newton|eROSITA|Fermi|Swift|SVOM|Einstein\s+Probe)"
+)
+_INSTRUMENT_NAME = (
+    r"(?<![\w-])(?P<instrument>" + _INSTRUMENT_WORD + r"(?:[/-]" + _INSTRUMENT_WORD + r")*)"
+    r"(?![\w-])"
+)
+_INSTRUMENT_NAME_RE = re.compile(_INSTRUMENT_WORD + r"(?:[/-]" + _INSTRUMENT_WORD + r")*")
+# An instrument qualifying the error noun states its own region's size: "the
+# EP-WXT error radius is", "while GBM has an uncertainty of", "the XRT 90%
+# error radius". Only words describing that error may stand between the two,
+# so "the UVOT image, with an uncertainty of" is not one.
+_INSTRUMENT_ERROR_RE = re.compile(
+    _INSTRUMENT_NAME
+    + r"(?:['’]s)?(?i:(?:\s+(?:\d+(?:\.\d+)?%|\d+(?:\.\d+)?-?sigma|\d+σ|C\.L\.?|CL|positional"
+    r"|position|localization|localisation|statistical|systematic|total|combined|estimated"
+    r"|enhanced|refined|on-?board|on-?ground|ground|best|final|quoted|reported|nominal|source"
+    r"|detection|burst|trigger|alert|has|have|had|gives?|gave|reports?|provides?|quotes?"
+    r"|yields?|an?|the|its|with)){0,4}?"
+    r"\s+(?:error\s+(?:radius|circle|box|region|ellipse)|uncertaint(?:y|ies)|errors?|accuracy"
+    r"|radius|position|localization|localisation)\b)"
+)
+# The same instrument's position introduced in the pair's own sentence makes
+# the error it names this pair's: "The EP/WXT position is R.A. = ..., and the
+# WXT error radius is 3 arcmin."
+_INSTRUMENT_POSITION_RE = re.compile(
+    _INSTRUMENT_NAME
+    + r"(?i:(?:\s+(?:on-?board|on-?ground|ground|refined|enhanced|best|final|updated|improved"
+    r"|initial))*\s+(?:position|localization|localisation|location))\b"
+)
+# "of" after the error noun says whose error it is. "Of the order of",
+# "of about" or a number is the error itself, and "of this position" or "of
+# the optical transient" is this pair's own.
+_OWN_OF = (
+    r"(?:(?:the|this|its|our)\s+)?(?:(?:"
+    + "|".join(sorted(_OWN_POSITION_QUALIFIERS))
+    + r")\s+){0,2}(?:position|localization|localisation|coordinates|source|transient"
+    r"|counterpart|afterglow|object)\b"
+)
+_OF_ANOTHER = (
+    r"\s+of\s+(?!" + _OWN_OF + r"|the\s+order\b)"
+    r"(?:(?:the|this|that|its|their|an?)\s+|(?-i:[A-Z]))"
+)
+_ERROR_NOUN = (
+    r"(?:error\s+(?:radius|circle|box|region|ellipse)|uncertaint(?:y|ies)|errors?|err|accuracy"
+    r"|localization|localisation|position|radius)"
+)
+# "the localization of the GBM burst has an uncertainty of 5.4 deg", "the
+# error circle of the WXT source has a radius of 3 arcmin".
+_REGION_OF_ANOTHER_RE = re.compile(r"\b" + _ERROR_NOUN + _OF_ANOTHER, re.IGNORECASE)
+# What may follow a value-first error to say whose it is: "the 3 arcmin
+# uncertainty of the WXT".
+_OF_ANOTHER_RE = re.compile(_OF_ANOTHER, re.IGNORECASE)
+# A next sentence that starts on an error noun but goes on with whose it is:
+# "The error circle of the WXT source has a radius of 3 arcmin."
+_NOUN_OF_ANOTHER_RE = re.compile(
+    r"(?:\s+(?:circle|radius|region|box|ellipse))?" + _OF_ANOTHER, re.IGNORECASE
+)
+# How far before a pair its own sentence is searched for the instrument whose
+# position it is; "The EP/WXT position of the source is" sits well inside.
+_LEAD_REACH = 300
+
 # Where a clause starts. The full stop of an abbreviation ("90% C.L. radius")
 # starts none.
 _CLAUSE_START_RE = re.compile(r"(?<!\b[A-Za-z])\.\s|[;,\n]")
@@ -444,17 +515,51 @@ def _clause_before(text: str, at: int, lo: int) -> str:
     return text[_clause_start(text, at, lo, _CLAUSE_OR_BRACKET_START_RE) : at]
 
 
-def _measures_another_region(text: str, at: int, lo: int) -> bool:
-    """Whether the angle at `at` sizes something other than the pair's own error.
+def _last_instrument_word(name: str) -> str:
+    """The instrument an "EP/WXT" or "Swift-XRT" name ends on, lower-cased."""
+    return re.split(r"[/\s-]+", name.strip())[-1].lower()
 
-    `lo` is the pair's start; nothing before it is read.
+
+def _names_own_instrument(text: str, lo: int, instrument: str) -> bool:
+    """Whether the sentence holding the pair at `lo` introduces it as `instrument`'s position."""
+    lead_start = max(0, lo - _LEAD_REACH)
+    for brk in _SENTENCE_BREAK_RE.finditer(text, lead_start, lo):
+        lead_start = brk.end()
+    wanted = _last_instrument_word(instrument)
+    return any(
+        _last_instrument_word(named.group("instrument")) == wanted
+        for named in _INSTRUMENT_POSITION_RE.finditer(text, lead_start, lo)
+    )
+
+
+def _measures_another_region(text: str, at: int, lo: int) -> bool:
+    """Whether the angle whose value starts at `at` sizes something other than the pair's error.
+
+    `lo` is the pair's start; nothing before it is read. The clause read runs
+    up to the value, so it holds the error noun and what qualifies it.
     """
     clause = _clause_before(text, at, lo)
     if _NOT_OWN_ERROR_RE.search(clause):
         return True
     named = _NAMED_REGION_RE.search(clause)
-    if named is not None and any(
-        word.lower() not in _OWN_POSITION_QUALIFIERS for word in named.group("qualifiers").split()
+    if named is not None:
+        foreign = [
+            word
+            for word in named.group("qualifiers").split()
+            if word.lower() not in _OWN_POSITION_QUALIFIERS
+        ]
+        # "the WXT error radius" after "The EP/WXT position is ..." is the
+        # pair's own; any other word, or another instrument, is not.
+        if foreign and not all(
+            _INSTRUMENT_NAME_RE.fullmatch(word) and _names_own_instrument(text, lo, word)
+            for word in foreign
+        ):
+            return True
+    if _REGION_OF_ANOTHER_RE.search(clause):
+        return True
+    instrument = _INSTRUMENT_ERROR_RE.search(clause)
+    if instrument is not None and not _names_own_instrument(
+        text, lo, instrument.group("instrument")
     ):
         return True
     # Inside a parenthesis still open at `at`, the clause before the bracket
@@ -465,6 +570,15 @@ def _measures_another_region(text: str, at: int, lo: int) -> bool:
         if _OTHER_REGION_BEFORE_PAREN_RE.search(text, outer, opened):
             return True
     return False
+
+
+def _continues_position(text: str, at: int) -> bool:
+    """Whether the sentence starting at `at` goes on about the position before it."""
+    continuation = _CONTINUES_POSITION_RE.match(text, at)
+    if continuation is None:
+        return False
+    # "The error circle of the WXT source ..." names another region's error.
+    return _NOUN_OF_ANOTHER_RE.match(text, continuation.end()) is None
 
 
 def _own_pair(text: str, span: Span) -> re.Match[str] | None:
@@ -533,7 +647,7 @@ def _error_region_end(text: str, span: Span, own: re.Match[str] | None) -> int:
     for brk in _SENTENCE_BREAK_RE.finditer(text, span.end, end):
         if any(lo <= brk.start() < hi for lo, hi in restated):
             continue
-        if not _CONTINUES_POSITION_RE.match(text, brk.end()):
+        if not _continues_position(text, brk.end()):
             return brk.start()
     return end
 
@@ -562,7 +676,11 @@ def parse_position_error(text: str, span: Span) -> float | None:
                 r"statistical|total|combined", qualifier
             ):
                 continue  # a systematic term on its own is a component, not the radius
-            if _measures_another_region(text, match.start(), span.start):
+            if _measures_another_region(text, match.start("value"), span.start):
+                continue
+            # A value-first error says whose it is after its noun: "the 3
+            # arcmin uncertainty of the WXT".
+            if _OF_ANOTHER_RE.match(text, match.end()):
                 continue
             degrees = _unit_to_degrees(float(match.group("value")), match.group("unit"))
             found.append((match.start(), degrees))

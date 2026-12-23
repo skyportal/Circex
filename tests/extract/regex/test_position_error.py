@@ -319,6 +319,45 @@ OPTICAL = (
             "The EP-WXT position has an uncertainty of 2.5 arcmin (90% C.L.).",
             id="next-sentence-wxt",
         ),
+        # The next sentence starts on an error noun but says whose it is.
+        pytest.param(
+            OPTICAL + " The error circle of the WXT source has a radius of 3 arcmin.",
+            id="next-sentence-the-error-circle-of-the-wxt-source",
+        ),
+        pytest.param(
+            OPTICAL + " The localization of the GBM burst has an uncertainty of 5.4 deg.",
+            id="next-sentence-the-localization-of-the-gbm-burst",
+        ),
+        pytest.param(
+            OPTICAL + " The position of the X-ray source has an uncertainty of 3 arcmin.",
+            id="next-sentence-the-position-of-the-x-ray-source",
+        ),
+        # An instrument, or "of" another thing, qualifies the error noun.
+        pytest.param(
+            "We detect a new source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000), r = 20.10 "
+            "+/- 0.10 (AB), and the EP-WXT error radius is 3 arcmin.",
+            id="the-ep-wxt-error-radius",
+        ),
+        pytest.param(
+            "We detect a new source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000), while GBM "
+            "has an uncertainty of 5 deg.",
+            id="gbm-has-an-uncertainty",
+        ),
+        pytest.param(
+            "We detect a new source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000) while the XRT "
+            "error is 3 arcmin.",
+            id="the-xrt-error",
+        ),
+        pytest.param(
+            "We detect a new source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000), while the "
+            "localization of the GBM burst has an uncertainty of 5.4 deg.",
+            id="the-localization-of-the-gbm-burst",
+        ),
+        pytest.param(
+            "We detect a new source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000) compared to "
+            "the 3 arcmin uncertainty of the WXT.",
+            id="value-first-uncertainty-of-the-wxt",
+        ),
     ],
 )
 def test_another_localizations_error_is_not_read(text: str) -> None:
@@ -359,6 +398,25 @@ def test_another_localizations_error_is_not_read(text: str) -> None:
             "has an uncertainty of 0.5 arcsec.",
             0.5 * ARCSEC,
             id="this-position",
+        ),
+        pytest.param(
+            # The sentence introduces the pair as the WXT position, so the WXT
+            # error radius it goes on to give is this pair's.
+            "The EP/WXT position is R.A. = 49.298 deg, DEC = 16.456 deg (J2000), and the WXT "
+            "error radius is 3 arcmin.",
+            3 * ARCMIN,
+            id="the-instruments-own-position-and-error",
+        ),
+        pytest.param(
+            "The Swift/XRT position is RA, Dec = 120.5123, -40.3211 (J2000) with the XRT 90% "
+            "error radius of 3.5 arcsec.",
+            3.5 * ARCSEC,
+            id="the-xrt-90-percent-error-radius",
+        ),
+        pytest.param(
+            "RA, Dec = 98.59, -29.37 (J2000) with the statistical error radius of 0.26 deg.",
+            0.26,
+            id="the-statistical-error-radius",
         ),
     ],
 )
