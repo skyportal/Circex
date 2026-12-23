@@ -320,15 +320,68 @@ _NOT_OWN_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A parenthesis opened straight after another region holds that region's size:
+# "inside the EP-WXT error circle (radius 3 arcmin)", "consistent with the
+# SVOM/MXT position (90% C.L. radius of 89 arcsec)", "in the error circle of
+# Swift/BAT (3 arcmin)".
+_OTHER_REGION_BEFORE_PAREN_RE = re.compile(
+    r"\b(?:within|inside|outside|consistent\s+with|compatible\s+with|coinciden\w*\s+with)\b"
+    r"|\bthe\s+(?:[\w/.+-]+\s+){0,4}?"
+    r"(?:error\s+(?:circle|region|box|ellipse)|position|localization|localisation|region)"
+    r"(?:\s+of\s+(?:the\s+)?[\w/.+-]+(?:\s+[\w/.+-]+)?)?\s*$",
+    re.IGNORECASE,
+)
+# A clause whose subject is another instrument's localization states that
+# one's error: "; the Swift/XRT enhanced position has an uncertainty of 3.5
+# arcsec". The words that may qualify the position's own restatement are few.
+_NAMED_REGION_RE = re.compile(
+    r"\bthe\s+(?P<qualifiers>(?:[\w/.+-]+\s+){1,4}?)"
+    r"(?:position|localization|localisation|error\s+(?:circle|region|box|ellipse))\b",
+    re.IGNORECASE,
+)
+_OWN_POSITION_QUALIFIERS = frozenset(
+    {"best", "refined", "final", "optical", "source", "transient", "counterpart", "afterglow"}
+    | {"measured", "derived", "astrometric", "our", "its", "same", "new", "above", "this"}
+)
+# Where a clause starts. The full stop of an abbreviation ("90% C.L. radius")
+# starts none.
+_CLAUSE_START_RE = re.compile(r"(?<!\b[A-Za-z])\.\s|[;,\n]")
+_CLAUSE_OR_BRACKET_START_RE = re.compile(r"(?<!\b[A-Za-z])\.\s|[;,\n(]")
+
 # How far past a pair its uncertainty may be stated. The longest real gap is
 # GBM's "(J2000 degrees, equivalent to J2000 23h 29m, -45d 23'), with a
 # statistical uncertainty of", well inside this.
 _ERROR_WINDOW = 300
 _PARAGRAPH_BREAK_RE = re.compile(r"\n[ \t\r\f\v]*\n")
 # A restatement of the same position in other units ("which is equivalent to:"
-# then the sexagesimal form) is not the next position; rounding is all that
-# separates the two.
-_SAME_POSITION_DEG = 0.02
+# then the sexagesimal form) is not the next position. Only the rounding of the
+# same numbers separates the two: a unit in the last digit each of them writes,
+# since a circular may truncate rather than round (GCN 46496 gives 312.998 for
+# 20h51m59.670s, which is 312.9986), and never less than an arcsecond. An X-ray
+# centre 30 arcsec from an optical counterpart is another position, and its
+# error is not this one's.
+_SAME_POSITION_FLOOR_DEG = 1.0 / 3600.0
+# A sentence ends at a full stop before a capital or a bracket, or at a blank
+# line. An initial ("R. Gupta", "R.A."), "et al." or "Dec." ends none.
+_SENTENCE_BREAK_RE = re.compile(
+    r"(?<!\b[A-Za-z])(?<!\bal)(?<!\bDec)(?<!\bDecl)(?<!\bapprox)(?<!\be\.g)(?<!\bi\.e)"
+    r"\.(?=\s+[A-Z(\[])"
+    r"|\n[ \t\r\f\v]*\n"
+)
+# The next sentence still speaks for the position when it goes on with it:
+# "(degrees, J2000)\n\nwith an error radius of 0.26 deg" (GCN 46412), "This
+# position has an uncertainty of 0.5 arcsec", "The positional uncertainty is
+# 0.3 arcsec". "The Fermi GBM localization has a statistical uncertainty of
+# 5.4 degrees" is about another one.
+_CONTINUES_POSITION_RE = re.compile(
+    r"\s*(?:with\b"
+    r"|(?:the|this|its)\s+(?:(?:best|refined|final|optical|positional|position|localization"
+    r"|localisation|statistical|systematic|estimated|total|astrometric)\s+){0,2}"
+    r"(?:position|localization|localisation|uncertaint\w*|errors?|accuracy)\b"
+    r"|(?:(?:positional|position|localization|localisation|statistical|estimated|total)\s+)?"
+    r"(?:uncertaint\w*|errors?|err|accuracy)\b)",
+    re.IGNORECASE,
+)
 
 
 def _unit_to_degrees(value: float, unit: str) -> float:
@@ -340,10 +393,39 @@ def _unit_to_degrees(value: float, unit: str) -> float:
     return value
 
 
+def _clause_start(text: str, at: int, lo: int, pattern: re.Pattern[str]) -> int:
+    start = lo
+    for separator in pattern.finditer(text, lo, at):
+        start = separator.start()
+    return start
+
+
 def _clause_before(text: str, at: int, lo: int) -> str:
-    """Text from the start of the clause holding offset `at` up to it."""
-    start = max(text.rfind(sep, lo, at) for sep in (". ", ".\n", ";", ",", "(", "\n"))
-    return text[max(start, lo) : at]
+    """Text from the start of the clause (or bracket) holding offset `at` up to it."""
+    return text[_clause_start(text, at, lo, _CLAUSE_OR_BRACKET_START_RE) : at]
+
+
+def _measures_another_region(text: str, at: int, lo: int) -> bool:
+    """Whether the angle at `at` sizes something other than the pair's own error.
+
+    `lo` is the pair's start; nothing before it is read.
+    """
+    clause = _clause_before(text, at, lo)
+    if _NOT_OWN_ERROR_RE.search(clause):
+        return True
+    named = _NAMED_REGION_RE.search(clause)
+    if named is not None and any(
+        word.lower() not in _OWN_POSITION_QUALIFIERS for word in named.group("qualifiers").split()
+    ):
+        return True
+    # Inside a parenthesis still open at `at`, the clause before the bracket
+    # says whose angle it is.
+    opened = at - len(clause)
+    if opened > lo and text.startswith("(", opened) and ")" not in clause:
+        outer = _clause_start(text, opened, lo, _CLAUSE_START_RE)
+        if _OTHER_REGION_BEFORE_PAREN_RE.search(text, outer, opened):
+            return True
+    return False
 
 
 def _own_pair(text: str, span: Span) -> re.Match[str] | None:
@@ -355,6 +437,40 @@ def _own_pair(text: str, span: Span) -> re.Match[str] | None:
     return None
 
 
+def _last_digit_deg(token: str, *, ra: bool, sexagesimal: bool) -> float:
+    """A unit in the last digit `token` writes, in degrees."""
+    fields = re.findall(r"\d+(?:\.\d+)?", token)
+    if not fields:
+        return 0.0
+    unit = 10.0 ** -len(fields[-1].partition(".")[2])
+    if not sexagesimal:
+        return unit
+    # Hours (or degrees), minutes, seconds: each field a sixtieth of the last.
+    return unit * (15.0 if ra else 1.0) / 60.0 ** (min(len(fields), 3) - 1)
+
+
+def _same_position(a: re.Match[str], b: re.Match[str]) -> bool:
+    """Whether pair `b` restates pair `a`, differing by no more than rounding."""
+    a_deg, b_deg = _pair_degrees(a), _pair_degrees(b)
+    if a_deg is None or b_deg is None:
+        return False
+    a_sex = _is_sexagesimal(_parse_one_ra(a.group("ra")), _parse_one_dec(a.group("dec")))
+    b_sex = _is_sexagesimal(_parse_one_ra(b.group("ra")), _parse_one_dec(b.group("dec")))
+    for axis, group in enumerate(("ra", "dec")):
+        ra = group == "ra"
+        tolerance = max(
+            _SAME_POSITION_FLOOR_DEG,
+            _last_digit_deg(a.group(group), ra=ra, sexagesimal=a_sex)
+            + _last_digit_deg(b.group(group), ra=ra, sexagesimal=b_sex),
+        )
+        diff = abs(a_deg[axis] - b_deg[axis])
+        if ra:
+            diff = min(diff, 360.0 - diff)
+        if diff > tolerance:
+            return False
+    return True
+
+
 def _error_region_end(text: str, span: Span, own: re.Match[str] | None) -> int:
     """Where the text that can speak for this pair's uncertainty stops."""
     end = min(len(text), span.end + _ERROR_WINDOW)
@@ -363,27 +479,34 @@ def _error_region_end(text: str, span: Span, own: re.Match[str] | None) -> int:
     if len(breaks) > 1:
         end = breaks[1].start()
 
-    own_degrees = _pair_degrees(own) if own is not None else None
+    # The next position ends it, unless it is this one restated.
+    restated: list[tuple[int, int]] = []
     for pattern in (_PAIR_RE, _PAIR_COMBINED_RE):
         for nxt in pattern.finditer(text, span.end, end):
-            degrees = _pair_degrees(nxt)
-            if (
-                own_degrees is not None
-                and degrees is not None
-                and abs(degrees[0] - own_degrees[0]) < _SAME_POSITION_DEG
-                and abs(degrees[1] - own_degrees[1]) < _SAME_POSITION_DEG
-            ):
+            if own is not None and _same_position(own, nxt):
+                restated.append((nxt.start(), nxt.end()))
                 continue
             end = min(end, nxt.start())
             break
+
+    # So does the end of the sentence, unless the next one goes on about the
+    # same position; a full stop inside a restated pair ("R.A.") is no end.
+    for brk in _SENTENCE_BREAK_RE.finditer(text, span.end, end):
+        if any(lo <= brk.start() < hi for lo, hi in restated):
+            continue
+        if not _CONTINUES_POSITION_RE.match(text, brk.end()):
+            return brk.start()
     return end
 
 
 def parse_position_error(text: str, span: Span) -> float | None:
     """The uncertainty [deg] a circular states for the coordinate pair at `span`.
 
-    Read from the pair's own text and what follows it, up to the next position,
-    a second paragraph break, or a few hundred characters. Per-coordinate errors
+    Read from the pair's own text and what follows it, up to the next position
+    that is not this one restated, the end of the sentence (unless the next
+    one goes on about this position), a second paragraph break, or a few
+    hundred characters. An angle that sizes another region, such as the X-ray
+    error circle the position lies in, is not its error. Per-coordinate errors
     are folded into one circular radius by taking the largest, which never
     understates the region. None when the circular states no uncertainty.
     """
@@ -400,7 +523,7 @@ def parse_position_error(text: str, span: Span) -> float | None:
                 r"statistical|total|combined", qualifier
             ):
                 continue  # a systematic term on its own is a component, not the radius
-            if _NOT_OWN_ERROR_RE.search(_clause_before(text, match.start(), span.start)):
+            if _measures_another_region(text, match.start(), span.start):
                 continue
             degrees = _unit_to_degrees(float(match.group("value")), match.group("unit"))
             found.append((match.start(), degrees))

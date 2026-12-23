@@ -256,3 +256,129 @@ def test_an_arcsecond_position_still_becomes_a_source() -> None:
     assert actions.source is not None
     assert actions.source.id == "GRB261216B"
     assert actions.source.ra == pytest.approx(303.7374, abs=1e-3)
+
+
+# ---- another localization's error is not the position's ----
+#
+# An optical position is often followed by the X-ray or gamma-ray region it lies
+# in. That region's radius read as the optical position's error makes the
+# counterpart an error region, and no source is created for it.
+
+OPTICAL = (
+    "We detect a new source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000) with r = 20.10 "
+    "+/- 0.10 (AB)."
+)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(
+            OPTICAL + " It is consistent with the EP-WXT position RA = 188.745, Dec = 12.590 "
+            "with an uncertainty of 3 arcmin (Li et al., GCN 12345).",
+            id="x-ray-centre-30-arcsec-away",
+        ),
+        pytest.param(
+            "The optical afterglow is at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000), 40 arcsec "
+            "from the SVOM/MXT position RA = 188.745, Dec = 12.585 (90% radius 1.8 arcmin).",
+            id="mxt-centre-40-arcsec-away",
+        ),
+        pytest.param(
+            "We detect a new source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000), inside the "
+            "EP-WXT error circle (radius 3 arcmin), with r = 20.10 +/- 0.10 (AB).",
+            id="inside-the-error-circle-bracket",
+        ),
+        pytest.param(
+            "We detect a new source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000) within the "
+            "Swift/BAT error circle (radius 3 arcmin).",
+            id="within-the-error-circle-bracket",
+        ),
+        pytest.param(
+            "We find an uncatalogued optical source at RA, Dec = 188.73659, +12.58242 (J2000) in "
+            "the WXT error circle (3 arcmin radius).",
+            id="the-error-circle-bracket-value-first",
+        ),
+        pytest.param(
+            "The optical afterglow is at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000), consistent "
+            "with the SVOM/MXT position (90% C.L. radius of 89 arcsec; Gotz et al., GCN 46384).",
+            id="consistent-with-bracket-abbreviation",
+        ),
+        pytest.param(
+            "Optical counterpart: RA = 12:34:56.78, Dec = +12:34:56.7 (J2000); the Swift/XRT "
+            "enhanced position has an uncertainty of 3.5 arcsec.",
+            id="another-instrument-subject",
+        ),
+        pytest.param(
+            "We detect a source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000). The Fermi GBM "
+            "localization has a statistical uncertainty of 5.4 degrees.",
+            id="next-sentence-gbm",
+        ),
+        pytest.param(
+            "We detect a source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000) with r = 20.1. "
+            "The EP-WXT position has an uncertainty of 2.5 arcmin (90% C.L.).",
+            id="next-sentence-wxt",
+        ),
+    ],
+)
+def test_another_localizations_error_is_not_read(text: str) -> None:
+    hit = parse_coords_with_span(text)
+    assert hit is not None
+    assert hit[0] == pytest.approx((188.73658, 12.58242), abs=1e-4)
+    assert parse_position_error(text, hit[1]) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param(
+            # The decimal form truncates 312.9986 to 312.998: a restatement for
+            # all that, so the radius after the sexagesimal form is its own.
+            "we found an uncatalogued X-ray source located at R.A., Dec. 312.998, 77.035 "
+            "degrees:\nR.A. (J2000) = 20h51m59.670s \nDec. (J2000) = +77d02m06.080s\nwith a "
+            "90% C.L. radius of 101 arcseconds.\n\nThis location is 4.5 arcminutes from the "
+            "ECLAIRs onboard position.",
+            101 * ARCSEC,
+            id="46496-truncated-restatement",
+        ),
+        pytest.param(
+            "On-ground analysis of the FXT data found an uncatalogued source at R.A. = 58.6230,  "
+            "DEC = -44.2932 (J2000) with an uncertainty of about 10 arcsec (radius, 90% C.L. "
+            "statistical and systematic) within the WXT error circle.",
+            10 * ARCSEC,
+            id="46316-own-error-then-the-region-it-lies-in",
+        ),
+        pytest.param(
+            "We detect a source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000). The positional "
+            "uncertainty is 0.3 arcsec. The Fermi GBM localization has an error of 5 degrees.",
+            0.3 * ARCSEC,
+            id="next-sentence-continues-the-position",
+        ),
+        pytest.param(
+            "We detect a source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000). This position "
+            "has an uncertainty of 0.5 arcsec.",
+            0.5 * ARCSEC,
+            id="this-position",
+        ),
+    ],
+)
+def test_the_positions_own_error_is_still_read(text: str, expected: float) -> None:
+    hit = parse_coords_with_span(text)
+    assert hit is not None
+    error = parse_position_error(text, hit[1])
+    assert error is not None
+    assert math.isclose(error, expected, rel_tol=1e-9)
+
+
+def test_an_optical_counterpart_inside_an_x_ray_circle_becomes_a_source() -> None:
+    body = (
+        "We observed the field of EP261230a with the 2-m telescope starting at "
+        "2026-12-30T20:00:00 UTC. We detect a new source at RA = 12:34:56.78, Dec = "
+        "+12:34:56.7 (J2000), inside the EP-WXT error circle (radius 3 arcmin), with r = 20.10 "
+        "+/- 0.10 (AB).\n"
+    )
+    extraction = RegexExtractor().extract(
+        Circular(circular_id=1, subject="EP261230a: 2-m optical counterpart", body=body)
+    )
+    actions = to_actions(extraction)
+    assert actions.source is not None
+    assert actions.source.ra == pytest.approx(188.7366, abs=1e-3)
