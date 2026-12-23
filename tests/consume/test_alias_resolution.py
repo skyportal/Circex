@@ -153,7 +153,9 @@ def test_a_candidate_is_posted_while_the_event_has_no_position() -> None:
     assert result.status == "posted"
     assert result.obj_id == "AT2026alij"
     assert result.photometry_posted == 1
-    assert [(r["method"], r["path"]) for r in poster.plans[0]] == [
+    # The candidate's own position is optical astrometry, so an optional move
+    # follows for a source that may already exist elsewhere; it is not the point.
+    assert [(r["method"], r["path"]) for r in poster.plans[0] if not r.get("optional")] == [
         ("POST", "/sources"),
         ("POST", "/photometry"),
     ]

@@ -322,19 +322,31 @@ def test_a_stated_small_error_marks_the_position_refined() -> None:
     assert actions.source is not None and actions.source.refined
 
 
-def test_only_a_stated_small_error_marks_a_position_refined() -> None:
-    """Cue words alone never move a source: they also fire on restated coarse
-    positions, and two cue-ranked positions would move it back and forth."""
+def test_a_counterparts_own_coordinates_are_refined_and_an_x_ray_error_is_not() -> None:
+    """Coordinates of the counterpart with no stated error count as optical
+    astrometry; a stated X-ray error does not, however the circular reads.
+    (A restated region centre is covered in tests/bot/test_position_ranking.py;
+    the consumer keeps two equally good positions from trading places.)"""
     cued = aggregate_event(
         [_rec(1, "GRB 261216B: optical afterglow", body="the optical afterglow at")],
         _Stub(c1={"localization": _loc(12.4, 56.7)}),
     )
-    assert cued.source is not None and not cued.source.refined
+    assert cued.source is not None and cued.source.refined
+    uncued = aggregate_event(
+        [_rec(1, "GRB 261216B: observations", body="we observed the field")],
+        _Stub(c1={"localization": _loc(12.4, 56.7)}),
+    )
+    assert uncued.source is not None and not uncued.source.refined
     stated = aggregate_event(
         [_rec(1, "GRB 261216B: optical afterglow", body="the optical afterglow at")],
         _Stub(c1={"localization": _loc(12.4, 56.7, 0.5 / 3600)}),
     )
     assert stated.source is not None and stated.source.refined
+    x_ray = aggregate_event(
+        [_rec(1, "GRB 261216B: optical afterglow", body="the optical afterglow at")],
+        _Stub(c1={"localization": _loc(12.4, 56.7, 10 / 3600)}),
+    )
+    assert x_ray.source is not None and not x_ray.source.refined
 
 
 # ---- a candidate on the event's own position is the event ------------------

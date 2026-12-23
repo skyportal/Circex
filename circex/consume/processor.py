@@ -13,7 +13,13 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from circex.bot import aggregate_event
-from circex.bot.aggregate import gather_by_xref, remember_aliases, resolve_aliases
+from circex.bot.aggregate import (
+    gate_position_moves,
+    gather_by_xref,
+    remember_aliases,
+    remember_positions,
+    resolve_aliases,
+)
 from circex.bot.poster import SkyPortalPoster
 from circex.extract.protocol import Extractor
 
@@ -223,13 +229,16 @@ def process_circular(
     primed: set[str] | None = None,
     known_ids: dict[str, str] | None = None,
     exists: Callable[[str], bool] | None = None,
+    placed: dict[str, float] | None = None,
 ) -> ProcessResult:
     """Reconstruct the circular's event, aggregate it, and post the new photometry.
 
     `known_ids` is the run's memory of the event ids it has posted (alias ->
     id posted under) and `exists(obj_id)` asks SkyPortal whether a source is
     already there; with them an event that a circular names by another of its
-    designations still lands on the source it already has.
+    designations still lands on the source it already has. `placed` is the
+    run's memory of how good a position each source was given (id -> error in
+    degrees); a source is only moved onto a strictly better one.
     """
     circular_id = int(record.get("circularId") or 0)
     records = gather_by_xref(circular_id, fetch, max_hops=1)
@@ -241,6 +250,8 @@ def process_circular(
         group_ids=group_ids,
     )
     actions = resolve_aliases(actions, known=known_ids, exists=exists)
+    if placed is not None:
+        actions = gate_position_moves(actions, placed)
 
     # Postable means a source to write and something to write to it: a point or
     # a redshift for the event or for one of its candidates. A candidate carries
@@ -289,6 +300,8 @@ def process_circular(
     poster.post(actions)
     if known_ids is not None:
         remember_aliases(known_ids, actions)
+    if placed is not None:
+        remember_positions(placed, actions)
     return ProcessResult(circular_id, obj_id, len(actions.photometry), skipped, "posted")
 
 
@@ -309,6 +322,7 @@ def run(
     seen: SeenPhotometry = {}
     primed: set[str] = set()
     known_ids: dict[str, str] = {}
+    placed: dict[str, float] = {}
     results: list[ProcessResult] = []
     for record in records:
         result = process_circular(
@@ -324,6 +338,7 @@ def run(
             primed=primed,
             known_ids=known_ids,
             exists=exists,
+            placed=placed,
         )
         results.append(result)
         if on_result is not None:

@@ -12,6 +12,7 @@ comment, provenance -> altdata.note.
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field, replace
@@ -40,6 +41,16 @@ _MAGSYS = {"AB": "ab", "Vega": "vega", "STMag": "ab"}
 # never somewhere to put a source.
 MAX_SOURCE_POSITION_ERROR_DEG = 0.02
 
+# A position at least this good is a counterpart's own astrometry. Optical and
+# near-infrared positions are good to an arcsecond or better; the best X-ray
+# positions (Swift/XRT, EP-FXT, SVOM/MXT) are several arcseconds to an
+# arcminute. Only a position this good is allowed to move a source that already
+# exists: moving it onto an X-ray centroid takes it off its counterpart.
+OPTICAL_GRADE_ERROR_DEG = 2.0 / 3600
+
+# A decimal number as written, not part of a sexagesimal "12:34:56.7" value.
+_DECIMAL_NUMBER: Final = re.compile(r"(?<![\d.:])[-+]?(\d+)\.(\d+)(?![\d.:])")
+
 
 def position_error_deg(extraction: CircularExtraction) -> float | None:
     """Stated semi-major uncertainty on the position [deg], if the circular gives one."""
@@ -48,6 +59,48 @@ def position_error_deg(extraction: CircularExtraction) -> float | None:
     if isinstance(error, list):
         error = next((e for e in error if isinstance(e, int | float)), None)
     return float(error) if isinstance(error, int | float) and error > 0 else None
+
+
+def coordinate_quantum_deg(ra: float, dec: float, snippet: str | None) -> float:
+    """How far a position can be off from the decimals it is written with [deg].
+
+    "RA = 3.97 deg, Dec = -38.83 deg" places a source no better than half a unit
+    of the last decimal, 0.005 deg or 18 arcsec, whatever error is quoted beside
+    it. Only a coordinate written in decimal degrees in `snippet` counts: one
+    converted from sexagesimal carries the precision of its seconds, and
+    without the text there is no telling how many decimals were written.
+    """
+    if not snippet:
+        return 0.0
+
+    def quantum(value: float) -> float | None:
+        for match in _DECIMAL_NUMBER.finditer(snippet):
+            written = float(f"{match.group(1)}.{match.group(2)}")
+            if abs(written - abs(value)) < 1e-9:
+                return 0.5 * 10.0 ** -len(match.group(2))
+        return None
+
+    out = 0.0
+    if (ra_quantum := quantum(ra)) is not None:
+        # A step in right ascension is shorter on the sky away from the equator.
+        out = max(out, ra_quantum * math.cos(math.radians(dec)))
+    if (dec_quantum := quantum(dec)) is not None:
+        out = max(out, dec_quantum)
+    return out
+
+
+def effective_position_error_deg(extraction: CircularExtraction) -> float | None:
+    """The stated error, or the rounding of the written coordinates if that is coarser.
+
+    None when the circular states no error: what an unstated error means
+    depends on what the position is of, which only the aggregate can judge.
+    """
+    loc = extraction.localization
+    stated = position_error_deg(extraction)
+    if loc is None or loc.ra is None or loc.dec is None or stated is None:
+        return None
+    span = extraction.provenance.get("localization")
+    return max(stated, coordinate_quantum_deg(loc.ra, loc.dec, span.snippet if span else None))
 
 
 def _obj_id(extraction: CircularExtraction) -> str | None:
@@ -99,11 +152,16 @@ class SourceUpsert:
     ra: float | None
     dec: float | None
     group_ids: list[int] = field(default_factory=list)
-    # The position is a counterpart's, not a first guess: a stated uncertainty
-    # within MAX_SOURCE_POSITION_ERROR_DEG, or none stated but the circular reads
-    # like a refined position. A source created earlier from a coarser position
-    # is moved here, since an upsert never changes a stored position.
+    # The position is a counterpart's own astrometry: good to within
+    # OPTICAL_GRADE_ERROR_DEG. A source created earlier from a coarser position
+    # is moved here, since an upsert never changes a stored position. The
+    # consumer clears the flag when the session already placed the source at a
+    # position at least as good, so two equally good positions never trade places.
     refined: bool = False
+    # How far off the position may be [deg]: the stated error, or the rounding
+    # of the written coordinates if coarser, or a stand-in for an unstated one.
+    # None when unknown. Never sent to SkyPortal.
+    position_error: float | None = None
 
     def to_payload(self) -> dict[str, Any]:
         out: dict[str, Any] = {"id": self.id}
@@ -255,12 +313,17 @@ def to_actions(
             f"no source created."
         )
     elif obj_id is not None and ra is not None and dec is not None:
+        # Only a counterpart-grade position may move an existing source; a
+        # stated 10-arcsec X-ray error would otherwise pull it off its optical
+        # counterpart.
+        effective = effective_position_error_deg(extraction)
         source = SourceUpsert(
             id=obj_id,
             ra=ra,
             dec=dec,
             group_ids=group_ids,
-            refined=error_deg is not None,
+            refined=effective is not None and effective <= OPTICAL_GRADE_ERROR_DEG,
+            position_error=effective,
         )
     elif obj_id is not None:
         comments.append(

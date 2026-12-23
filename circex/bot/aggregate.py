@@ -42,9 +42,11 @@ from circex.bot.designations import (
 )
 from circex.bot.skyportal_map import (
     MAX_SOURCE_POSITION_ERROR_DEG,
+    OPTICAL_GRADE_ERROR_DEG,
     PhotometryPoint,
     SkyPortalActions,
     SourceUpsert,
+    coordinate_quantum_deg,
     position_error_deg,
     record_actions,
     rekey_actions,
@@ -430,6 +432,8 @@ def _paragraph_object(item: _Described, identity: _Identity, span: Span | None) 
 @dataclass(frozen=True)
 class _Position:
     precise: bool  # no stated error, or one within MAX_SOURCE_POSITION_ERROR_DEG
+    # How far off the position may be [deg]; see _position. Smaller wins.
+    effective: float
     score: int
     order: int  # -index: earlier circulars win ties
     ra: float
@@ -437,25 +441,96 @@ class _Position:
     error: float | None
 
     @property
-    def key(self) -> tuple[bool, int, int]:
-        return (self.precise, self.score, self.order)
+    def key(self) -> tuple[bool, float, int, int]:
+        # The error decides before anything else. Ranking by text cues and
+        # gather order first let a 29-arcsec ECLAIRs or a 10-arcsec EP-FXT
+        # position beat the 0.5-arcsec optical counterpart whenever its circular
+        # happened to be gathered first.
+        return (self.precise, -self.effective, self.score, self.order)
 
     @property
     def refined(self) -> bool:
-        # Only a stated small error earns a move of an existing source. Text cues
-        # alone also fire on restated coarse positions, and two cue-ranked optical
-        # positions a few arcsec apart would otherwise move the source back and
-        # forth as circulars of the event arrive in different orders.
-        return self.error is not None and self.precise
+        # Only a counterpart-grade position may move an existing source.
+        return self.precise and self.effective <= OPTICAL_GRADE_ERROR_DEG
+
+
+# What an unstated error stands for when the coordinates are a counterpart's
+# own: ground-based optical/near-infrared astrometry, good to about an
+# arcsecond. A stated sub-arcsecond error still ranks ahead of it.
+_UNSTATED_COUNTERPART_ERROR_DEG = 1.0 / 3600
+
+# Words saying the coordinates are those of the counterpart itself...
+_COUNTERPART_CUES = re.compile(
+    r"(?<!X-ray )(?<!X-ray-)\b(?:counterpart|afterglow)s?\b"
+    r"|\boptical\s+(?:transient|source|candidate)s?\b"
+    r"|\b(?:near-?\s?)?infrared\s+source\b|\bNIR\s+source\b"
+    r"|\bOT\b|\bpoint-like\b|\bfading\s+(?:optical\s+)?(?:source|transient)s?\b",
+    re.IGNORECASE,
+)
+# ...and words saying they are the centre of a region: a field observed around
+# the X-ray position, or where a search looked.
+_REGION_CUES = re.compile(
+    r"\berror[\s-]*(?:circle|box|region|radius|ellipse)\b"
+    r"|\bcent(?:er|re)d?\s+(?:on|at)\b"
+    r"|\b(?:WXT|XRT|FXT|MXT|ECLAIRs|BAT|GBM|LAT|GRM|IPN|Fermi|Swift|SVOM|EP)\b[\w/ -]{0,15}?"
+    r"\b(?:position|localization|localisation)\b",
+    re.IGNORECASE,
+)
+# How far before the coordinates to look for what they are the position of.
+_CUE_REACH = 200
+
+
+def _reads_as_counterpart(item: _Described, span: Span | None, *, default: bool) -> bool:
+    """Whether coordinates quoted with no error are a counterpart's own astrometry.
+
+    The words nearest before them decide: "we detect a point-like near-infrared
+    source at" places the counterpart, "centered on the EP-WXT position" restates
+    an X-ray position, and "an optical transient within the error box (ra=...)"
+    is read as the region, to be safe. With no such words, the subject decides,
+    and then `default`: a candidate's own position is a transient's.
+    """
+    if span is not None:
+        before = item.body[max(0, span.start - _CUE_REACH) : span.start]
+        counterpart = max((m.end() for m in _COUNTERPART_CUES.finditer(before)), default=-1)
+        region = max((m.end() for m in _REGION_CUES.finditer(before)), default=-1)
+        if region > counterpart:
+            return False
+        if counterpart >= 0:
+            return True
+    subject = str(item.record.get("subject") or "")
+    if _COUNTERPART_CUES.search(subject) and not _REGION_CUES.search(subject):
+        return True
+    return default
 
 
 def _position(
-    item: _Described, ra: float | None, dec: float | None, error: float | None
+    item: _Described,
+    ra: float | None,
+    dec: float | None,
+    error: float | None,
+    span: Span | None = None,
+    *,
+    transient: bool = False,
 ) -> _Position | None:
+    """A position and how much to trust it.
+
+    `effective` is the stated error, or, with none stated, a stand-in: a
+    counterpart's own coordinates count as optical astrometry, anything else
+    ranks after every stated source-sized error. Coordinates rounded to a few
+    decimals are trusted no further than their rounding. `transient` says the
+    coordinates belong to a counterpart candidate (a TNS or survey name).
+    """
     if ra is None or dec is None:
         return None
     precise = error is None or error <= MAX_SOURCE_POSITION_ERROR_DEG
-    return _Position(precise, _position_score(item.record), -item.index, ra, dec, error)
+    if error is not None:
+        assumed = error
+    elif _reads_as_counterpart(item, span, default=transient):
+        assumed = _UNSTATED_COUNTERPART_ERROR_DEG
+    else:
+        assumed = MAX_SOURCE_POSITION_ERROR_DEG
+    effective = max(assumed, coordinate_quantum_deg(ra, dec, span.snippet if span else None))
+    return _Position(precise, effective, _position_score(item.record), -item.index, ra, dec, error)
 
 
 # Two positions this close are one object reported twice: survey and afterglow
@@ -582,7 +657,8 @@ def aggregate_event(
             photometry.append(point if oid == point.obj_id else replace(point, obj_id=oid))
         for candidate in part.candidate_sources:
             cid = identity.obj(candidate.id)
-            pos = _position(item, candidate.ra, candidate.dec, None)
+            # A row's own position is where the object it names was measured.
+            pos = _position(item, candidate.ra, candidate.dec, None, transient=True)
             if cid == event_id:
                 if pos is not None:
                     event_positions.append(pos)
@@ -601,7 +677,14 @@ def aggregate_event(
             )
 
         if loc is not None:
-            pos = _position(item, loc.ra, loc.dec, error)
+            pos = _position(
+                item,
+                loc.ra,
+                loc.dec,
+                error,
+                extraction.provenance.get("localization"),
+                transient=loc_owner is not None,
+            )
             if pos is not None and loc_owner is not None:
                 if pos.precise:
                     note_candidate(loc_owner)
@@ -635,7 +718,12 @@ def aggregate_event(
             )
         elif event_id is not None:
             source = SourceUpsert(
-                id=event_id, ra=best.ra, dec=best.dec, group_ids=group_ids, refined=best.refined
+                id=event_id,
+                ra=best.ra,
+                dec=best.dec,
+                group_ids=group_ids,
+                refined=best.refined,
+                position_error=best.effective,
             )
     elif event_id is not None:
         comments.append(
@@ -653,7 +741,12 @@ def aggregate_event(
         best = max(options, key=lambda p: p.key)
         candidates.append(
             SourceUpsert(
-                id=cid, ra=best.ra, dec=best.dec, group_ids=group_ids, refined=best.refined
+                id=cid,
+                ra=best.ra,
+                dec=best.dec,
+                group_ids=group_ids,
+                refined=best.refined,
+                position_error=best.effective,
             )
         )
 
@@ -758,3 +851,41 @@ def remember_aliases(known: MutableMapping[str, str], actions: SkyPortalActions)
         return
     for alias in (actions.source.id, *actions.source_aliases):
         known.setdefault(alias, actions.source.id)
+
+
+def gate_position_moves(actions: SkyPortalActions, placed: Mapping[str, float]) -> SkyPortalActions:
+    """Move a source only onto a position better than any the session placed it at.
+
+    `placed` maps each source id to the error of the best position this run
+    has created or moved it at. Every circular of an event re-aggregates its
+    own gather, and two of them can pick different, equally good positions; a
+    move needs a strictly smaller error, so the source never trades places.
+    """
+
+    def gated(upsert: SourceUpsert) -> SourceUpsert:
+        prior = placed.get(upsert.id)
+        if not upsert.refined or prior is None:
+            return upsert
+        if upsert.position_error is not None and upsert.position_error < prior:
+            return upsert
+        return replace(upsert, refined=False)
+
+    return replace(
+        actions,
+        source=gated(actions.source) if actions.source is not None else None,
+        candidate_sources=tuple(gated(c) for c in actions.candidate_sources),
+    )
+
+
+def remember_positions(placed: MutableMapping[str, float], actions: SkyPortalActions) -> None:
+    """Record the error of the position each posted source now has.
+
+    A source first written this run is taken to sit where its upsert put it;
+    one moved by a refined position sits at the new one. An upsert of a source
+    already placed changes nothing on SkyPortal, so nothing here either.
+    """
+    for upsert in (actions.source, *actions.candidate_sources):
+        if upsert is None or upsert.position_error is None:
+            continue
+        if upsert.id not in placed or upsert.refined:
+            placed[upsert.id] = upsert.position_error
