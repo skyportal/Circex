@@ -34,18 +34,27 @@ class ProcessResult:
 # key would treat those as new points and duplicate them. ~0.02 d = ~29 min
 # covers that. The window alone would also merge genuinely distinct measurements
 # -- a 10-minute series, a table with two epochs 7 min apart -- so it is held in
-# by three rules:
-#   - Points from one circular are its own distinct rows and are never merged
-#     with each other; the only repeat within a circular is the identical row
-#     seen again when its event is re-aggregated, which _SAME_ROW_MJD_TOL catches.
+# by these rules:
+#   - Points one circular yields in this session at different epochs are its
+#     own distinct rows and are never merged with each other.
+#   - Points of one circular at the same epoch (within _SAME_ROW_MJD_TOL) are
+#     one: either the identical row seen again when its event is re-aggregated,
+#     or rows the extractor could not time apart and stamped with the
+#     circular's single epoch. Only the first of those is posted, whatever its
+#     magnitude or kind, since the rest would stack at an instant none of them
+#     was taken at.
+#   - A point stored on SkyPortal stands for one row of its circular. A row of
+#     that circular is matched to it by the across-circulars rules below even
+#     when its epoch has since been derived differently, and each stored point
+#     is matched to one row at most, so its siblings are still posted.
 #   - A detection and a limit are different statements, never one point.
 #   - Two magnitudes in the same magsys must also agree within _DEDUP_MAG_TOL.
 #     SkyPortal converts magsys->AB on ingest, so a stored point is compared by
 #     magnitude only against one posted in AB; across systems the time decides.
 _DEDUP_MJD_TOL = 0.02
 _DEDUP_MAG_TOL = 0.1
-# The same row, re-derived from the same circular: an identical mjd up to float
-# noise, well under a second.
+# One epoch of one circular: an identical mjd up to float noise, well under a
+# second.
 _SAME_ROW_MJD_TOL = 1e-5
 
 
@@ -60,6 +69,10 @@ class SeenPoint:
     # None when unknown: a point primed with its mjd alone.
     is_limit: bool | None = None
     circular_id: int | None = None
+    # Primed from what SkyPortal already holds rather than derived in this
+    # session, and whether a row of its circular has been matched to it yet.
+    stored: bool = False
+    claimed: bool = False
 
 
 # Session memory: (obj_id, filter) -> points already present/posted.
@@ -114,13 +127,22 @@ def seen_point_from_skyportal(stored: dict[str, Any]) -> SeenPoint | None:
         magsys=str(stored.get("magsys") or "ab").lower(),
         is_limit=mag is None,
         circular_id=circular if isinstance(circular, int) else None,
+        stored=True,
     )
 
 
+def _same_circular(a: SeenPoint, b: SeenPoint) -> bool:
+    return a.circular_id is not None and a.circular_id == b.circular_id
+
+
+def _same_epoch_of_one_circular(a: SeenPoint, b: SeenPoint) -> bool:
+    """Whether two points are one circular's report at one epoch (see the rules above)."""
+    return _same_circular(a, b) and abs(a.mjd - b.mjd) <= _SAME_ROW_MJD_TOL
+
+
 def _same_observation(a: SeenPoint, b: SeenPoint, tol: float = _DEDUP_MJD_TOL) -> bool:
-    """Whether two points in one (object, filter) are one observation."""
-    same_circular = a.circular_id is not None and a.circular_id == b.circular_id
-    if abs(a.mjd - b.mjd) > (_SAME_ROW_MJD_TOL if same_circular else tol):
+    """Whether two points in one (object, filter) are one observation, by time and value."""
+    if abs(a.mjd - b.mjd) > tol:
         return False
     if a.is_limit is not None and b.is_limit is not None and a.is_limit != b.is_limit:
         return False
@@ -130,17 +152,60 @@ def _same_observation(a: SeenPoint, b: SeenPoint, tol: float = _DEDUP_MJD_TOL) -
 
 
 def _is_duplicate(seen: SeenPhotometry, point: Any, tol: float = _DEDUP_MJD_TOL) -> bool:
+    """Whether `point` is already present, by the rules above.
+
+    Matching a row to a stored point of its own circular claims that point, and
+    the row is remembered in its place, so the same row re-derived later in the
+    session is still recognised while the stored point takes no second row.
+    """
     known = seen.get((point.obj_id, point.filter))
     if not known:
         return False
     candidate = _seen_point(point)
-    return any(_same_observation(m, candidate, tol) for m in known)
+    if any(_same_epoch_of_one_circular(m, candidate) for m in known):
+        return True
+    claimable: list[int] = []
+    for i, m in enumerate(known):
+        if _same_circular(m, candidate):
+            if m.stored and not m.claimed and _same_observation(m, candidate, tol):
+                claimable.append(i)
+        elif _same_observation(m, candidate, tol):
+            return True
+    if not claimable:
+        return False
+    nearest = min(claimable, key=lambda i: abs(known[i].mjd - candidate.mjd))
+    known[nearest] = replace(known[nearest], claimed=True)
+    known.append(candidate)
+    return True
+
+
+def _claim_stored_rows(seen: SeenPhotometry, points: Iterable[Any]) -> None:
+    """Claim each stored point that a row about to be deduped repeats exactly.
+
+    Done before any row is matched loosely, so a sibling row minutes away
+    cannot take a stored point that its own row is about to need.
+    """
+    for point in points:
+        known = seen.get((point.obj_id, point.filter))
+        if not known:
+            continue
+        candidate = _seen_point(point)
+        for i, m in enumerate(known):
+            if m.stored and not m.claimed and _same_epoch_of_one_circular(m, candidate):
+                known[i] = replace(m, claimed=True)
 
 
 def _remember(
-    seen: SeenPhotometry, obj_id: str, filter_name: str, point: float | SeenPoint
+    seen: SeenPhotometry,
+    obj_id: str,
+    filter_name: str,
+    point: float | SeenPoint,
+    *,
+    stored: bool = False,
 ) -> None:
     entry = point if isinstance(point, SeenPoint) else SeenPoint(mjd=float(point))
+    if stored and not entry.stored:
+        entry = replace(entry, stored=True)
     seen.setdefault((obj_id, filter_name), []).append(entry)
 
 
@@ -201,16 +266,18 @@ def process_circular(
         if prime is not None and primed is not None:
             for planned_id in sorted(planned - primed):
                 for oid, filter_name, stored in prime(planned_id):
-                    _remember(seen, oid, filter_name, stored)
+                    _remember(seen, oid, filter_name, stored, stored=True)
                 primed.add(planned_id)
+        _claim_stored_rows(seen, actions.photometry)
         fresh = []
         for point in actions.photometry:
             if _is_duplicate(seen, point):
                 continue
             fresh.append(point)
             # Remembered as it goes, so a later circular in the same batch
-            # reporting this observation again is caught; this circular's own
-            # other rows are not, by the same-circular rule.
+            # reporting this observation again is caught, and so is a row of
+            # this circular stamped with the same epoch; its rows at other
+            # epochs are not, by the same-circular rule.
             _remember(seen, point.obj_id, point.filter, _seen_point(point))
         skipped = len(actions.photometry) - len(fresh)
         actions = replace(actions, photometry=fresh)

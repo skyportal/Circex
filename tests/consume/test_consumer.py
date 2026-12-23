@@ -214,13 +214,15 @@ def test_a_stored_point_primes_with_its_magnitude_and_circular() -> None:
         "magsys": "ab",
         "altdata": {"circex_circular_id": 46389},
     }
+    # Marked as stored: it is matched to a re-derived row of its circular by
+    # the across-circulars window, not the one-epoch rule of this session's rows.
     assert seen_point_from_skyportal(stored) == SeenPoint(
-        mjd=_T0, mag=21.2, magsys="ab", is_limit=True, circular_id=46389
+        mjd=_T0, mag=21.2, magsys="ab", is_limit=True, circular_id=46389, stored=True
     )
     assert seen_point_from_skyportal({"filter": "sdssr"}) is None
     # Stored by someone else: no altdata, magnitude defaults to AB.
     other = seen_point_from_skyportal({"mjd": _T0, "mag": 19.0, "limiting_mag": 21.0})
-    assert other == SeenPoint(mjd=_T0, mag=19.0, magsys="ab", is_limit=False)
+    assert other == SeenPoint(mjd=_T0, mag=19.0, magsys="ab", is_limit=False, stored=True)
 
 
 def test_a_restart_does_not_repost_a_circulars_own_points() -> None:
@@ -248,3 +250,102 @@ def test_a_restart_does_not_repost_a_circulars_own_points() -> None:
         prime=prime,
     )
     assert (result.photometry_posted, result.photometry_skipped) == (1, 1)
+
+
+# ---- rows the extractor stamped with one epoch, and points already stored ----
+
+
+def test_rows_of_one_circular_at_one_epoch_post_only_the_first() -> None:
+    # GCN 46263: a seven-row R light curve from 15:06 to 17:37 UT that the
+    # regex reads with no time per row, so every row takes the circular's
+    # single epoch. Posting them all would stack seven magnitudes at 15:06:44.
+    epoch = 61357.62967592593  # 2026-11-13T15:06:44
+    mags = [19.04, 19.18, 19.35, 19.50, 19.76, 19.75, 20.48]
+    rows = [_row("R", epoch, mag=m) for m in mags]
+    (result,) = _run({46263: _extraction(46263, rows)}, [_record(46263)])
+    assert (result.photometry_posted, result.photometry_skipped) == (1, 6)
+
+
+def test_a_limit_and_detections_stamped_at_one_epoch_post_only_the_first() -> None:
+    # GCN 46404: AT2026alhu's detections at +7.14 h and +55.18 h and its
+    # pre-trigger limit, all stamped at the 09:56:47 campaign start.
+    epoch = 61375.41443287037
+    rows = [
+        _row("L", epoch, mag=19.71),
+        _row("L", epoch, mag=20.06),
+        _row("L", epoch, limit=20.44),
+    ]
+    for row in rows:
+        row.telescope = "GOTO"  # GOTO's L is a band of its own
+    (result,) = _run({46404: _extraction(46404, rows)}, [_record(46404)])
+    assert (result.photometry_posted, result.photometry_skipped) == (1, 2)
+
+
+def test_a_collapsed_epoch_is_not_reposted_when_its_circular_is_cited() -> None:
+    epoch = 61392.827199074076  # GCN 46522's 19:51:10
+    rows = [_row("R", epoch, mag=m) for m in (20.99, 21.41, 21.40, 21.77)]
+    extractions = {46522: _extraction(46522, rows), 46523: _extraction(46523, [])}
+    results = _run(extractions, [_record(46522), _record(46523, "As in GCN 46522.")])
+    assert results[0].photometry_posted == 1
+    assert results[1].photometry_posted == 0
+
+
+def _restart(rows: list[object], circular_id: int, stored: list[dict[str, object]], band: str):
+    """Process one circular after a restart, with `stored` already on SkyPortal."""
+    from circex.consume.processor import seen_point_from_skyportal
+
+    def prime(obj_id: str):
+        points = [seen_point_from_skyportal(s) for s in stored]
+        return [(obj_id, band, p) for p in points if p is not None]
+
+    (result,) = run(
+        iter([_record(circular_id)]),
+        extractor=_StubExtractor({circular_id: _extraction(circular_id, rows)}),
+        poster=SkyPortalPoster(),
+        fetch={circular_id: _record(circular_id)}.get,
+        group_ids=[3],
+        default_instrument_id=7,
+        prime=prime,
+    )
+    return result
+
+
+def _stored(mjd: float, mag: float, circular_id: int) -> dict[str, object]:
+    return {
+        "mjd": mjd,
+        "mag": mag,
+        "limiting_mag": mag,
+        "magsys": "ab",
+        "altdata": {"circex_circular_id": circular_id},
+    }
+
+
+def test_a_stored_row_whose_epoch_is_rederived_is_not_reposted() -> None:
+    # GCN 46470: main posted VT_B 18.66 at the 11:01:29 start; its epoch is
+    # now derived as the 11:02:04 mid-time, 0.6 min later. The late row,
+    # which was never stored, is still posted.
+    rows = [_row("VT_B", 61390.45976851852, mag=18.66), _row("VT_B", 61390.8778587963, mag=21.63)]
+    result = _restart(rows, 46470, [_stored(61390.45936342593, 18.66, 46470)], "svomvtb")
+    assert (result.photometry_posted, result.photometry_skipped) == (1, 1)
+
+
+def test_a_stored_point_takes_one_row_of_its_circular_whichever_comes_first() -> None:
+    # The row 7 min after the stored one comes first; the stored point is
+    # still the exact row's, so the sibling is posted.
+    rows = [_row("J", _T0 + 0.2 + 7 / 1440, mag=17.2), _row("J", _T0 + 0.2, mag=17.08)]
+    stored = {"mjd": _T0 + 0.2, "mag": 17.97, "limiting_mag": 17.97, "magsys": "ab"}
+    stored["altdata"] = {"circex_circular_id": 46548}
+    result = _restart(rows, 46548, [stored], "2massj")
+    assert (result.photometry_posted, result.photometry_skipped) == (1, 1)
+
+
+def test_a_stored_collapsed_epoch_takes_its_whole_stack_after_a_restart() -> None:
+    # Main posted the first of GCN 46404's AT2026alhu rows stamped at 09:56:47;
+    # after a restart the rest of that stack is still not posted beside it,
+    # although their magnitudes and kinds differ from the stored point's.
+    epoch = 61375.41443287037
+    rows = [_row("L", epoch, mag=19.71), _row("L", epoch, mag=20.06), _row("L", epoch, limit=20.44)]
+    for row in rows:
+        row.telescope = "GOTO"
+    result = _restart(rows, 46404, [_stored(epoch, 19.71, 46404)], "gotol")
+    assert (result.photometry_posted, result.photometry_skipped) == (0, 3)
