@@ -195,6 +195,18 @@ def test_a_magnitude_also_written_outside_the_passage_stays() -> None:
     assert len(apply_text_guards(extraction, body).photometry) == 1
 
 
+def test_a_counterpart_weighed_against_chance_keeps_its_magnitude() -> None:
+    # A chance coincidence the circular calls improbable is the case for the
+    # counterpart, not against it.
+    body = (
+        "We detect an uncatalogued source inside the XRT error circle at RA = 12:34:56.78, "
+        "Dec = +12:34:56.7 (J2000) with r = 20.15 +/- 0.05 (AB). The probability that this "
+        "source is a chance coincidence is below 1%, so we consider it the optical afterglow."
+    )
+    extraction = _llm(1, photometry=[{"filter": "r", "mag": 20.15, "mag_error": 0.05}])
+    assert len(apply_text_guards(extraction, body).photometry) == 1
+
+
 def test_a_circular_without_an_unrelated_source_keeps_every_magnitude() -> None:
     body = "We detect the afterglow at r = 24.18 +/- 0.10 (AB)."
     extraction = _llm(1, photometry=[{"filter": "r", "mag": 24.18}])

@@ -7,6 +7,8 @@ transient's and the limit was lost.
 
 from __future__ import annotations
 
+import pytest
+
 from circex.extract.protocol import Circular
 from circex.extract.regex.context import unrelated_spans
 from circex.extract.regex.coords import parse_coords_with_span
@@ -170,7 +172,9 @@ def test_a_source_with_its_own_designation_keeps_its_data() -> None:
     assert unrelated_spans(body) == []
 
 
-def test_with_no_introduction_the_paragraph_stands_in() -> None:
+def test_a_catalogued_star_is_the_introduction_of_the_source_it_names() -> None:
+    # "It" refers back to the star named by its catalogue designation, so the
+    # passage starts there and holds its magnitude.
     body = (
         "The afterglow is at r = 20.10 +/- 0.10.\n\n"
         "SDSS J123456.78+123456.7, 30 arcsec away, has r = 17.20 +/- 0.01. It is a foreground "
@@ -181,3 +185,194 @@ def test_with_no_introduction_the_paragraph_stands_in() -> None:
     assert spans == [(start, body.index("\n\nObservations"))]
     mags = sorted(row.mag for row in parse_single_mags(body) if row.mag is not None)
     assert mags == [20.1]
+
+
+# ---- the transient's own data is never inside a passage ----
+#
+# Each of these once matched a declaration and lost the counterpart's position
+# and magnitude: the extractor kept neither, and nothing was posted.
+
+COUNTERPART_POSITION = (188.7366, 12.5824)
+
+
+def _extract(body: str) -> tuple[tuple[float, float] | None, list[float | None]]:
+    extraction = RegexExtractor().extract(
+        Circular(circular_id=1, subject="GRB 261201A: optical afterglow", body=body)
+    )
+    loc = extraction.localization
+    position = (round(loc.ra, 4), round(loc.dec, 4)) if loc is not None else None
+    return position, [row.mag for row in extraction.photometry]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            "We observed the field of GRB 261201A with the 2-m telescope. We detect an "
+            "uncatalogued source inside the XRT error circle at\n\nRA = 12:34:56.78, Dec = "
+            "+12:34:56.7 (J2000)\n\nwith r = 20.15 +/- 0.05 (AB). The probability that this "
+            "source is a chance coincidence is below 1%, so we consider it the optical afterglow.",
+            id="the-probability-that-it-is-a-chance-coincidence",
+        ),
+        pytest.param(
+            "We detect a new source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000) with r = 20.15 "
+            "+/- 0.05 (AB), 0.3 arcsec from the XRT position, which makes a chance alignment "
+            "very improbable.",
+            id="which-makes-a-chance-alignment-improbable",
+        ),
+        pytest.param(
+            "We detect a fading source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000), with r = "
+            "20.15 +/- 0.05 (AB) at the first epoch. Given the fading, the probability of it "
+            "being a chance superposition is negligible.",
+            id="the-probability-of-it-being-a-chance-superposition",
+        ),
+        pytest.param(
+            "We detect the optical afterglow at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000) with "
+            "r = 20.15 +/- 0.05 (AB), 0.5 arcsec from an SDSS galaxy, which has a chance "
+            "coincidence probability of 0.3%.",
+            id="the-host-galaxys-chance-coincidence-probability",
+        ),
+        pytest.param(
+            "Within the XRT error circle we detect a new source at RA = 12:34:56.78, Dec = "
+            "+12:34:56.7 (J2000) with r = 20.15 +/- 0.05 (AB), which we consider the optical "
+            "afterglow. The object 5 arcsec to the north is a known variable star.",
+            id="the-object-5-arcsec-to-the-north",
+        ),
+        pytest.param(
+            "We detect the optical afterglow of GRB 261201A at RA = 12:34:56.78, Dec = "
+            "+12:34:56.7 (J2000) with r = 20.15 +/- 0.05 (AB). The bright object 10 arcsec south "
+            "of it is a foreground star.",
+            id="the-bright-object-10-arcsec-south-of-it",
+        ),
+        pytest.param(
+            "We detect the counterpart at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000), r = 20.15 "
+            "+/- 0.05 (AB). The source is far too red to be a foreground star.",
+            id="too-red-to-be-a-foreground-star",
+        ),
+        pytest.param(
+            "We detect a new source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000), r = 20.15 "
+            "+/- 0.05 (AB). The source is not associated with a Pan-STARRS object and is absent "
+            "in DSS images.",
+            id="not-associated-with-a-pan-starrs-object",
+        ),
+        pytest.param(
+            "We detect a new source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000) with r = 20.15 "
+            "+/- 0.05 (AB), fading by 1 mag over 2 days. It lies 25 arcsec from SDSS "
+            "J123456.0+123430, so it is unlikely to be associated with that galaxy.",
+            id="unlikely-to-be-associated-with-that-galaxy",
+        ),
+        pytest.param(
+            "We detect the fading optical afterglow at RA = 12:34:56.78, Dec = +12:34:56.7 "
+            "(J2000) with r = 20.15 +/- 0.05 (AB). Despite its proximity to NGC 4567, it is not "
+            "associated with NGC 4567, whose redshift is inconsistent with the afterglow "
+            "spectrum.",
+            id="not-associated-with-ngc-4567",
+        ),
+        pytest.param(
+            "We detect a new source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000) with r = 20.15 "
+            "+/- 0.05 (AB), which we consider the optical afterglow. 10 arcsec away a bright red "
+            "star has r = 17.30 +/- 0.01.\n\nIt is a foreground star.",
+            id="an-anaphor-never-reaches-back-past-the-counterpart",
+        ),
+    ],
+)
+def test_the_counterpart_keeps_its_position_and_magnitude(body: str) -> None:
+    position, mags = _extract(body)
+    assert position == COUNTERPART_POSITION
+    assert 20.15 in mags
+
+
+def test_an_object_that_names_itself_takes_only_its_own_sentence() -> None:
+    body = (
+        "We detect the optical afterglow at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000) with "
+        "r = 20.15 +/- 0.05 (AB). The object 5 arcsec to the north (r = 18.20 +/- 0.02) is a "
+        "known variable star."
+    )
+    start = body.index("The object 5 arcsec")
+    assert unrelated_spans(body) == [(start, len(body))]
+    position, mags = _extract(body)
+    assert position == COUNTERPART_POSITION
+    assert mags == [20.15]
+
+
+def test_a_passage_starts_after_the_counterpart_named_in_the_same_sentence() -> None:
+    body = (
+        "We detect the afterglow at r = 20.15 +/- 0.05 and a faint source 5 arcsec north "
+        "(r = 23.40 +/- 0.20). This source is unrelated to the GRB."
+    )
+    assert unrelated_spans(body) == [(body.index("a faint source"), len(body))]
+    assert sorted(row.mag for row in parse_single_mags(body) if row.mag is not None) == [20.15]
+
+
+def test_which_after_a_catalogued_star_disowns_the_star_alone() -> None:
+    body = (
+        "We detect a new source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000) with r = 20.15 "
+        "+/- 0.05 (AB), 0.5 arcsec from the star USNO-B1.0 1234-0567890, which is a known "
+        "variable star."
+    )
+    assert unrelated_spans(body) == [(body.index("USNO-B1.0"), len(body))]
+    assert _extract(body) == (COUNTERPART_POSITION, [20.15])
+
+
+def test_with_no_introduction_the_declaring_sentence_stands_in() -> None:
+    # "A star" is not how the circular introduces a source it describes, so
+    # "it" has nothing to go back to: the sentence that disowns it is the
+    # passage, never the paragraph that also holds the afterglow.
+    body = (
+        "The afterglow is at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000), r = 20.15 +/- 0.05 "
+        "(AB), and fading. A star 30 arcsec away has r = 17.20 +/- 0.01; it is a foreground "
+        "star.\n\nObservations continue."
+    )
+    assert unrelated_spans(body) == [(body.index("A star"), body.index("\n\nObservations"))]
+    assert _extract(body) == (COUNTERPART_POSITION, [20.15])
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "This source is unrelated to the GRB.",
+        "This source is not associated with GRB 261201A.",
+        "It is not related to the burst.",
+        "It is unlikely to be associated with the neutrino.",
+        "We consider this source not associated with the NuSTAR transient.",
+        "We consider this source unrelated.",
+        "This source is a chance coincidence.",
+        "The faint source is a known variable star.",
+    ],
+)
+def test_a_source_disowned_from_the_event_still_loses_its_data(declaration: str) -> None:
+    body = (
+        "We detect the optical afterglow at r = 20.15 +/- 0.05 (AB). We also detect a faint "
+        "source 5 arcsec north with r = 23.40 +/- 0.20. " + declaration
+    )
+    assert unrelated_spans(body) == [(body.index("We also detect"), len(body))]
+    assert sorted(row.mag for row in parse_single_mags(body) if row.mag is not None) == [20.15]
+
+
+@pytest.mark.parametrize(
+    ("introduction", "subject"),
+    [("a second object", "The other object"), ("another source", "The other source")],
+)
+def test_the_other_object_refers_back_to_a_second_one(introduction: str, subject: str) -> None:
+    body = (
+        "We detect the optical afterglow at r = 20.15 +/- 0.05 (AB). We also detect "
+        f"{introduction} at r = 22.10 +/- 0.10. {subject} is a foreground star."
+    )
+    assert sorted(row.mag for row in parse_single_mags(body) if row.mag is not None) == [20.15]
+
+
+def test_24204_a_supernova_unrelated_to_the_gw_event_takes_only_its_sentence() -> None:
+    # GCN 24204: the declaration is about the event, so it counts, but nothing
+    # before it introduces "this source", so the paragraph's other sentences
+    # (the host's z = 0.025 among them) are not part of it.
+    body = (
+        "The reduced 1D spectrum shows a broad (full-width ~ 15000 km/s) emission \n"
+        "line centered at 6700 Angstroms, which we associate with broad H-alpha \n"
+        "from the transient.  Narrow H-alpha emission at z=0.025 (likely from the \n"
+        "host galaxy) is also detected.  We cannot confirm the presence of He II \n"
+        "(tentatively reported by Pavana et al., GCN 24200) or any other \n"
+        "significant features at this time.  These observations suggest that this \n"
+        "source is a young Type II supernova, and is unlikely to be associated \n"
+        "with the BNS merger S190425z (GCN 24168)."
+    )
+    assert unrelated_spans(body) == [(body.index("These observations"), len(body))]
