@@ -344,10 +344,16 @@ _SYMMETRIC_RE = re.compile(
     re.IGNORECASE,
 )
 # MASTER's unitless error, read only where it directly follows the declination.
-# A word after the number names what it measures ("+/- 0.05 mag"), so it is not
-# the position's error; an angle unit is read by _SYMMETRIC_RE instead.
+# A magnitude or flux unit after the number ("+/- 0.05 mag", "+/- 3 uJy")
+# names what it measures, so it is not the position's error; an angle unit is
+# read by _SYMMETRIC_RE instead. Any other word is not a unit: MASTER hard-wraps
+# its lines ("+-0.26 (J2000))\nat 2026-12-06 ..."), and "+-5.4 J2000" gives the
+# epoch, so only the rest of the number's own line is looked at, and only for
+# those units.
 _BARE_PLUS_MINUS_RE = re.compile(
-    r"\s*" + _PLUS_MINUS + r"\s*(?P<value>" + _NUMBER + r")(?![\d.])(?!\s*[A-Za-zµμ%])"
+    r"\s*" + _PLUS_MINUS + r"\s*(?P<value>" + _NUMBER + r")(?![\d.])"
+    r"(?![ \t]*(?:%|(?:mag(?:nitude)?s?|AB|Vega|erg|(?:m|u|µ|μ|n|micro|mu|\\mu)?Jy)(?![A-Za-z])))",
+    re.IGNORECASE,
 )
 
 # An angle in the same clause as these words measures something other than the

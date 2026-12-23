@@ -632,7 +632,39 @@ def test_a_bare_plus_minus_that_names_another_unit_is_not_the_position_error() -
         ("RA, Dec = 98.59, -29.37 +-0.26 (J2000)", 0.26),
         ("RA, Dec = 188.73659, +12.58242 +/- 0.05 mag", None),
         ("RA, Dec = 188.73659, +12.58242 +- 0.05 magnitudes", None),
+        ("RA, Dec = 188.73659, +12.58242 +- 0.05 AB", None),
+        ("RA, Dec = 188.73659, +12.58242 +- 5 uJy", None),
+        ("RA, Dec = 188.73659, +12.58242 +- 5%", None),
     ):
         hit = parse_coords_with_span(text)
         assert hit is not None
         assert parse_position_error(text, hit[1]) == expected, text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param(
+            # MASTER hard-wraps its lines; the next line is not a unit.
+            "pointed to the Fermi GBM 261205A (trigger 2026-12-05 18:57:23 UT, RA, Dec = 98.59, "
+            "-29.37 +-5.4\nat 2026-12-06 03:26:52 UT, 25 seconds after the notice.",
+            5.4,
+            id="line-break-after-the-value",
+        ),
+        pytest.param(
+            "pointed to the Fermi GBM 261205A, RA, Dec = 98.59, -29.37 +-5.4 J2000, at 2026-12-06",
+            5.4,
+            id="the-epoch-after-the-value",
+        ),
+        pytest.param(
+            "Fermi LAT GRB 261205A (R. Gupta et al. GCN 46412, trigger 2026-12-05 18:57:23.20 "
+            "UT, RA, Dec = 98.59, -29.37 +-0.26 (J2000))\nat 2026-12-06 03:26:52 UT",
+            0.26,
+            id="46427",
+        ),
+    ],
+)
+def test_a_bare_plus_minus_followed_by_a_word_that_is_no_unit(text: str, expected: float) -> None:
+    hit = parse_coords_with_span(text)
+    assert hit is not None
+    assert parse_position_error(text, hit[1]) == pytest.approx(expected)
