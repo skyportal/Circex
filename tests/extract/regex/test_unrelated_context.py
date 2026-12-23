@@ -43,7 +43,11 @@ def _covered(body: str, needle: str) -> bool:
 
 
 def test_46400_passage_runs_from_the_introduction_to_the_declaration() -> None:
-    assert _covered(GCN_46400, "We note the presence of a source")
+    # It starts at the source itself, not at the sentence introducing it: a
+    # sentence may give the transient's data before the source it disowns.
+    start = GCN_46400.index("a source approximately 1’")
+    end = GCN_46400.index("to be unrelated.") + len("to be unrelated.")
+    assert unrelated_spans(GCN_46400) == [(start, end)]
     assert _covered(GCN_46400, "05:43:38.77")
     assert _covered(GCN_46400, "r = 24.18")
     assert _covered(GCN_46400, "we interpret this source to be unrelated")
@@ -99,12 +103,15 @@ def test_another_source_declared_a_known_variable() -> None:
     assert mags == [21.05]
 
 
-def test_a_chance_coincidence() -> None:
-    body = "We note an object at r = 22.30 +/- 0.10. This object is likely a chance coincidence."
-    assert unrelated_spans(body) == [(0, len(body))]
-
-
 # ---- what is not a declaration that a source is unrelated ----
+
+
+def test_a_chance_coincidence_is_no_verdict() -> None:
+    # Circulars weigh a chance coincidence ("the probability that this source
+    # is a chance coincidence is below 1%") far more often than they assert
+    # one, so not even the assertion disowns a source.
+    body = "We note an object at r = 22.30 +/- 0.10. This object is likely a chance coincidence."
+    assert unrelated_spans(body) == []
 
 
 def test_the_transient_unrelated_to_the_neutrino_keeps_its_data() -> None:
@@ -193,6 +200,8 @@ def test_a_catalogued_star_is_the_introduction_of_the_source_it_names() -> None:
 # and magnitude: the extractor kept neither, and nothing was posted.
 
 COUNTERPART_POSITION = (188.7366, 12.5824)
+_PAIR_AND_MAG = "RA = 12:34:56.78, Dec = +12:34:56.7 (J2000) with r = 20.15 +/- 0.05 (AB)"
+_NEW_SOURCE = "We detect a new source at " + _PAIR_AND_MAG + "."
 
 
 def _extract(body: str) -> tuple[tuple[float, float] | None, list[float | None]]:
@@ -274,12 +283,147 @@ def _extract(body: str) -> tuple[tuple[float, float] | None, list[float | None]]
             "star has r = 17.30 +/- 0.01.\n\nIt is a foreground star.",
             id="an-anaphor-never-reaches-back-past-the-counterpart",
         ),
+        # "it" refers to the star, galaxy or second object named just before
+        # it, never past them to the source the circular reports.
+        pytest.param(
+            _NEW_SOURCE + " A star lies 5 arcsec to the south. It is a known variable star.",
+            id="it-after-a-star",
+        ),
+        pytest.param(
+            _NEW_SOURCE + " A second, fainter object lies 5 arcsec south. It is a foreground star.",
+            id="it-after-a-second-fainter-object",
+        ),
+        pytest.param(
+            _NEW_SOURCE + " A bright galaxy lies 5 arcsec to the south. It is not associated "
+            "with the GRB.",
+            id="it-after-a-galaxy",
+        ),
+        pytest.param(
+            "A faint source lies 5 arcsec to the south. The optical transient is at "
+            + _PAIR_AND_MAG
+            + ". It is a foreground star.",
+            id="it-never-reaches-back-past-the-optical-transient",
+        ),
+        # A subject that names its own referent, or the catalogued star "which"
+        # follows, starts the passage; the sentence before it is the transient's.
+        pytest.param(
+            "We detect a fading source at " + _PAIR_AND_MAG + ", while the object 5 arcsec to "
+            "the north is a foreground star.",
+            id="while-the-object-to-the-north",
+        ),
+        pytest.param(
+            "We detect a previously unknown source at " + _PAIR_AND_MAG + ", while the brighter "
+            "object 6 arcsec south is a foreground star.",
+            id="while-the-brighter-object",
+        ),
+        pytest.param(
+            "The optical transient is at " + _PAIR_AND_MAG + ", 2 arcsec from Gaia DR3 "
+            "1234567890123, which is a foreground star.",
+            id="which-after-a-gaia-star",
+        ),
+        pytest.param(
+            "We detect a fading source at " + _PAIR_AND_MAG + ", 3 arcsec from USNO-B1.0 "
+            "1234-0567890, which is a known variable star.",
+            id="which-after-a-usno-star",
+        ),
+        # Negated or comparative wording, which no explicit form matches.
+        pytest.param(
+            _NEW_SOURCE + " The colours of this source are inconsistent with a foreground star.",
+            id="inconsistent-with-a-foreground-star",
+        ),
+        pytest.param(
+            _NEW_SOURCE + " This source is too blue for a foreground star.",
+            id="too-blue-for-a-foreground-star",
+        ),
+        pytest.param(
+            _NEW_SOURCE + " The light curve of this source differs from a known variable star.",
+            id="differs-from-a-known-variable-star",
+        ),
+        pytest.param(
+            _NEW_SOURCE + " We exclude that this source is a chance coincidence.",
+            id="we-exclude-a-chance-coincidence",
+        ),
+        pytest.param(
+            _NEW_SOURCE + " This source is not associated in NED with any known galaxy.",
+            id="not-associated-in-ned",
+        ),
+        pytest.param(
+            _NEW_SOURCE + " This source is not associated (within 3 arcsec) with any catalogued "
+            "object.",
+            id="not-associated-within-a-bracket",
+        ),
+        pytest.param(
+            _NEW_SOURCE + " It is not associated, given its offset, with the host galaxy.",
+            id="not-associated-given-its-offset",
+        ),
+        pytest.param(
+            _NEW_SOURCE + " This source is not associated with the earlier GRB 261101A at this "
+            "location.",
+            id="not-associated-with-an-earlier-burst",
+        ),
     ],
 )
 def test_the_counterpart_keeps_its_position_and_magnitude(body: str) -> None:
     position, mags = _extract(body)
     assert position == COUNTERPART_POSITION
     assert 20.15 in mags
+
+
+@pytest.mark.parametrize(
+    ("body", "passage"),
+    [
+        pytest.param(
+            _NEW_SOURCE + " A star lies 5 arcsec to the south. It is a known variable star.",
+            "A star lies 5 arcsec to the south. It is a known variable star.",
+            id="the-star-it-refers-to",
+        ),
+        pytest.param(
+            _NEW_SOURCE + " A second, fainter object lies 5 arcsec south. It is a foreground star.",
+            "A second, fainter object lies 5 arcsec south. It is a foreground star.",
+            id="the-second-object-it-refers-to",
+        ),
+        pytest.param(
+            "We detect a fading source at " + _PAIR_AND_MAG + ", while the object 5 arcsec to "
+            "the north is a foreground star.",
+            "the object 5 arcsec to the north is a foreground star.",
+            id="from-the-subject-that-names-itself",
+        ),
+        pytest.param(
+            "The optical transient is at " + _PAIR_AND_MAG + ", 2 arcsec from Gaia DR3 "
+            "1234567890123, which is a foreground star.",
+            "Gaia DR3 1234567890123, which is a foreground star.",
+            id="from-the-star-which-follows",
+        ),
+    ],
+)
+def test_the_passage_starts_at_the_source_it_is_about(body: str, passage: str) -> None:
+    start = body.index(passage)
+    assert unrelated_spans(body) == [(start, start + len(passage))]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            _NEW_SOURCE + " A bright galaxy lies 5 arcsec to the south. It is not associated "
+            "with the GRB.",
+            id="a-galaxy-in-between",
+        ),
+        pytest.param(
+            "A faint source lies 5 arcsec to the south. The optical transient is at "
+            + _PAIR_AND_MAG
+            + ". It is a foreground star.",
+            id="the-optical-transient-in-between",
+        ),
+        pytest.param(
+            "We detect a faint source at r = 23.4 and a bright source at r = 19.2. The faint "
+            "source is a known variable star.",
+            id="a-source-the-subject-does-not-fit-in-between",
+        ),
+    ],
+)
+def test_an_anaphor_that_may_mean_something_else_disowns_nothing(body: str) -> None:
+    assert unrelated_spans(body) == []
 
 
 def test_an_object_that_names_itself_takes_only_its_own_sentence() -> None:
@@ -336,8 +480,10 @@ def test_with_no_introduction_the_declaring_sentence_stands_in() -> None:
         "It is unlikely to be associated with the neutrino.",
         "We consider this source not associated with the NuSTAR transient.",
         "We consider this source unrelated.",
-        "This source is a chance coincidence.",
         "The faint source is a known variable star.",
+        "We interpret this source to be unrelated.",
+        "We conclude that this source is not associated with the burst.",
+        "Thus this source is most likely unrelated to the GRB.",
     ],
 )
 def test_a_source_disowned_from_the_event_still_loses_its_data(declaration: str) -> None:
@@ -345,7 +491,7 @@ def test_a_source_disowned_from_the_event_still_loses_its_data(declaration: str)
         "We detect the optical afterglow at r = 20.15 +/- 0.05 (AB). We also detect a faint "
         "source 5 arcsec north with r = 23.40 +/- 0.20. " + declaration
     )
-    assert unrelated_spans(body) == [(body.index("We also detect"), len(body))]
+    assert unrelated_spans(body) == [(body.index("a faint source"), len(body))]
     assert sorted(row.mag for row in parse_single_mags(body) if row.mag is not None) == [20.15]
 
 
@@ -361,10 +507,11 @@ def test_the_other_object_refers_back_to_a_second_one(introduction: str, subject
     assert sorted(row.mag for row in parse_single_mags(body) if row.mag is not None) == [20.15]
 
 
-def test_24204_a_supernova_unrelated_to_the_gw_event_takes_only_its_sentence() -> None:
-    # GCN 24204: the declaration is about the event, so it counts, but nothing
-    # before it introduces "this source", so the paragraph's other sentences
-    # (the host's z = 0.025 among them) are not part of it.
+def test_24204_a_supernova_suggested_unlikely_to_be_associated_declares_nothing() -> None:
+    # GCN 24204 says what the observations suggest, and puts the verdict in a
+    # second predicate after "is a young Type II supernova": neither is a form
+    # that ties the source straight to the verdict. The sentence carries no
+    # data, so nothing is lost by leaving it be.
     body = (
         "The reduced 1D spectrum shows a broad (full-width ~ 15000 km/s) emission \n"
         "line centered at 6700 Angstroms, which we associate with broad H-alpha \n"
@@ -375,4 +522,4 @@ def test_24204_a_supernova_unrelated_to_the_gw_event_takes_only_its_sentence() -
         "source is a young Type II supernova, and is unlikely to be associated \n"
         "with the BNS merger S190425z (GCN 24168)."
     )
-    assert unrelated_spans(body) == [(body.index("These observations"), len(body))]
+    assert unrelated_spans(body) == []
