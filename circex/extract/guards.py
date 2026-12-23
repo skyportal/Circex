@@ -76,12 +76,28 @@ _HIGH_ENERGY_SPECTRUM_RE: Final = re.compile(
     re.IGNORECASE,
 )
 _SPECTRUM_CONTEXT = 60
-# A number counts as a statement of the redshift only beside the word for it,
-# so "0.04" in "0.04 mag" does not lend its context to z = 0.04.
+# A number counts as a statement of the redshift only where it is the value the
+# word for it is set to, so "0.04" in "0.04 mag" does not lend its context to
+# z = 0.04. Nor does the error of another redshift: in "a photometric redshift
+# = 0.10 +/- 0.07" (GCN 18118) the 0.07 is not a redshift, and the word
+# "photometric" beside it says nothing about the spectroscopic z = 0.07 the
+# same circular reads from SN features.
 _REDSHIFT_WORD_RE: Final = re.compile(
-    r"(?:\bz\b|redshift|z[-_]?(?:phot|spec)|(?:photo|phot|spec)[-_\s]?z)[^\n]{0,30}$",
+    r"(?:\bz\b|redshifts?|z[-_]?(?:phot|spec)|(?:photo|phot|spec)[-_\s]?z)(?![A-Za-z])",
     re.IGNORECASE,
 )
+# What may stand between that word and the value: "z = ", "redshift of ",
+# "at a redshift of approximately ", "redshift of the host (so far not
+# catalogued) to be z = ". It ends in a connective or is empty ("redshift 0.3").
+_REDSHIFT_LEAD_RE: Final = re.compile(
+    r"(?:[\s\S]*?(?:=|~|≈|∼|≃|:|\bof|\bat|\bis|\bbe|\bapprox(?:imately|\.)?|\babout|\baround))?"
+    r"\s*$",
+    re.IGNORECASE,
+)
+# Another quantity between the word and the value makes the value part of it.
+_OTHER_QUANTITY_RE: Final = re.compile(r"\d\.\d|±|\+/-|\+/−|\+-|\+−|[<>≤≥]")
+_PARAGRAPH_BREAK_RE: Final = re.compile(r"\n[ \t\r\f\v]*\n")
+_REDSHIFT_LEAD_REACH = 40
 
 _PHOTOMETRY_KEY_RE: Final = re.compile(r"^photometry\[(\d+)\](.*)$", re.DOTALL)
 
@@ -182,11 +198,24 @@ def _reindex_provenance(provenance: dict[str, Span], kept: list[int]) -> dict[st
     return out
 
 
+def _states_the_redshift(body: str, mention: re.Match[str]) -> bool:
+    """Whether `mention` is the value a redshift word just before it is set to."""
+    lo = max(0, mention.start() - _REDSHIFT_LEAD_REACH)
+    lead = body[lo : mention.start()]
+    words = list(_REDSHIFT_WORD_RE.finditer(lead))
+    if not words:
+        return False
+    between = lead[words[-1].end() :]
+    if _PARAGRAPH_BREAK_RE.search(between) or _OTHER_QUANTITY_RE.search(between):
+        return False
+    return _REDSHIFT_LEAD_RE.fullmatch(between) is not None
+
+
 def infer_redshift_measure(body: str, value: float) -> RedshiftMeasure | None:
     """Spectroscopic or photometric, from the cue nearest a statement of `value`."""
     best: tuple[int, RedshiftMeasure] | None = None
     for mention in _mentions(body, value):
-        if not _REDSHIFT_WORD_RE.search(body, max(0, mention.start() - 40), mention.start()):
+        if not _states_the_redshift(body, mention):
             continue
         offset = max(0, mention.start() - 200)
         window = context_around(body, mention.start(), mention.end())

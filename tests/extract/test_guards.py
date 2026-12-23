@@ -251,6 +251,56 @@ def test_a_number_that_is_not_the_redshift_lends_it_no_context() -> None:
     assert infer_redshift_measure(body, 0.04) is None
 
 
+# GCN 18118 (iPTF): the SN's redshift from its spectrum, then, for another
+# candidate, a host's photometric redshift whose error happens to be the same
+# number.
+GCN_18118 = (
+    "A low resolution spectrum obtained with the Double Spectrograph (DBSP) on the \n"
+    "Palomar 200-inch Hale Telescope at 9:59 UT on 2015-08-07 suggest that the source is \n"
+    "a Type Ia SN at a redshift of z = 0.07 (from SN features).\n\n"
+    "iPTF15bwf, at the coordinates:\n"
+    " RA(J2000) = 22h 35m 56.44s (338.985184 deg)\n"
+    " Dec(J2000) = +23d 58' 42.7\" (+23.978529 deg)\n"
+    "The source is located near the resolved galaxy SDSS J223556.44,+235842.3,\n"
+    "with a photometric redshift = 0.10 +/- 0.07.\n"
+)
+
+
+def test_the_error_of_another_redshift_is_not_a_statement_of_this_one() -> None:
+    assert infer_redshift_measure(GCN_18118, 0.07) == "spectroscopic"
+    extraction = _llm(18118, redshift={"redshift": 0.07})
+    guarded = apply_text_guards(extraction, GCN_18118)
+    assert guarded.redshift is not None
+    assert guarded.redshift.redshift_measure == "spectroscopic"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param("with a photometric redshift = 0.10 +/- 0.07.", id="plus-minus"),
+        pytest.param("with a photometric redshift = 0.10 ± 0.07.", id="plus-minus-sign"),
+        pytest.param("a photometric redshift in the range 0.02 < z < 0.07.", id="a-bound"),
+        pytest.param("a photometric redshift of 0.10, and a seeing of 0.07 arcsec", id="later"),
+    ],
+)
+def test_a_number_inside_another_quantity_is_not_the_redshift(body: str) -> None:
+    assert infer_redshift_measure(body, 0.07) is None
+
+
+@pytest.mark.parametrize(
+    ("body", "measure"),
+    [
+        ("we measure a photometric redshift of z = 0.07 for the host.", "photometric"),
+        ("the host has photo_z=0.07±0.01 in Legacy Survey DR10.", "photometric"),
+        ("the spectrum places the source at z~0.07.", "spectroscopic"),
+        ("from the spectrum we derive a redshift of approximately 0.07.", "spectroscopic"),
+        ("the spectrum gives a redshift 0.07 for the SN.", "spectroscopic"),
+    ],
+)
+def test_the_redshift_value_itself_still_lends_its_context(body: str, measure: str) -> None:
+    assert infer_redshift_measure(body, 0.07) == measure
+
+
 # ---- contract ----
 
 
