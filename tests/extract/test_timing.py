@@ -1081,6 +1081,48 @@ def test_a_bare_time_of_day_shortly_before_t0_stays_on_its_date() -> None:
     assert ex.photometry[0].obs_time == "2026-12-16T10:54:18Z"
 
 
+@pytest.mark.parametrize(
+    "observed",
+    [
+        # The date is rejected for the "WXT trigger <id>" in its clause, which
+        # left the time to be dated from T0 two days early.
+        "We observed the position of the Einstein Probe WXT trigger 01709323380 (T0 = "
+        "2026-12-20 00:06:32 UT) with the D50 telescope on 2026-12-22, starting at 20:13 UT.",
+        "EP261220a was detected at T0 = 2026-12-20 00:06:32 UT. On Dec 22 we observed the "
+        "field with the D50 telescope starting at 20:13 UT.",
+        "EP261220a was detected at T0 = 2026-12-20 00:06:32 UT. Two nights later we "
+        "observed the field with the D50 telescope starting at 20:13 UT.",
+        "We observed the position of the Einstein Probe WXT trigger 01709323380 (T0 = "
+        "2026-12-20 00:06:32 UT) with the D50 telescope on 2026-12-22. The series of "
+        "images started at 20:13 UT.",
+    ],
+)
+def test_a_time_of_day_put_on_another_day_is_not_dated_from_t0(observed: str) -> None:
+    ex = CircularExtraction(
+        circular_id=1,
+        photometry=[PhotometryExt(filter="CR", limiting_mag=20.1)],
+        extraction_meta=ExtractionMeta(extractor="test"),
+    )
+    resolve_observation_epoch(ex, observed + "\n\nWe obtain CR > 20.1 mag.")
+    assert ex.photometry[0].obs_mjd is None
+
+
+def test_a_time_of_day_beside_its_own_rolled_over_date_is_still_dated_from_t0() -> None:
+    # T0's own date, and the next day the time rolls over to, are no other day.
+    body = (
+        "EP261219a was detected at T0 = 2026-12-19 23:58:10 UT. On Dec 20 the D50 "
+        "telescope obtained a series of unfiltered images starting at 00:13:21 UT. "
+        "We obtain CR > 21.6."
+    )
+    ex = CircularExtraction(
+        circular_id=1,
+        photometry=[PhotometryExt(filter="CR", limiting_mag=21.6)],
+        extraction_meta=ExtractionMeta(extractor="test"),
+    )
+    resolve_observation_epoch(ex, body)
+    assert ex.photometry[0].obs_time == "2026-12-20T00:13:21Z"
+
+
 # GCN 46370 (ZTF): one candidate, its first detection dated in the paragraph about it.
 _GCN_46370 = (
     "We started observations in the g- and r-band beginning at 2026-11-24 01:35 UTC, "

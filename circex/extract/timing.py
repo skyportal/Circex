@@ -782,6 +782,69 @@ _DATE_JUST_BEFORE_RE = re.compile(rf"{_DATE}\s*(?:UTC?\b)?\s*,?\s*\Z", re.IGNORE
 # How far before T0 a time of day may fall and still be on T0's date: a
 # prompt-phase exposure can start shortly before the trigger.
 _BEFORE_TRIGGER_SLACK = timedelta(hours=1)
+# A day a sentence names without its year: "On Dec 18", "18th December". Not
+# a declination written "Dec 12 34 56" or "Dec 12:34:56".
+_MONTH_DAY = r"(?:[12]\d|3[01]|0?[1-9])"
+_MONTH_DAY_RE = re.compile(
+    rf"\b(?P<month>{_MONTH})\.?\s+(?P<day>{_MONTH_DAY})(?:st|nd|rd|th)?\b"
+    r"(?!:|\s+\d{1,2}\s+\d)"
+    rf"|\b(?P<day2>{_MONTH_DAY})(?:st|nd|rd|th)?\s+(?P<month2>{_MONTH})\b",
+    re.IGNORECASE,
+)
+_MONTH_NUMBERS = {
+    name: number
+    for number, name in enumerate(
+        ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"),
+        start=1,
+    )
+}
+# Words that move a time of day off the day it would otherwise fall on: "two
+# nights later", "on the second night", "the following evening".
+_OTHER_DAY_RE = re.compile(
+    r"\b(?:next|following|previous|preceding|second|third|fourth|fifth|subsequent)\s+"
+    r"(?:night|day|evening|morning)s?\b"
+    r"|\b(?:nights?|days?|evenings?|mornings?)\s+(?:later|after(?:wards)?|earlier|before)\b"
+    r"|\b(?:tomorrow|yesterday)\b",
+    re.IGNORECASE,
+)
+_PARAGRAPH_BREAK_RE = re.compile(r"\n[ \t]*\n")
+
+
+def _paragraph_through_sentence(text: str, pos: int) -> str:
+    """The paragraph `pos` falls in, up to the end of the sentence it falls in."""
+    start = 0
+    for m in _PARAGRAPH_BREAK_RE.finditer(text, 0, pos):
+        start = m.end()
+    end_match = _SENTENCE_END_RE.search(text, pos)
+    return text[start : end_match.start() + 1 if end_match else len(text)]
+
+
+def _mjd_date(mjd: float) -> date:
+    return date.fromordinal(math.floor(mjd) + _MJD_ORDINAL)
+
+
+def _names_another_day(text: str, days: set[date]) -> bool:
+    """Whether `text` names a day other than `days`, or says it is another day.
+
+    A full date, an MJD, or a month and day ("On Dec 18", whose year is the
+    one any of `days` has), and words like "two nights later".
+    """
+    if _OTHER_DAY_RE.search(text) is not None:
+        return True
+    for m in _DATETIME_RE.finditer(text):
+        pair = epoch_from_absolute(m.group(0))
+        if pair is not None and _mjd_date(pair[0]) not in days:
+            return True
+    for m in _MJD_MENTION_RE.finditer(text):
+        mjd = float(m.group("mjd"))
+        if _MJD_LO < mjd < _MJD_HI and _mjd_date(mjd) not in days:
+            return True
+    month_days = {(d.month, d.day) for d in days}
+    for m in _MONTH_DAY_RE.finditer(text):
+        month = _MONTH_NUMBERS[(m.group("month") or m.group("month2"))[:3].lower()]
+        if (month, int(m.group("day") or m.group("day2"))) not in month_days:
+            return True
+    return False
 
 
 def _clock_only_start(body: str, trigger_time: datetime) -> tuple[float, str] | None:
@@ -789,7 +852,11 @@ def _clock_only_start(body: str, trigger_time: datetime) -> tuple[float, str] | 
 
     It is the first occurrence of that time of day from an hour before T0 on,
     so "00:13:21 UT" after a T0 of 23:58 the evening before rolls over to the
-    next day.
+    next day. Prose that puts that time on another day ("on 2026-12-22,
+    starting at 20:13 UT", "Two nights later ... starting at", "on 2026-12-22.
+    The observations began at 20:13 UT") leaves T0's date with nothing to say
+    about it, and the start is not used. That prose is the time's sentence and
+    the rest of its paragraph before it.
     """
     t0 = trigger_time if trigger_time.tzinfo else trigger_time.replace(tzinfo=UTC)
     t0 = t0.astimezone(UTC)
@@ -809,6 +876,12 @@ def _clock_only_start(body: str, trigger_time: datetime) -> tuple[float, str] | 
             when = datetime.combine(t0.date(), clock, tzinfo=UTC)
             while when < t0 - _BEFORE_TRIGGER_SLACK:
                 when += timedelta(days=1)
+            # The first start is on a day T0 cannot supply, and any later one
+            # is no earlier: none of them is dated from T0. T0's own date,
+            # stated beside it, is no other day.
+            lead_up = _paragraph_through_sentence(body, m.start())
+            if _names_another_day(lead_up, {t0.date(), when.date()}):
+                return None
             return _to_pair(when)
     return None
 
