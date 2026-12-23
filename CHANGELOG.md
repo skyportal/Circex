@@ -1,5 +1,66 @@
 # Changelog
 
+## Unreleased
+
+Fixes from cross-checking the bot's Fritz uploads against the GCN circulars they
+came from. The values matched. What went wrong was which object a value was
+posted to, where that object was placed, and when the point was dated.
+
+### Changed
+
+- **A position states its uncertainty.** The regex extractor now reads the error
+  quoted beside a position ("statistical uncertainty of 15.4 degrees", "error radius
+  of 0.26 deg", "uncertainty of 3 arcmin in radius", IceCube's "(+1.59, -1.35) deg")
+  into `Localization.ra_dec_error`. With that, the existing 0.02 deg source guard
+  works: a GBM, LAT, GECAM, ECLAIRs, MXT, WXT or IceCube error circle no longer
+  becomes a source. When a circular states an error circle first and a fine position
+  later (EP's WXT then FXT), the fine one is used.
+- **One transient, one id.** Designations are spelled one way
+  (`circex.bot.designations`): EP letters lower-case, GRB letter upper-case, `sb` ids,
+  and AT/SN names of one TNS object as one id. An aggregated event takes its id
+  from its own eventId and subject. Its aliases are linked through circulars that
+  name two of them ("EP261216a/GRB 261216B"), and through the SVOM burst id a GRB
+  circular quotes. The consumer writes under whichever alias it already posted or
+  SkyPortal already has.
+- **Gathered circulars about other events are left out.** A citation is not an
+  identity, so a comparison circular's position, photometry and redshift stay with
+  its own event.
+- **Candidates are sources of their own.** A circular about one counterpart
+  candidate ("GRB 261201A: LCO optical observations of AT 2026alij") gives that
+  candidate its photometry, position and redshift. The poster now creates candidate
+  sources, which it never did before. It posts photometry only to a source it
+  creates or knows exists. A candidate sitting on the event's own position is
+  folded into the event.
+- **A retraction withdraws the event.** No source, candidate or photometry is
+  posted once any gathered circular retracts the trigger.
+- **Sources move to better positions, never worse.** Positions rank by their
+  effective error. The poster sends an optional ra/dec `PATCH` for a strictly
+  better one. A source sitting at counterpart grade (≤ 2 arcsec) moves only onto
+  a better counterpart-grade position. A source this run placed coarser than that
+  (an X-ray position) can move onto any better position.
+- **Epochs.** An observation epoch is never the trigger time. Multi-epoch tables
+  keep their epochs in the hybrid. SVOM/VT wide tables and mid-time offset columns
+  are read. A date-only epoch is placed at midday with
+  `PhotometryExt.obs_mjd_error = 0.5` and flagged to SkyPortal as
+  `altdata.obs_mjd_error_days`. Schema version 0.8.0.
+- **Consumer dedup.** Distinct epochs of one circular are no longer merged, a
+  detection never dedups a limit, and magnitudes must agree within 0.1 mag. Rows
+  of one circular stamped at a single epoch still post once, and a stored point
+  matches its re-derived row.
+
+### Fixed
+
+- Text guards (`circex.extract.guards.apply_text_guards`) run on every bot path. A
+  radio row needs a flux-density unit in the circular, so a Fermi-LAT photon flux
+  is no longer posted as an ATCA detection. A row whose value appears only where
+  the circular describes a source it calls unrelated is dropped. A redshift's
+  missing measure is read from its context, so a host photo-z no longer outranks a
+  spectroscopic redshift.
+- The regex extractor steps around a source a circular explicitly calls unrelated
+  (GCN 46400) for both its position and its magnitudes. Only explicit declarations
+  count ("we interpret this source to be unrelated"), never hedged or comparative
+  wording.
+
 ## 0.2.0
 
 The grammar-constrained LLM path and the hybrid router — the system the write-up
