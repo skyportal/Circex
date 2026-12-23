@@ -10,6 +10,7 @@ from circex.bot.designations import (
     designation_year,
     designations_of_names,
     find_designations,
+    is_designation,
     kind,
 )
 from circex.bot.skyportal_map import _as_source_id
@@ -126,3 +127,16 @@ def test_stated_names_keep_what_the_patterns_do_not_know() -> None:
         "AT2026alij",
         "EP261221a",
     ]
+
+
+@pytest.mark.parametrize("placeholder", ["-", "--", "N/A", "none", "TBD", "", "  "])
+def test_a_placeholder_is_no_designation(placeholder: str) -> None:
+    assert not is_designation(placeholder)
+    assert _as_source_id(placeholder) is None
+    assert designations_of_names([placeholder]) == []
+
+
+def test_a_name_needs_letters_and_digits() -> None:
+    assert is_designation("ZTF26accxyzq")
+    assert is_designation("GRB 261218.48")
+    assert is_designation("Source 1")  # a name, if not one in a known family

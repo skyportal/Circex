@@ -164,6 +164,8 @@ class _Described:
     # Counterpart designations it states for itself (eventId/subject), or, when
     # those name none, the ones its extraction names (a candidate table).
     opticals: tuple[str, ...]
+    # Whether `opticals` were stated rather than taken from the extraction.
+    opticals_stated: bool = True
 
     @property
     def circular_id(self) -> int:
@@ -206,19 +208,40 @@ def _describe(index: int, record: dict[str, Any], extraction: CircularExtraction
         # lists every event it mentions, citations included, in order of
         # appearance, and the circular's own event comes first.
         events = [d for d in extracted if kind(d) == "event"][:1]
+    opticals_stated = bool(opticals)
     if not opticals:
         opticals = [d for d in extracted if kind(d) == "optical"]
-    return _Described(index, record, extraction, frozenset(events), tuple(opticals))
+    return _Described(
+        index, record, extraction, frozenset(events), tuple(opticals), opticals_stated
+    )
 
 
 def _optical_aliases(described: Iterable[_Described]) -> dict[str, str]:
     """Survey name -> TNS name, wherever the circulars pair the two.
 
     A candidate row names one object under several designations, and so does a
-    designation list holding one TNS name beside survey names ("ZTF26accqpcr",
-    "AT2026ahvn" from one candidate table). Mapping them to the TNS name makes
-    them count once.
+    circular's eventId or subject holding one TNS name beside survey names
+    ("ZTF26accqpcr/SN 2026ahvn"). Mapping them to the TNS name makes them count
+    once. An extractor's list of every name in a body pairs nothing: a table of
+    two candidates, one of them on TNS, is two objects. Nor are two names
+    paired whose rows put them at different positions.
     """
+    described = list(described)
+    row_positions: dict[str, list[tuple[float, float]]] = {}
+    for item in described:
+        for row in item.extraction.photometry:
+            if row.ra is None or row.dec is None:
+                continue
+            names = [n for n in [row.object_name, *row.object_aliases] if n]
+            for designation in designations_of_names(names):
+                row_positions.setdefault(designation, []).append((row.ra, row.dec))
+
+    def apart(a: str, b: str) -> bool:
+        here, there = row_positions.get(a), row_positions.get(b)
+        if not here or not there:
+            return False
+        return min(_separation_arcsec(*p, *q) for p in here for q in there) > SAME_OBJECT_ARCSEC
+
     aliases: dict[str, str] = {}
 
     def pair(names: Iterable[str]) -> None:
@@ -228,11 +251,12 @@ def _optical_aliases(described: Iterable[_Described]) -> dict[str, str]:
             return
         target = next(iter(tns))
         for name in names:
-            if name != target:
+            if name != target and not apart(name, target):
                 aliases.setdefault(name, target)
 
     for item in described:
-        pair(item.opticals)
+        if item.opticals_stated:
+            pair(item.opticals)
         for row in item.extraction.photometry:
             pair(designations_of_names([n for n in [row.object_name, *row.object_aliases] if n]))
     return aliases

@@ -390,6 +390,55 @@ def test_a_candidate_on_the_events_own_position_is_folded_into_the_event() -> No
     assert "AT2026xyz" in actions.source_aliases
 
 
+def test_an_extractors_list_of_names_never_pairs_two_candidates() -> None:
+    """A two-candidate ZTF table, one candidate on TNS: the extractor's list of every
+    name in the body made the other one the same object."""
+    stub = _Stub(
+        c1={
+            "event": Event(
+                event_name=["IceCube-261123A", "AT2026ahvn", "ZTF26accqpcr", "ZTF26accxyzq"]
+            ),
+            "photometry": [
+                _row(
+                    19.29,
+                    object_name="AT2026ahvn",
+                    object_aliases=["ZTF26accqpcr"],
+                    ra=320.8718982,
+                    dec=25.373994,
+                ),
+                _row(20.11, object_name="ZTF26accxyzq", ra=321.4012345, dec=24.9876543),
+            ],
+        }
+    )
+    actions = aggregate_event(
+        [_rec(1, "IceCube-261123A: Two candidates from the Zwicky Transient Facility", None)],
+        stub,
+        default_instrument_id=1,
+    )
+    assert [c.id for c in actions.candidate_sources] == ["AT2026ahvn", "ZTF26accxyzq"]
+    assert sorted((p.obj_id, p.mag) for p in actions.photometry) == [
+        ("AT2026ahvn", 19.29),
+        ("ZTF26accxyzq", 20.11),
+    ]
+
+
+def test_a_subject_pair_whose_rows_sit_apart_is_two_objects() -> None:
+    stub = _Stub(
+        c1={
+            "photometry": [
+                _row(19.0, object_name="AT2026aaa", ra=10.0, dec=-5.0),
+                _row(20.0, object_name="ZTF26aaaaaaa", ra=10.5, dec=-5.0),
+            ],
+        }
+    )
+    actions = aggregate_event(
+        [_rec(1, "GRB 261201A / AT 2026aaa / ZTF26aaaaaaa: two sources", "GRB 261201A")],
+        stub,
+        default_instrument_id=1,
+    )
+    assert sorted(c.id for c in actions.candidate_sources) == ["AT2026aaa", "ZTF26aaaaaaa"]
+
+
 def test_a_candidate_a_few_arcsec_away_stays_its_own_source() -> None:
     stub = _Stub(
         c1={"localization": _loc(303.73743, 81.77884, 0.5 / 3600)},

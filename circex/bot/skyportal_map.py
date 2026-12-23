@@ -20,7 +20,13 @@ from typing import Any, Final
 
 import structlog
 
-from circex.bot.designations import canonical_designation, is_survey_name, is_tns
+from circex.bot.designations import (
+    canonical_designation,
+    is_designation,
+    is_known_designation,
+    is_survey_name,
+    is_tns,
+)
 from circex.extract.regex.mag_table import (
     infer_bandpass,
     infer_mag_system,
@@ -112,7 +118,7 @@ def _obj_id(extraction: CircularExtraction) -> str | None:
     if extraction.event is None or extraction.event.event_name is None:
         return None
     name = extraction.event.event_name
-    names = name if isinstance(name, list) else [name]
+    names = [n for n in (name if isinstance(name, list) else [name]) if is_designation(n)]
     optical = [n for n in names if re.match(r"(?i)^(AT|SN)\s?\d", n)]
     chosen = optical[0] if optical else (names[0] if names else None)
     return _as_source_id(chosen)
@@ -125,7 +131,8 @@ def _as_source_id(name: str | None) -> str | None:
     "EP261221A" -> "EP261221a", "SN 2026alij" -> "AT2026alij". Otherwise one
     transient becomes as many objects as there are spellings of its name.
     """
-    if not name:
+    if not name or not is_designation(name):
+        # "-", "N/A", "none": a placeholder for a missing name, not a name.
         return None
     return canonical_designation(name) or None
 
@@ -135,13 +142,22 @@ def _row_obj_id(row: PhotometryExt) -> str | None:
 
     A candidate table may lead with the survey name ("GOTO26jjg") and give the
     TNS one as an alias; the TNS name is the one the rest of the event's
-    circulars use, so it is the one the row's measurement belongs under.
+    circulars use, so it is the one the row's measurement belongs under. When
+    the name cell holds a placeholder ("-" for a candidate not yet on TNS), the
+    row's other name is the object's.
     """
     own = _as_source_id(row.object_name)
-    if own is None or not is_survey_name(own):
+    if own is not None and not is_survey_name(own):
         return own
-    tns = {d for a in row.object_aliases if (d := _as_source_id(a)) is not None and is_tns(d)}
-    return tns.pop() if len(tns) == 1 else own
+    aliases = [d for a in row.object_aliases if (d := _as_source_id(a)) is not None]
+    tns = {d for d in aliases if is_tns(d)}
+    if len(tns) == 1:
+        return tns.pop()
+    if own is not None:
+        return own
+    known = [d for d in aliases if is_known_designation(d)]
+    fallback = known or aliases
+    return fallback[0] if fallback else None
 
 
 @dataclass(frozen=True)
@@ -360,11 +376,15 @@ def record_actions(
 
     # One source per candidate the circular tabulates, keyed on its designation.
     # Only a row carrying its own position can become a source: without one
-    # SkyPortal has nothing to create.
+    # SkyPortal has nothing to create. Only a name in a known designation family
+    # makes one: "Source 1" or "S1" from one circular's table would otherwise
+    # become an object that every other circular's "Source 1" lands on.
     candidates: dict[str, SourceUpsert] = {}
     for row in rows:
         cid = _row_obj_id(row)
-        if cid is None or row.ra is None or row.dec is None or cid in candidates:
+        if cid is None or not is_known_designation(cid):
+            continue
+        if row.ra is None or row.dec is None or cid in candidates:
             continue
         candidates[cid] = SourceUpsert(id=cid, ra=row.ra, dec=row.dec, group_ids=group_ids)
 

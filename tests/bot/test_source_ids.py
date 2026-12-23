@@ -101,3 +101,50 @@ def test_rekeying_moves_the_event_and_its_points_but_not_candidates() -> None:
     assert moved.candidate_sources == actions.candidate_sources
     assert moved.redshift == actions.redshift and moved.comments == actions.comments
     assert rekey_actions(actions, "GRB261221A") is actions
+
+
+def _row(**fields: object) -> PhotometryExt:
+    base: dict[str, object] = {
+        "filter": "g",
+        "bandpass": "sdssg",
+        "mag": 20.11,
+        "mag_error": 0.12,
+        "obs_mjd": 61380.0,
+    }
+    base.update(fields)
+    return PhotometryExt.model_validate(base)
+
+
+def test_a_placeholder_name_falls_back_to_the_rows_other_name() -> None:
+    """GCN 46370's table, a second candidate with "-" in its IAU-name column."""
+    extraction = CircularExtraction(
+        circular_id=46370,
+        photometry=[
+            _row(object_name="-", object_aliases=["ZTF26accxyzq"], ra=321.4012, dec=24.9877)
+        ],
+        extraction_meta=_meta(),
+    )
+    actions = to_actions(extraction, default_instrument_id=1)
+    assert [c.id for c in actions.candidate_sources] == ["ZTF26accxyzq"]
+    assert [p.obj_id for p in actions.photometry] == ["ZTF26accxyzq"]
+
+
+def test_a_placeholder_alone_makes_no_source() -> None:
+    for name in ("-", "--", "N/A", "none"):
+        extraction = CircularExtraction(
+            circular_id=1,
+            photometry=[_row(object_name=name, ra=321.4012, dec=24.9877)],
+            extraction_meta=_meta(),
+        )
+        assert to_actions(extraction, default_instrument_id=1).candidate_sources == ()
+
+
+def test_a_name_in_no_known_family_makes_no_source() -> None:
+    """ "Source 1" of one circular's X-ray table is not an object every other
+    circular's "Source 1" should land on."""
+    extraction = CircularExtraction(
+        circular_id=46166,
+        photometry=[_row(object_name="Source 1", ra=6.2972, dec=-54.4603)],
+        extraction_meta=_meta(),
+    )
+    assert to_actions(extraction, default_instrument_id=1).candidate_sources == ()

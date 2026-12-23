@@ -147,6 +147,21 @@ def canonical_designation(name: str) -> str:
     return text
 
 
+def is_designation(name: str | None) -> bool:
+    """Whether a name can identify an object at all: letters and digits both.
+
+    A table cell holding "-", "--", "N/A" or "none" says there is no name; as a
+    SkyPortal id it would become one junk object that every such row lands on.
+    """
+    text = compact(name or "")
+    return any(c.isalpha() for c in text) and any(c.isdigit() for c in text)
+
+
+def is_known_designation(name: str | None) -> bool:
+    """A designation in one of the families above (GRB, EP, TNS, ZTF, ...)."""
+    return is_designation(name) and family(name or "") != "other"
+
+
 def family(designation: str) -> str:
     """The designation family ("GRB", "EP", "AT", "ZTF", ...), or "other"."""
     text = compact(designation)
@@ -239,7 +254,8 @@ def designations_of_names(names: Iterable[str]) -> list[str]:
     """Canonical designations for names an extractor or a GCN eventId states.
 
     A stated name that holds no recognisable designation is still a name the
-    source states for the event ("GRB 261218.48"), so it is kept, compacted.
+    source states for the event ("GRB 261218.48"), so it is kept, compacted;
+    a placeholder ("-", "N/A") names nothing and is dropped.
     """
     out: list[str] = []
     for name in names:
@@ -250,7 +266,7 @@ def designations_of_names(names: Iterable[str]) -> list[str]:
         if family(whole) != "other":
             found = [canonical_designation(whole)]
         else:
-            found = find_designations(name) or ([whole] if whole else [])
+            found = find_designations(name) or ([whole] if is_designation(whole) else [])
         for designation in found:
             if designation not in out:
                 out.append(designation)

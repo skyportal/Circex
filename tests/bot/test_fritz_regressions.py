@@ -629,6 +629,22 @@ ICECUBE261123A = {
 }
 
 
+def test_a_placeholder_in_the_iau_name_column_is_no_source_id() -> None:
+    """GCN 46370's table with a second candidate not yet on TNS, its IAU-name cell
+    "-": the plan POSTed /sources {id: "-"}, an object every such row would share."""
+    second = "| ZTF26accxyzq | -          | 321.4012345 | +24.9876543 | g      | 20.11 | 0.12   |\n"
+    first = "| ZTF26accqpcr | AT2026ahvn | 320.8718982 | +25.3739940 | r      | 19.29 | 0.05   |\n"
+    record = dict(ICECUBE261123A[46370])
+    record["body"] = record["body"].replace(first, first + second)
+    actions = aggregate_event(
+        [record, ICECUBE261123A[46345]], RegexExtractor(), default_instrument_id=4, group_ids=[1]
+    )
+    assert sorted(c.id for c in actions.candidate_sources) == ["AT2026ahvn", "ZTF26accxyzq"]
+    plan = _plan(actions)
+    assert "-" not in _source_ids(plan)
+    assert _photometry_ids(plan) == {"AT2026ahvn", "ZTF26accxyzq"}
+
+
 def test_the_ztf_candidates_photometry_is_not_the_neutrinos() -> None:
     records = [ICECUBE261123A[46429], *(ICECUBE261123A[c] for c in (46370, 46345, 46398, 46386))]
     actions = aggregate_event(records, RegexExtractor(), default_instrument_id=4, group_ids=[1])
