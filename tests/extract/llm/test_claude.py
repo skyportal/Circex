@@ -6,8 +6,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
-
 from circex.cache.llm import LLMCache
 from circex.extract.llm.claude import ClaudeExtractor
 from circex.extract.protocol import Circular
@@ -82,14 +80,18 @@ def test_cache_hit_returns_cached_without_api_call(tmp_path: Path) -> None:
     assert result2.extraction_meta.cache_hit is True
 
 
-def test_raises_when_no_tool_use_block_in_response() -> None:
+def test_bad_reply_is_retried_then_left_empty(tmp_path: Path) -> None:
     text_block = SimpleNamespace(type="text", text="ignore me")
     response = SimpleNamespace(content=[text_block], usage=SimpleNamespace())
     client = MagicMock()
     client.messages.create.return_value = response
-    ext = ClaudeExtractor(model_id="claude-haiku-5-5", client=client)
-    with pytest.raises(ValueError, match="submit_extraction"):
-        ext.extract(Circular(circular_id=1, subject="", body=""))
+    cache = LLMCache(tmp_path / "cache.sqlite")
+    ext = ClaudeExtractor(model_id="claude-haiku-5-5", cache=cache, client=client)
+    circ = Circular(circular_id=1, subject="s", body="b")
+    assert ext.extract(circ).photometry == []
+    assert client.messages.create.call_count == 2
+    ext.extract(circ)
+    assert client.messages.create.call_count == 4
 
 
 def test_claude_preserves_llm_notes() -> None:

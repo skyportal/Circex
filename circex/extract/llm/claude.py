@@ -58,6 +58,7 @@ _PRICING: Final[dict[str, dict[str, float]]] = {
 }
 
 _DEFAULT_MAX_TOKENS = 16000
+_ATTEMPTS = 2
 
 
 def _compute_cost(model_id: str, usage: Any) -> float | None:
@@ -129,35 +130,48 @@ class ClaudeExtractor(Extractor):
         total_tokens_out = 0
         total_cost = 0.0
 
+        had_error = False
         for chunk in chunks:
-            payload, usage = self._call_api(
-                Circular(
-                    circular_id=circular.circular_id,
-                    subject=circular.subject,
-                    body=chunk,
-                    event_id=circular.event_id,
-                )
-            )
-            payload["circular_id"] = circular.circular_id
-            # Preserve any `notes` Claude emitted (e.g. redshift_bound phrases)
-            # while overwriting the run-level fields. Notes flow through the
-            # chunker merge step back into the final extraction_meta.
-            llm_meta = payload.get("extraction_meta") or {}
-            llm_notes = llm_meta.get("notes", []) if isinstance(llm_meta, dict) else []
-            if not isinstance(llm_notes, list):
-                llm_notes = []
-            payload["extraction_meta"] = {
-                "extractor": self.extractor_id,
-                "model_id": self._model_id,
-                "notes": llm_notes,
-            }
-            chunk_results.append(CircularExtraction.model_validate(payload))
+            for attempt in range(_ATTEMPTS):
+                try:
+                    payload, usage = self._call_api(
+                        Circular(
+                            circular_id=circular.circular_id,
+                            subject=circular.subject,
+                            body=chunk,
+                            event_id=circular.event_id,
+                        )
+                    )
+                    total_tokens_in += getattr(usage, "input_tokens", 0) or 0
+                    total_tokens_out += getattr(usage, "output_tokens", 0) or 0
+                    cost = _compute_cost(self._model_id, usage)
+                    if cost is not None:
+                        total_cost += cost
 
-            total_tokens_in += getattr(usage, "input_tokens", 0) or 0
-            total_tokens_out += getattr(usage, "output_tokens", 0) or 0
-            cost = _compute_cost(self._model_id, usage)
-            if cost is not None:
-                total_cost += cost
+                    payload["circular_id"] = circular.circular_id
+                    # Preserve any `notes` Claude emitted (e.g. redshift_bound phrases)
+                    # while overwriting the run-level fields. Notes flow through the
+                    # chunker merge step back into the final extraction_meta.
+                    llm_meta = payload.get("extraction_meta") or {}
+                    llm_notes = llm_meta.get("notes", []) if isinstance(llm_meta, dict) else []
+                    if not isinstance(llm_notes, list):
+                        llm_notes = []
+                    payload["extraction_meta"] = {
+                        "extractor": self.extractor_id,
+                        "model_id": self._model_id,
+                        "notes": llm_notes,
+                    }
+                    chunk_results.append(CircularExtraction.model_validate(payload))
+                    break
+                except ValueError as exc:
+                    log.warning(
+                        "claude_extract_failed",
+                        circular_id=circular.circular_id,
+                        attempt=attempt + 1,
+                        error=str(exc)[:300],
+                    )
+            else:
+                had_error = True
 
         latency_ms = (time.perf_counter() - started) * 1000.0
         meta = ExtractionMeta(
@@ -174,7 +188,7 @@ class ClaudeExtractor(Extractor):
 
         # Cache the T0-independent (absolute-epoch) extraction; put() serializes
         # immediately, so the relative resolution below doesn't leak into cache.
-        if self._cache is not None:
+        if self._cache is not None and not had_error:
             self._cache.put(
                 extractor_id=self.extractor_id,
                 model_id=self._model_id,
