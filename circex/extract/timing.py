@@ -289,10 +289,18 @@ _TRIGGER_CUE_RE = re.compile(
 # "the last non-detection before the trigger was at ...", with or without a
 # number: what comes before the trigger is an exposure.
 _OFFSET_BEFORE_CUE_RE = re.compile(
-    r"(?:\d\s*(?:s|sec|seconds?|ks|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\s+"
-    r"(?:after|since|post|from)|\b(?:before|prior\s+to|preceding))"
-    r"\s+(?:the\s+)?(?:[\w/-]+\s+){0,3}\Z",
+    r"\d\s*(?:s|sec|seconds?|ks|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\s+"
+    r"(?:after|since|post|from)\s+(?:the\s+)?(?:[\w/-]+\s+){0,3}\Z",
     re.IGNORECASE,
+)
+_BEFORE_CUE_RE = re.compile(
+    r"\b(?:before|prior\s+to|preceding)\s+(?:the\s+)?(?:[\w/-]+\s+){0,3}\Z", re.IGNORECASE
+)
+# Unless the datetime is the trigger's own: "2 hours before the Fermi/GBM
+# trigger time of 2026-12-16 10:56:25 UT", "Prior to the Swift/BAT trigger at
+# ...". The cue runs straight into it.
+_CUE_RUNS_INTO_DATETIME_RE = re.compile(
+    r"(?:\s+time)?\s*(?:(?:of|at|on)\s+|[:=]\s*)?\Z", re.IGNORECASE
 )
 # What follows a trigger time: "2026-12-16T10:56:25 UTC(T0)", "... UT by Swift/BAT".
 _TRIGGER_MARK_AFTER_RE = re.compile(
@@ -355,13 +363,22 @@ def _trigger_cues(segment: str) -> list[int]:
     """Where `segment` names the trigger as the thing a datetime dates.
 
     A trigger measured from ("2.4 hours after the BAT trigger") dates nothing,
-    and is left out.
+    and is left out. So is one an exposure came before ("the last non-detection
+    before the trigger was at"), unless the cue runs straight into the end of
+    `segment`, where the datetime is: then the datetime is the trigger's.
     """
-    return [
-        cue.start()
-        for cue in _TRIGGER_CUE_RE.finditer(segment)
-        if _OFFSET_BEFORE_CUE_RE.search(segment[: cue.start()]) is None
-    ]
+    cues = []
+    for cue in _TRIGGER_CUE_RE.finditer(segment):
+        lead = segment[: cue.start()]
+        if _OFFSET_BEFORE_CUE_RE.search(lead) is not None:
+            continue
+        if (
+            _BEFORE_CUE_RE.search(lead) is not None
+            and _CUE_RUNS_INTO_DATETIME_RE.match(segment, cue.end()) is None
+        ):
+            continue
+        cues.append(cue.start())
+    return cues
 
 
 def _is_trigger_epoch(text: str, start: int, end: int) -> bool:

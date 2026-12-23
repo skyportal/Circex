@@ -1000,6 +1000,22 @@ def test_follow_up_and_pre_trigger_exposures_are_not_trigger_times(
     assert result is not None and result[1] == expected
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The field was imaged by ZTF 2 hours before the Fermi/GBM trigger time of "
+        "2026-12-16 10:56:25 UT. We detect nothing to r > 20.5.",
+        "Prior to the Swift/BAT trigger at 2026-12-16 10:56:25 UT, the field was observed "
+        "by ATLAS. We report o > 19.5 mag.",
+    ],
+)
+def test_a_trigger_time_an_exposure_came_before_still_dates_the_trigger(text: str) -> None:
+    # "Before the trigger" makes what precedes it an exposure, not the trigger
+    # time it hangs on.
+    assert stated_trigger_time(text) == datetime(2026, 12, 16, 10, 56, 25, tzinfo=UTC)
+    assert parse_observation_epoch(text) is None
+
+
 def test_a_high_energy_trigger_instrument_still_dates_the_trigger() -> None:
     for text in (
         "GRB 261216B was detected by Swift/BAT at 2026-12-16 10:56:25 UT.",
