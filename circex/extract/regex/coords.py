@@ -13,6 +13,7 @@ Always returns decimal degrees in ICRS J2000. None if no pair is found.
 from __future__ import annotations
 
 import re
+from typing import Final
 
 import astropy.units as u
 from astropy.coordinates import SkyCoord
@@ -209,7 +210,41 @@ def parse_coords_with_span(
     return degrees, span
 
 
+def parse_later_coords_with_spans(text: str, after: int) -> list[tuple[tuple[float, float], Span]]:
+    """Every pair starting at or past offset `after` that may be the transient's, in order.
+
+    Pairs inside a passage about a source the circular calls unrelated, or
+    anchored to a host galaxy, a field star or a boresight, are left out, as
+    `parse_coords_with_span` leaves them out.
+    """
+    unrelated = unrelated_spans(text)
+    candidates = sorted(
+        (match for pattern in (_PAIR_RE, _PAIR_COMBINED_RE) for match in pattern.finditer(text)),
+        key=lambda match: match.start(),
+    )
+    found: list[tuple[tuple[float, float], Span]] = []
+    covered = after
+    for match in candidates:
+        # Both patterns can read the same coordinates; the first reading holds.
+        if match.start() < covered:
+            continue
+        covered = match.end()
+        if in_spans(match.start(), unrelated) or not _describes_transient(text, match.start()):
+            continue
+        degrees = _pair_degrees(match)
+        if degrees is not None:
+            span = Span(start=match.start(), end=match.end(), snippet=match.group(0))
+            found.append((degrees, span))
+    return found
+
+
 # ---- the uncertainty a circular states for a position ----
+#
+# A position whose stated error is coarser than this describes a region, not a
+# transient (SkyPortal mapping holds a source to the same bound). An Einstein
+# Probe detection gives the WXT position to 3 arcmin and then the FXT position
+# of the same source to 20 arcsec; only the second can place a source.
+PRECISE_POSITION_ERROR_DEG: Final = 0.02
 #
 # Without one a position is taken for a point, and an error circle of a degree
 # or more becomes a source on Fritz. The phrasings, from a survey of the

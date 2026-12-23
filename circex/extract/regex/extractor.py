@@ -18,8 +18,10 @@ from circex.extract.regex.classification import (
     parse_xrf_subtype,
 )
 from circex.extract.regex.coords import (
+    PRECISE_POSITION_ERROR_DEG,
     parse_coords_with_span,
     parse_ipn_error_box_with_span,
+    parse_later_coords_with_spans,
     parse_position_error,
 )
 from circex.extract.regex.dates import parse_time_offsets_with_spans
@@ -87,6 +89,28 @@ def _apply_telescope(
         row.telescope = name
         row.telescope_canonical = canonicalize_telescope(name)
         provenance.setdefault(f"photometry[{index}].telescope", span)
+
+
+def _precise_position(
+    body: str, first: tuple[tuple[float, float], Span]
+) -> tuple[tuple[float, float], Span, float | None]:
+    """The circular's position for the transient, with the error it states.
+
+    The first pair is the circular's position unless it states an error too
+    coarse to place a source and a later pair states one fine enough: an
+    Einstein Probe detection gives the WXT centre to 3 arcmin and then the
+    FXT position of the same source to 20 arcsec (GCN 46331). Kept on the WXT
+    circle, every follow-up that gathers only that circular posts nothing.
+    """
+    (ra_dec, span) = first
+    error = parse_position_error(body, span)
+    if error is None or error <= PRECISE_POSITION_ERROR_DEG:
+        return ra_dec, span, error
+    for later_ra_dec, later_span in parse_later_coords_with_spans(body, span.end):
+        later_error = parse_position_error(body, later_span)
+        if later_error is not None and later_error <= PRECISE_POSITION_ERROR_DEG:
+            return later_ra_dec, later_span, later_error
+    return ra_dec, span, error
 
 
 def _apply_stated_mag_system(extraction: CircularExtraction, body: str) -> None:
@@ -159,12 +183,10 @@ class RegexExtractor(Extractor):
         localization: Localization | None = None
         coord_hit = parse_coords_with_span(body)
         if coord_hit is not None:
-            (ra, dec), loc_span = coord_hit
             # The stated error is what tells an error circle from a counterpart:
             # without it a GBM position good to 15 degrees reads as a point.
-            localization = Localization(
-                ra=ra, dec=dec, ra_dec_error=parse_position_error(body, loc_span)
-            )
+            (ra, dec), loc_span, loc_error = _precise_position(body, coord_hit)
+            localization = Localization(ra=ra, dec=dec, ra_dec_error=loc_error)
             provenance["localization"] = loc_span
         if localization is None:
             # IPN triangulation error box. A Konus/IPN-localized burst gets its

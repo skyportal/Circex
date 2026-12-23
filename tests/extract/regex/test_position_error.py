@@ -11,6 +11,7 @@ import math
 
 import pytest
 
+from circex.bot import aggregate_event
 from circex.bot.skyportal_map import MAX_SOURCE_POSITION_ERROR_DEG, to_actions
 from circex.extract.protocol import Circular
 from circex.extract.regex.coords import parse_coords_with_span, parse_position_error
@@ -382,3 +383,117 @@ def test_an_optical_counterpart_inside_an_x_ray_circle_becomes_a_source() -> Non
     actions = to_actions(extraction)
     assert actions.source is not None
     assert actions.source.ra == pytest.approx(188.7366, abs=1e-3)
+
+
+# ---- an Einstein Probe detection: the WXT circle, then the FXT position ----
+
+GCN_46331 = (
+    "We report on the detection of an X-ray transient by the Wide-field X-ray Telescope (WXT) "
+    "on board the Einstein Probe (EP) mission, designated EP261122a. The transient triggered "
+    "EP-WXT (ID: 01799322834) at 2026-11-22T06:12:37 (UTC). The WXT position of the source is "
+    "R.A. = 49.298 deg, DEC = 16.456 deg (J2000) with an uncertainty of 3 arcmin in radius (90% "
+    "C.L. statistical and systematic).\n\n"
+    "A follow-up observation with the Follow-up X-ray Telescope (FXT) was performed "
+    "automatically. Within the WXT error circle, an uncatalogued X-ray source was detected at "
+    "R.A. = 49.3112 deg, DEC = 16.4443 deg (J2000) with an uncertainty of 20 arcsec in radius "
+    "(90% C.L. statistical and systematic).\n\n"
+    "Further information will be updated when the telemetry data is received.\n"
+)
+GCN_46350 = (
+    "We observed the field of EP261122a (Zheng et al., GCN 46331) in the near-infrared J and Hs "
+    "bands with the MDM InfraRed Astronomy inGaas Experiment (MIRAGE) instrument on the MDM 1.3 "
+    "m telescope.\n\n"
+    "Observations began at 2026-11-22T10:03:48 (+3.86 hours after the EP trigger) in the J band "
+    "and 2026-11-22T10:27:16 (+4.24 hours) in the Hs band, lasting 1080 s in J and 1620 s in Hs. "
+    "We do not detect any new source within the FXT localization error circle, setting the "
+    "following 5-sigma upper limits in AB magnitudes: J > 19.93, Hs > 19.45.\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("circular_id", "body", "expected"),
+    [
+        pytest.param(46331, GCN_46331, (49.3112, 16.4443, 20 * ARCSEC), id="46331-fxt-20-arcsec"),
+        pytest.param(46546, EP_46546, (33.9493, 17.7637, 20 * ARCSEC), id="46546-fxt-after-too"),
+        pytest.param(
+            46456,
+            "The localization of the best alert is R.A., Dec. 303.4136, 81.7994 degrees:\n"
+            "R.A. (J2000) = 20h13m39.26s\nDec. (J2000) = 81d47m57.97s\n with a 90% confidence "
+            "level (C.L.) radius of 8.66 arcmin (including systematic error of 2 arcmin added in "
+            "quadrature).\n\nSVOM slewed to the burst.\n\nSVOM/MXT began observing the field. "
+            "Using onboard processed data we found an uncatalogued X-ray source located at R.A., "
+            "Dec. 303.7716, +81.7706 degrees:\nR.A. (J2000) = 20h15m05.18027097s\nDec. (J2000) = "
+            "+81d46m14.21625592s\nwith a 90% C.L. radius of 55 arcseconds.\n",
+            (303.7716, 81.7706, 55 * ARCSEC),
+            id="46456-svom-eclairs-then-mxt",
+        ),
+    ],
+)
+def test_a_later_position_fine_enough_for_a_source_replaces_an_error_circle(
+    circular_id: int, body: str, expected: tuple[float, float, float]
+) -> None:
+    extraction = RegexExtractor().extract(
+        Circular(circular_id=circular_id, subject="Einstein Probe detection", body=body)
+    )
+    loc = extraction.localization
+    assert loc is not None
+    assert isinstance(loc.ra_dec_error, float)
+    assert (loc.ra, loc.dec, loc.ra_dec_error) == pytest.approx(expected)
+    assert extraction.provenance["localization"].snippet.strip().startswith("R.A.")
+    assert body[extraction.provenance["localization"].start :].startswith(
+        extraction.provenance["localization"].snippet
+    )
+
+
+def test_a_later_position_without_a_stated_error_does_not_replace_the_circle() -> None:
+    # GCN 46540: the 2.16-m source is placed in the WXT circle but given no
+    # uncertainty, so nothing says it is fine enough to stand for the event.
+    body = (
+        "The EP/WXT position is R.A. = 08:01:02.64, Dec. = +44:54:10.8 (J2000), with an error "
+        "radius of about 3 arcmin (Gress et al., GCN 46534). We obtained three consecutive "
+        "300-s exposures in the clear band.\n\nWithin the EP/WXT error circle we detect a bright "
+        "source at R.A. = 08:01:00.29, Dec. = +44:53:24.12 (J2000), 12 arcsec from the ROSAT "
+        "position of 1RXS J080100.9+445314 and 53 arcsec from the EP/WXT position.\n"
+    )
+    extraction = RegexExtractor().extract(Circular(circular_id=46540, subject="EP", body=body))
+    loc = extraction.localization
+    assert loc is not None
+    assert loc.ra_dec_error == pytest.approx(3 * ARCMIN)
+    assert loc.ra == pytest.approx(120.261, abs=1e-3)
+
+
+def test_a_precise_first_position_is_kept() -> None:
+    body = EP_46546[EP_46546.index("Within the WXT") :] + (
+        "\nThe WXT position of the source is R.A. = 33.939 deg, DEC = 17.759 deg (J2000) with an "
+        "uncertainty of 3 arcmin in radius.\n"
+    )
+    extraction = RegexExtractor().extract(Circular(circular_id=1, subject="EP", body=body))
+    assert extraction.localization is not None
+    assert extraction.localization.ra == pytest.approx(33.9493)
+
+
+def test_46350_follow_up_of_an_ep_detection_posts_its_limit_at_the_fxt_position() -> None:
+    # 46350 states no position; the one it gathers, 46331, gives the WXT circle
+    # first and the FXT position second. On the circle alone the J limit was
+    # never posted.
+    def rec(cid: int, subject: str, body: str) -> dict[str, object]:
+        return {
+            "circularId": cid,
+            "eventId": "EP261122a",
+            "subject": subject,
+            "body": body,
+            "createdOn": 1795482514746,
+        }
+
+    actions = aggregate_event(
+        [
+            rec(46350, "EP261122a: Near-infrared upper limits with MDM/MIRAGE", GCN_46350),
+            rec(46331, "EP261122a: Einstein Probe detection of an X-ray transient", GCN_46331),
+        ],
+        RegexExtractor(),
+        default_instrument_id=1,
+    )
+    assert actions.source is not None
+    assert actions.source.id == "EP261122a"
+    assert (actions.source.ra, actions.source.dec) == pytest.approx((49.3112, 16.4443))
+    assert any(p.limiting_mag == pytest.approx(19.93) for p in actions.photometry)

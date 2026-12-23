@@ -13,6 +13,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+import pytest
+
 from circex.bot import aggregate_event, gather_by_xref
 from circex.bot.poster import SkyPortalPoster
 from circex.bot.skyportal_map import SkyPortalActions
@@ -194,9 +196,11 @@ def test_an_upper_cased_name_is_spelled_as_the_event() -> None:
         [EP261221[46547], EP261221[46546]], RegexExtractor(), default_instrument_id=4
     )
     assert actions.source_aliases == ("EP261221a",)
-    # 46546's only position is the WXT one, a 3 arcmin circle, so it places no
-    # source; the event keeps the one spelling regardless.
-    assert actions.source is None
+    # 46546 places the source at its FXT position (20 arcsec), not at the WXT
+    # centre (3 arcmin), and under the one spelling.
+    assert actions.source is not None
+    assert actions.source.id == "EP261221a"
+    assert (actions.source.ra, actions.source.dec) == pytest.approx((33.9493, 17.7637))
     assert all(p.obj_id == "EP261221a" for p in actions.photometry)
 
 
