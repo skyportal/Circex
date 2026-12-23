@@ -8,6 +8,7 @@ point. So the same handler is safe to run on every circular as it streams in.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from typing import Any
@@ -240,9 +241,15 @@ def process_circular(
     designations still lands on the source it already has, and a follow-up
     with no position of its own still reaches a source placed earlier. `placed` is the
     run's memory of how good a position each source was given (id -> error in
-    degrees); a source is only moved onto a strictly better one.
+    degrees); a source is only moved onto a strictly better one. A source that
+    `exists` says SkyPortal already had is not placed by its upsert, so it is
+    remembered only once a counterpart-grade position moves it.
     """
     circular_id = int(record.get("circularId") or 0)
+    if exists is not None:
+        # SkyPortal's answer cannot change before this circular posts, and the
+        # position memory below asks again about ids alias resolution looked up.
+        exists = functools.cache(exists)
     records = gather_by_xref(circular_id, fetch, max_hops=1)
     actions = aggregate_event(
         records,
@@ -311,11 +318,21 @@ def process_circular(
     # are not deduplicated and would repeat on every circular of the event. The
     # provenance survives in each photometry point's altdata.
     actions = replace(actions, comments=[])
+    # Asked before posting, which creates them: an upsert leaves a source
+    # SkyPortal already had where it was (perhaps on its counterpart), so the
+    # run has not placed it and must not let an X-ray position move it later.
+    held: set[str] = set()
+    if placed is not None and exists is not None:
+        held = {
+            u.id
+            for u in (actions.source, *actions.candidate_sources)
+            if u is not None and u.id not in placed and not u.refined and exists(u.id)
+        }
     poster.post(actions)
     if known_ids is not None:
         remember_aliases(known_ids, actions)
     if placed is not None:
-        remember_positions(placed, actions)
+        remember_positions(placed, actions, held)
     return ProcessResult(circular_id, obj_id, len(actions.photometry), skipped, "posted")
 
 

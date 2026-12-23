@@ -51,7 +51,9 @@ MAX_SOURCE_POSITION_ERROR_DEG = 0.02
 # near-infrared positions are good to an arcsecond or better; the best X-ray
 # positions (Swift/XRT, EP-FXT, SVOM/MXT) are several arcseconds to an
 # arcminute. Only a position this good is allowed to move a source that already
-# exists: moving it onto an X-ray centroid takes it off its counterpart.
+# exists: moving it onto an X-ray centroid takes it off its counterpart. The
+# exception is a source the consumer itself placed at a coarser X-ray position,
+# which sits on no counterpart (see aggregate.gate_position_moves).
 OPTICAL_GRADE_ERROR_DEG = 2.0 / 3600
 
 # A decimal number as written, not part of a sexagesimal "12:34:56.7" value.
@@ -168,11 +170,12 @@ class SourceUpsert:
     ra: float | None
     dec: float | None
     group_ids: list[int] = field(default_factory=list)
-    # The position is a counterpart's own astrometry: good to within
-    # OPTICAL_GRADE_ERROR_DEG. A source created earlier from a coarser position
-    # is moved here, since an upsert never changes a stored position. The
-    # consumer clears the flag when the session already placed the source at a
-    # position at least as good, so two equally good positions never trade places.
+    # Move an existing source here, since an upsert never changes a stored
+    # position. Set for a counterpart's own astrometry, good to within
+    # OPTICAL_GRADE_ERROR_DEG. The consumer clears the flag when the session
+    # already placed the source at a position at least as good, so two equally
+    # good positions never trade places, and sets it for a strictly better
+    # position of a source the session placed short of counterpart grade.
     refined: bool = False
     # How far off the position may be [deg]: the stated error, or the rounding
     # of the written coordinates if coarser, or a stand-in for an unstated one.

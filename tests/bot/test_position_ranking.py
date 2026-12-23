@@ -11,6 +11,7 @@ trimmed.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -24,7 +25,7 @@ from circex.bot.skyportal_map import (
     SourceUpsert,
     coordinate_quantum_deg,
 )
-from circex.consume import run
+from circex.consume import process_circular, run
 from circex.extract.protocol import Circular
 from circex.extract.regex import RegexExtractor
 
@@ -410,3 +411,133 @@ def test_an_unmoved_upsert_does_not_lower_the_bar() -> None:
     placed = {"GRB1": 29.0 / 3600}
     remember_positions(placed, _upsert(10.0 / 3600, refined=False))
     assert placed == {"GRB1": 29.0 / 3600}
+
+
+def test_a_finer_x_ray_position_moves_a_source_placed_at_a_coarser_one() -> None:
+    """EP261122a sat at the 20-arcsec FXT position of its detection circular
+    for good: only a counterpart-grade position was allowed to move it, so the
+    10-arcsec refined FXT position never did."""
+    placed = {"GRB1": 20.0 / 3600}
+    finer = gate_position_moves(_upsert(10.0 / 3600, refined=False), placed)
+    assert finer.source is not None and finer.source.refined
+    remember_positions(placed, finer)
+    assert placed == {"GRB1": pytest.approx(10.0 / 3600)}
+    # The same error again, or a coarser one, moves nothing.
+    for error in (10.0, 15.0):
+        again = gate_position_moves(_upsert(error / 3600, refined=False), placed)
+        assert again.source is not None and not again.source.refined
+
+
+def test_a_source_at_counterpart_grade_moves_only_onto_a_better_counterpart() -> None:
+    placed = {"GRB1": 1.0 / 3600}
+    x_ray = gate_position_moves(_upsert(10.0 / 3600, refined=False), placed)
+    assert x_ray.source is not None and not x_ray.source.refined
+    optical = gate_position_moves(_upsert(0.5 / 3600), placed)
+    assert optical.source is not None and optical.source.refined
+
+
+def test_a_source_the_run_never_placed_moves_only_onto_a_counterpart() -> None:
+    """With no memory of where a source sits it may already be on its
+    counterpart: an X-ray position, however fine, must not move it."""
+    x_ray = gate_position_moves(_upsert(10.0 / 3600, refined=False), {})
+    assert x_ray.source is not None and not x_ray.source.refined
+
+
+EP261122A = {
+    46331: _rec(
+        46331,
+        "EP261122a",
+        "EP261122a: Einstein Probe detection of an X-ray transient",
+        "We report on the detection of an X-ray transient by the Wide-field X-ray Telescope "
+        "(WXT) on board the Einstein Probe (EP) mission, designated EP261122a. The transient "
+        "triggered EP-WXT (ID: 01799322834) at 2026-11-22T06:12:37 (UTC). The WXT position of "
+        "the source is R.A. = 49.298 deg, DEC = 16.456 deg (J2000) with an uncertainty of 3 "
+        "arcmin in radius (90% C.L. statistical and systematic).\n\n"
+        "A follow-up observation with the Follow-up X-ray Telescope (FXT) was performed "
+        "automatically. Within the WXT error circle, an uncatalogued X-ray source was detected "
+        "at R.A. = 49.3112 deg, DEC = 16.4443 deg (J2000) with an uncertainty of 20 arcsec in "
+        "radius (90% C.L. statistical and systematic).",
+    ),
+    46350: _rec(
+        46350,
+        "EP261122a",
+        "EP261122a: Near-infrared upper limits with MDM/MIRAGE",
+        "We observed the field of EP261122a (Zheng et al., GCN 46331) in the near-infrared J and "
+        "Hs bands with the MDM InfraRed Astronomy inGaas Experiment (MIRAGE) instrument on the "
+        "MDM 1.3 m telescope.\n\n"
+        "Observations began at 2026-11-22T10:03:48 (+3.86 hours after the EP trigger) in the J "
+        "band and 2026-11-22T10:27:16 (+4.24 hours) in the Hs band, lasting 1080 s in J and "
+        "1620 s in Hs. We do not detect any new source within the FXT localization error "
+        "circle, setting the following 5-sigma upper limits in AB magnitudes: J > 19.93, "
+        "Hs > 19.45.",
+    ),
+    46366: _rec(
+        46366,
+        "EP261122a",
+        "EP261122a: refined analysis of the EP-WXT and EP-FXT observations",
+        "The fast X-ray transient EP261122a triggered the Wide-field X-ray Telescope (WXT) on "
+        "board the Einstein Probe (EP) mission (Zheng et al., GCN "
+        "[46331](https://gcn.nasa.gov/circulars/46331)), and followed by several optical "
+        "telescopes (Mo et al., GCN [46350](https://gcn.nasa.gov/circulars/46350)). The "
+        "refined analysis of the WXT data shows that the event started at "
+        "T0=2026-11-22T06:09:52 (UTC) and lasted for 170 s with a single pulse, before the "
+        "observation was interrupted by the autonomous follow-up observation. The average WXT "
+        "0.5-4 keV spectrum can be fitted with an absorbed power law with a fixed Galactic "
+        "hydrogen column density of 1.11 x 10^21 cm^-2 and a photon index of 1.30 "
+        "(-0.45/+0.48). The derived average unabsorbed 0.5-4 keV flux is 3.13 (-0.80/+0.99) x "
+        "10^(-10) erg/s/cm^2.\n\n"
+        "The autonomous observation by the Follow-up X-ray Telescope (FXT) was performed at "
+        "2026-11-22T07:17:14 (UTC, T0+4042 s). The exposure time of this observation is 2215 s. "
+        "The on-ground analysis shows that an uncatalogued source was detected at R.A., Dec. = "
+        "49.3135, 16.4448 deg (J2000) with an uncertainty of about 10 arcsec (radius, 90% C.L. "
+        "statistical and systematic).\n\n"
+        "The second follow-up observation by FXT observed the field of EP261122a for 2964 "
+        "seconds starting at 2026-11-24T10:21:26 (UTC, T0+52.19 h). No significant X-ray source "
+        "is detected within the uncertainty of 3 arcmin in radius (90% C.L. statistical and "
+        "systematic) down to a 0.5-10 keV upper limit of 4e-14 erg/cm2/s at the 90% confidence "
+        "level.",
+    ),
+}
+FXT_20 = (49.3112, 16.4443)
+FXT_10 = (49.3135, 16.4448)
+
+
+def _ep261122a_stream(
+    exists: Callable[[str], bool] | None = None,
+) -> tuple[_Recorder, dict[str, float]]:
+    poster = _Recorder()
+    placed: dict[str, float] = {}
+    for cid in (46331, 46350, 46366, 46350):
+        process_circular(
+            EP261122A[cid],
+            extractor=RegexExtractor(),
+            poster=poster,
+            fetch=EP261122A.get,
+            group_ids=[1],
+            default_instrument_id=4,
+            seen={},
+            known_ids={},
+            placed=placed,
+            exists=exists,
+        )
+    return poster, placed
+
+
+def test_the_refined_fxt_position_moves_the_source_the_run_placed() -> None:
+    poster, placed = _ep261122a_stream()
+    created = next(
+        req["payload"] for plan in poster.plans for req in plan if req["path"] == "/sources"
+    )
+    assert (created["ra"], created["dec"]) == FXT_20
+    # 46366 moves it to the 10-arcsec position; 46350 seen again, gathering only
+    # the 20-arcsec one, does not move it back.
+    assert _moves(poster.plans) == [("/sources/EP261122a", *FXT_10)]
+    assert placed == {"EP261122a": pytest.approx(10.0 / 3600)}
+
+
+def test_an_x_ray_position_never_moves_a_source_skyportal_already_had() -> None:
+    """A source on SkyPortal before the run was not placed by its upsert, and
+    may sit on its counterpart: the run must not take it to an X-ray position."""
+    poster, placed = _ep261122a_stream(exists=lambda obj_id: True)
+    assert _moves(poster.plans) == []
+    assert placed == {}

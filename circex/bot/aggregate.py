@@ -604,7 +604,9 @@ class _Position:
 
     @property
     def refined(self) -> bool:
-        # Only a counterpart-grade position may move an existing source.
+        # Only a counterpart-grade position may move an existing source the
+        # consumer did not itself place short of counterpart grade (see
+        # gate_position_moves).
         return self.precise and self.effective <= OPTICAL_GRADE_ERROR_DEG
 
 
@@ -1122,15 +1124,22 @@ def gate_position_moves(actions: SkyPortalActions, placed: Mapping[str, float]) 
     has created or moved it at. Every circular of an event re-aggregates its
     own gather, and two of them can pick different, equally good positions; a
     move needs a strictly smaller error, so the source never trades places.
+
+    A source the run placed short of counterpart grade (EP261122a at its
+    20-arcsec FXT position) moves onto any strictly better position, a refined
+    10-arcsec FXT one included: it sits on no counterpart to be pulled off. One
+    the run placed at counterpart grade, or never placed, moves only onto a
+    counterpart-grade position (`refined` as the aggregate set it), since an
+    X-ray centroid would take it off the counterpart it may sit on.
     """
 
     def gated(upsert: SourceUpsert) -> SourceUpsert:
         prior = placed.get(upsert.id)
-        if not upsert.refined or prior is None:
+        if prior is None:
             return upsert
-        if upsert.position_error is not None and upsert.position_error < prior:
-            return upsert
-        return replace(upsert, refined=False)
+        better = upsert.position_error is not None and upsert.position_error < prior
+        moves = better and (upsert.refined or prior > OPTICAL_GRADE_ERROR_DEG)
+        return upsert if moves == upsert.refined else replace(upsert, refined=moves)
 
     return replace(
         actions,
@@ -1139,15 +1148,23 @@ def gate_position_moves(actions: SkyPortalActions, placed: Mapping[str, float]) 
     )
 
 
-def remember_positions(placed: MutableMapping[str, float], actions: SkyPortalActions) -> None:
+def remember_positions(
+    placed: MutableMapping[str, float],
+    actions: SkyPortalActions,
+    held: Iterable[str] = (),
+) -> None:
     """Record the error of the position each posted source now has.
 
     A source first written this run is taken to sit where its upsert put it;
     one moved by a refined position sits at the new one. An upsert of a source
-    already placed changes nothing on SkyPortal, so nothing here either.
+    already placed changes nothing on SkyPortal, so nothing here either. Nor
+    does an upsert of a source in `held`, the ones SkyPortal had before this
+    write: it stays wherever it was, which the run does not know, so it is
+    left unrecorded and only a counterpart-grade position may move it.
     """
+    unplaced = set(held)
     for upsert in (actions.source, *actions.candidate_sources):
         if upsert is None or upsert.position_error is None:
             continue
-        if upsert.id not in placed or upsert.refined:
+        if upsert.refined or (upsert.id not in placed and upsert.id not in unplaced):
             placed[upsert.id] = upsert.position_error
