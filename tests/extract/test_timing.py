@@ -1172,3 +1172,27 @@ def test_a_date_stated_beside_the_rows_own_magnitude_still_times_it() -> None:
         Circular(circular_id=46370, subject="IceCube-261123A: ZTF candidate", body=body)
     )
     assert extraction.photometry[0].obs_time == "2026-10-20"
+
+
+def test_a_date_stated_beside_the_rows_rounded_magnitude_still_times_it() -> None:
+    from circex.extract.timing import resolve_object_epochs
+
+    # The prose rounds the table's 19.29 to 19.3; it is still this row's value.
+    body = (
+        "We report two candidates in the GOTO field of GRB 261201A.\n\n"
+        "AT2026aaa was observed on 2026-12-01 10:00:00 UT with L = 19.3 +/- 0.1 mag.\n\n"
+        "AT2026bbb was observed on 2026-12-02 11:00:00 UT and has L = 20.10.\n"
+    )
+    extraction = CircularExtraction(
+        circular_id=1,
+        photometry=[
+            PhotometryExt(object_name="AT2026aaa", filter="L", mag=19.29),
+            PhotometryExt(object_name="AT2026bbb", filter="L", mag=20.10),
+        ],
+        extraction_meta=ExtractionMeta(extractor="test"),
+    )
+    resolve_object_epochs(extraction, body)
+    assert [r.obs_time for r in extraction.photometry] == [
+        "2026-12-01T10:00:00Z",
+        "2026-12-02T11:00:00Z",
+    ]

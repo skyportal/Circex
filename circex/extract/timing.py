@@ -713,6 +713,10 @@ _SENTENCE_MAG_RE = re.compile(
 )
 # Below this a "g-r=0.2" is a colour and a "z = 0.31" a redshift, not a magnitude.
 _LEAST_MAGNITUDE = 5.0
+# Prose rounds the table's magnitude ("L = 19.3" for 19.29), so a value this
+# close is the row's own. Another measurement differs by more: GCN 46370's
+# discovery at 20.3 against the table's 19.29.
+_SAME_MAGNITUDE = 0.1
 
 
 def _sentence_around(text: str, pos: int) -> str:
@@ -738,7 +742,10 @@ def _states_another_magnitude(text: str, pos: int, own: list[float | None]) -> b
         and float(v) >= _LEAST_MAGNITUDE
     ]
     mine = [v for v in own if v is not None]
-    return bool(stated) and not any(abs(s - v) <= 0.005 for s in stated for v in mine)
+    # Rounded first, so float noise in 19.4 - 19.3 does not tip it over.
+    return bool(stated) and not any(
+        round(abs(s - v), 6) <= _SAME_MAGNITUDE for s in stated for v in mine
+    )
 
 
 # A row's offset from T0 in a whitespace table with a "T-T0 (start-end)"
