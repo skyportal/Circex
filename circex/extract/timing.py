@@ -22,8 +22,8 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterator
-from datetime import UTC, date, datetime, timedelta
+from collections.abc import Callable, Iterator
+from datetime import UTC, date, datetime, time, timedelta
 
 from astropy.time import Time
 from dateutil import parser as date_parser
@@ -531,9 +531,18 @@ def parse_observation_epoch(text: str) -> tuple[float, str] | None:
     rather than a per-row column. A bare date gives a date-only pair, unless the
     circular states a time of day for that date somewhere else. None if none.
     """
+    return _first_observation_epoch(text)
+
+
+def _first_observation_epoch(
+    text: str, accept: Callable[[int], bool] | None = None
+) -> tuple[float, str] | None:
+    """parse_observation_epoch, considering only epochs stated where `accept` allows."""
     found: tuple[float, str] | None = None
     for finder in (_time_first_epochs, _verb_first_epochs, _date_first_epochs):
-        for _, pair in finder(text):
+        for pos, pair in finder(text):
+            if accept is not None and not accept(pos):
+                continue
             precise = not is_date_only(pair[1])
             if found is None:
                 if precise:
@@ -660,13 +669,178 @@ def resolve_object_epochs(extraction: CircularExtraction, body: str) -> set[int]
         rows = rows_by_object.get(named[0])
         if not rows:
             continue
-        pair = parse_observation_epoch(paragraph)
+        values = [r.mag if r.mag is not None else r.limiting_mag for r in rows]
+
+        def own_measurement(
+            pos: int, text: str = paragraph, own: list[float | None] = values
+        ) -> bool:
+            return not _states_another_magnitude(text, pos, own)
+
+        pair = _first_observation_epoch(paragraph, own_measurement)
         if pair is None:
             continue
         for row in rows:
             apply_epoch(row, pair)
             timed.add(id(row))
         rows_by_object.pop(named[0], None)
+    return timed
+
+
+# "first detected on 2026-10-20 at a r-band magnitude of 20.3", "at r = 20.3",
+# "rose to about 18.6 mag": a magnitude a sentence states.
+_SENTENCE_MAG_RE = re.compile(
+    r"\bmag(?:nitude)?s?\s*(?:of|=|:|~|\u2248)?\s*(?:about\s+|~\s*)?(?P<a>\d{1,2}\.\d{1,3})\b"
+    r"|\b[A-Za-z]{1,2}\s*(?:=|~|\u2248|>|<)\s*(?P<b>\d{1,2}\.\d{1,3})\b"
+    r"|\b(?P<c>\d{1,2}\.\d{1,3})\s*(?:\(?(?:AB|Vega)\)?\s*)?mag\b",
+    re.IGNORECASE,
+)
+# Below this a "g-r=0.2" is a colour and a "z = 0.31" a redshift, not a magnitude.
+_LEAST_MAGNITUDE = 5.0
+
+
+def _sentence_around(text: str, pos: int) -> str:
+    """The sentence of `text` that the offset `pos` falls in."""
+    start = 0
+    for m in _SENTENCE_END_RE.finditer(text, 0, pos):
+        start = m.start() + 1
+    end_match = _SENTENCE_END_RE.search(text, pos)
+    return text[start : end_match.start() + 1 if end_match else len(text)]
+
+
+def _states_another_magnitude(text: str, pos: int, own: list[float | None]) -> bool:
+    """Whether the sentence at `pos` gives the object a magnitude none of its rows has.
+
+    "ZTF26accqpcr was first detected on 2026-10-20 at a r-band magnitude of
+    20.3" (GCN 46370) dates the discovery, not the table's r = 19.29: a date
+    stated beside another measurement is that measurement's.
+    """
+    stated = [
+        float(v)
+        for m in _SENTENCE_MAG_RE.finditer(_sentence_around(text, pos))
+        if (v := m.group("a") or m.group("b") or m.group("c")) is not None
+        and float(v) >= _LEAST_MAGNITUDE
+    ]
+    mine = [v for v in own if v is not None]
+    return bool(stated) and not any(abs(s - v) <= 0.005 for s in stated for v in mine)
+
+
+# A row's offset from T0 in a whitespace table with a "T-T0 (start-end)"
+# column: "D50   6.8-31.1 min   CR > 21.6" (GCN 46523). A range is the stack's
+# start and end, a single value the exposure's own offset.
+_T_MINUS_T0_COLUMN_RE = re.compile(r"\bT\s*[-\u2212\u2013]\s*T_?\{?0\}?(?!\w)", re.IGNORECASE)
+_OFFSET_RANGE_RE = re.compile(
+    r"(?<![\d.])(?P<lo>\d+(?:\.\d+)?)(?:\s*(?:-|\u2013|to)\s*(?P<hi>\d+(?:\.\d+)?))?\s*"
+    r"(?P<unit>s|secs?|seconds?|min|mins|minutes?|h|hrs?|hours?|d|days?)\b",
+    re.IGNORECASE,
+)
+# A cell lines up with its header to within this many characters.
+_COLUMN_SLACK = 6
+
+
+def _t_minus_t0_column_epoch(
+    body: str, value: float, trigger_time: datetime
+) -> tuple[float, str] | None:
+    """T0 plus the offset in the T-T0 column of the one line stating `value`.
+
+    The column is found from its header, the nearest line above in the same
+    block that names T-T0, and the offset must sit under it, so an exposure
+    time or a note elsewhere on the line is not taken for it.
+    """
+    lines = body.splitlines()
+    token = f"{value:g}"
+    hits = [i for i, line in enumerate(lines) if token in line]
+    if len(hits) != 1:
+        return None
+    row = hits[0]
+    for i in range(row - 1, -1, -1):
+        if not lines[i].strip():
+            return None
+        header = _T_MINUS_T0_COLUMN_RE.search(lines[i])
+        if header is None:
+            continue
+        cells = [
+            m
+            for m in _OFFSET_RANGE_RE.finditer(lines[row])
+            if abs(m.start() - header.start()) <= _COLUMN_SLACK
+        ]
+        if len(cells) != 1:
+            return None
+        lo, hi = float(cells[0].group("lo")), cells[0].group("hi")
+        offset = (lo + float(hi)) / 2.0 if hi is not None else lo
+        return epoch_from_offset(trigger_time, offset, cells[0].group("unit")[0].lower())
+    return None
+
+
+# "obtained a series of unfiltered images starting at 00:13:21 UT (D50)": a
+# time of day with no date of its own, which the trigger's date completes.
+_CLOCK_ONLY_RE = re.compile(
+    r"\b(?:at|from|starting\s+at|beginning\s+at|between)\s+"
+    r"(?P<clock>\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)\s*UTC?\b",
+    re.IGNORECASE,
+)
+_DATE_JUST_BEFORE_RE = re.compile(rf"{_DATE}\s*(?:UTC?\b)?\s*,?\s*\Z", re.IGNORECASE)
+# How far before T0 a time of day may fall and still be on T0's date: a
+# prompt-phase exposure can start shortly before the trigger.
+_BEFORE_TRIGGER_SLACK = timedelta(hours=1)
+
+
+def _clock_only_start(body: str, trigger_time: datetime) -> tuple[float, str] | None:
+    """The first exposure start stated as a bare time of day, dated from T0.
+
+    It is the first occurrence of that time of day from an hour before T0 on,
+    so "00:13:21 UT" after a T0 of 23:58 the evening before rolls over to the
+    next day.
+    """
+    t0 = trigger_time if trigger_time.tzinfo else trigger_time.replace(tzinfo=UTC)
+    t0 = t0.astimezone(UTC)
+    for verb in _VERB_RE.finditer(body):
+        reach_match = _SENTENCE_REACH_RE.match(body, verb.end())
+        reach = reach_match.end() if reach_match is not None else verb.end()
+        for m in _CLOCK_ONLY_RE.finditer(body, verb.end(), reach):
+            before = body[max(0, m.start() - 40) : m.start()]
+            if _DATE_JUST_BEFORE_RE.search(before) or _is_trigger_epoch(body, m.start(), m.end()):
+                continue
+            hour, minute, *more = m.group("clock").split(":")
+            seconds = float(more[0]) if more else 0.0
+            if int(hour) > 23 or int(minute) > 59 or seconds >= 60.0:
+                continue
+            micro = min(999_999, int(round(seconds % 1 * 1e6)))
+            clock = time(int(hour), int(minute), int(seconds), micro)
+            when = datetime.combine(t0.date(), clock, tzinfo=UTC)
+            while when < t0 - _BEFORE_TRIGGER_SLACK:
+                when += timedelta(days=1)
+            return _to_pair(when)
+    return None
+
+
+def _time_from_trigger(rows: list[PhotometryExt], body: str, trigger_time: datetime) -> int:
+    """Time untimed rows from a T0 the circular states but no exposure time, in place.
+
+    Each row takes its own offset from T0 where its line gives one (a T-T0
+    column, or a single offset beside the magnitude); the rest take the first
+    exposure start the circular states as a bare time of day. Returns how many
+    rows were timed.
+    """
+    from circex.extract.regex.dates import parse_time_offsets
+
+    timed = 0
+    for row in rows:
+        value = row.mag if row.mag is not None else row.limiting_mag
+        if value is None:
+            continue
+        pair = _t_minus_t0_column_epoch(body, value, trigger_time)
+        if pair is None and (line := _line_containing(body, value)) is not None:
+            offsets = parse_time_offsets(line)
+            if len(offsets) == 1:
+                pair = epoch_from_offset(trigger_time, offsets[0].value, offsets[0].unit)
+        if pair is not None:
+            apply_epoch(row, pair)
+            timed += 1
+    rest = [r for r in rows if r.obs_mjd is None and r.obs_time is None]
+    if rest and (start := _clock_only_start(body, trigger_time)) is not None:
+        for row in rest:
+            apply_epoch(row, start)
+            timed += 1
     return timed
 
 
@@ -683,6 +857,11 @@ def resolve_observation_epoch(
     row. When EVERY photometry row lacks an epoch and the body states one
     observation datetime, apply it to all rows. Guarded to all-untimed so a
     partially-dated table is never clobbered; notes the inference for the record.
+
+    A circular whose only full datetime is the trigger's ("T0 = 2026-12-20
+    00:06:32 UT") still times its exposures from it: each row from its own
+    offset from T0, else from a bare time of day ("starting at 00:13:21 UT") on
+    T0's date, rather than leaving every row untimed.
     """
     if not extraction.photometry:
         return
@@ -698,6 +877,12 @@ def resolve_observation_epoch(
     # circular also states the mid-time, that is the epoch of the measurement.
     pair = _stated_mid_time(body, trigger_time) or parse_observation_epoch(body)
     if pair is None:
+        t0 = trigger_time or stated_trigger_time(body)
+        if t0 is not None and (timed := _time_from_trigger(pending, body, t0)):
+            extraction.extraction_meta.notes.append(
+                f"{timed} photometry row(s) timed from the trigger time {_to_pair(t0)[1]} "
+                "and the offsets or time of day the circular states"
+            )
         return
     for row in pending:
         apply_epoch(row, pair)

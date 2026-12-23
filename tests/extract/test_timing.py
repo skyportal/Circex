@@ -1019,3 +1019,98 @@ def test_a_citation_does_not_end_the_sentence_before_its_date() -> None:
         Circular(circular_id=1, subject="GRB 261221A: NOT optical observations", body=body)
     )
     assert [r.obs_time for r in extraction.photometry] == ["2026-12-21T13:17:57Z"]
+
+
+# GCN 46523: the trigger is the only full datetime, then a T-T0 column.
+_GCN_46523 = (
+    "We observed the position of the Einstein Probe WXT trigger 01709323380 (T0 = "
+    "2026-12-20 00:06:32 UT) with the D50 and SBT telescopes at Ondrejov and the "
+    "FRAM-ORM telescope at La Palma. The telescopes reacted automatically to the alert "
+    "and obtained a series of unfiltered images starting at 00:13:21 UT (D50), 00:13:24 "
+    "UT (FRAM-ORM) and 00:13:48 UT (SBT), i.e. ~7 min after the trigger.\n\n"
+    "We do not detect any new source within the WXT error circle (RA, Dec (J2000) = "
+    "96.414, +64.556 deg, r = 3.1'), either in single images or in the combined frames, "
+    "when comparing to the ATLAS-RefCat2 and Pan-STARRS catalogues. We obtain the "
+    "following 3-sigma limits in the combined frames:\n\n"
+    "Telescope   T-T0 (start-end)   Limit\n"
+    "D50         6.8-31.1 min       CR > 21.6\n"
+    "FRAM-ORM    7.8-36.0 min       CR > 20.1  (first two 20 s frames not included in the sum)\n"
+    "SBT         7.3-20.0 min       CR > 19.1\n"
+)
+
+
+def test_gcn_46523_limits_are_timed_from_t0_and_their_t_minus_t0_column() -> None:
+    extraction = RegexExtractor().extract(
+        Circular(circular_id=46523, subject="EP-WXT trigger 01709323380", body=_GCN_46523)
+    )
+    t0 = Time("2026-12-20T00:06:32", scale="utc").mjd
+    # Each stack at the middle of its own window.
+    mids = [(6.8 + 31.1) / 2, (7.8 + 36.0) / 2, (7.3 + 20.0) / 2]
+    assert [r.limiting_mag for r in extraction.photometry] == [21.6, 20.1, 19.1]
+    assert [r.obs_mjd for r in extraction.photometry] == [
+        pytest.approx(t0 + m / 1440, abs=1e-6) for m in mids
+    ]
+
+
+def test_a_bare_time_of_day_is_dated_from_t0_and_rolls_over_midnight() -> None:
+    body = (
+        "We observed the position of the Einstein Probe WXT trigger 01709323380 (T0 = "
+        "2026-12-19 23:58:10 UT) with the D50 telescope. The telescope obtained a series "
+        "of unfiltered images starting at 00:13:21 UT. We obtain CR > 21.6."
+    )
+    ex = CircularExtraction(
+        circular_id=1,
+        photometry=[PhotometryExt(filter="CR", limiting_mag=21.6)],
+        extraction_meta=ExtractionMeta(extractor="test"),
+    )
+    resolve_observation_epoch(ex, body)
+    assert ex.photometry[0].obs_time == "2026-12-20T00:13:21Z"
+
+
+def test_a_bare_time_of_day_shortly_before_t0_stays_on_its_date() -> None:
+    body = (
+        "GRB 261216B was triggered by SVOM/ECLAIRs (T0 = 2026-12-16T10:56:25 UTC). GWAC "
+        "monitored the field from 10:54:18 UT and gives G > 14.4."
+    )
+    ex = CircularExtraction(
+        circular_id=1,
+        photometry=[PhotometryExt(filter="G", limiting_mag=14.4)],
+        extraction_meta=ExtractionMeta(extractor="test"),
+    )
+    resolve_observation_epoch(ex, body)
+    assert ex.photometry[0].obs_time == "2026-12-16T10:54:18Z"
+
+
+# GCN 46370 (ZTF): one candidate, its first detection dated in the paragraph about it.
+_GCN_46370 = (
+    "We started observations in the g- and r-band beginning at 2026-11-24 01:35 UTC, "
+    "approximately 18.7 hours after event time. We covered 82.6% (5.3 sq deg) of the "
+    "reported localization region.\n\n"
+    "+---------------------------------------------------------------------------------+\n"
+    "| ZTF Name     | IAU Name   | RA (deg)    | DEC (deg)   | Filter | Mag   | MagErr |\n"
+    "+---------------------------------------------------------------------------------+\n"
+    "| ZTF26accqpcr | AT2026ahvn | 320.8718982 | +25.3739940 | r      | 19.29 | 0.05   |\n"
+    "+---------------------------------------------------------------------------------+\n\n"
+    "\n"
+    "ZTF26accqpcr was first detected on 2026-10-20 at a r-band magnitude of 20.3, about "
+    "a month before the neutrino arrival. It rose to about 18.6 mag within about 18 days "
+    "and has since been fading, while reddening from about g-r=0.2 to g-r=1.3.\n"
+)
+
+
+def test_a_date_stated_beside_another_magnitude_does_not_time_the_row() -> None:
+    extraction = RegexExtractor().extract(
+        Circular(circular_id=46370, subject="IceCube-261123A: ZTF candidate", body=_GCN_46370)
+    )
+    (row,) = extraction.photometry
+    assert row.mag == 19.29
+    assert row.obs_time == "2026-11-24T01:35:00Z"
+    assert row.obs_mjd_error is None
+
+
+def test_a_date_stated_beside_the_rows_own_magnitude_still_times_it() -> None:
+    body = _GCN_46370.replace("a r-band magnitude of 20.3", "a r-band magnitude of 19.29")
+    extraction = RegexExtractor().extract(
+        Circular(circular_id=46370, subject="IceCube-261123A: ZTF candidate", body=body)
+    )
+    assert extraction.photometry[0].obs_time == "2026-10-20"
