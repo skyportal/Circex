@@ -1178,9 +1178,9 @@ def parse_pipe_table_with_spans(
     T0 is the caller's trigger time, else the one the circular itself states,
     which is how a feed that is never handed a trigger time can still place a
     table of offsets. A T0 read from the prose is dropped for a table when it
-    would put every one of its exposures before the first one the circular
-    states it took. A wide table, one magnitude column per band, gives one row
-    per band column of each line.
+    would put every one of its exposures before the first exposure time the
+    circular states ahead of the table. A wide table, one magnitude column per
+    band, gives one row per band column of each line.
     """
     rows: list[tuple[PhotometryExt, Span]] = []
     t0: list[datetime | None] = []
@@ -1269,7 +1269,9 @@ def parse_pipe_table_with_spans(
         table = table_rows(i + 1, j, roles, bands, clock)
         if relative and trigger_time is None and clock.trigger_time is not None:
             untied = table_rows(i + 1, j, roles, bands, replace(clock, trigger_time=None))
-            if _offsets_precede_the_observations(text, clock.trigger_time, table, untied):
+            if _offsets_precede_the_observations(
+                text, offsets[i], clock.trigger_time, table, untied
+            ):
                 table = untied
         rows.extend(table)
         i = max(j, i + 1)
@@ -1282,17 +1284,24 @@ _START_SLACK_DAYS = 10.0 / 1440.0
 
 def _offsets_precede_the_observations(
     text: str,
+    table_start: int,
     trigger_time: datetime,
     timed: list[tuple[PhotometryExt, Span]],
     untied: list[tuple[PhotometryExt, Span]],
 ) -> bool:
-    """Whether T0 puts every exposure it times before the first one the circular states.
+    """Whether T0 puts every exposure it times before the first one stated ahead of the table.
 
     `timed` is the table read with T0 and `untied` the same table read without
     it, so the rows whose epochs differ are the ones T0 placed. GCN 44828 read
     "up to 2026-06-01 20:46:47 UTC (T0-T = 3d)" as T0 and put four detections
     three days before "The first epoch began at 2026-06-04 20:35:04 UTC". Only
     offsets after T0 count: a pre-trigger row is meant to precede the rest.
+
+    Only an exposure time stated before the table (at `table_start`) counts.
+    The prose leading up to a table describes the observations it lists; what
+    follows it is as often a later epoch or a spectrum ("observed again by the
+    NOT starting at ..."), which a correct T0 puts every row before too, and
+    comparing with that dropped the T0 and collapsed the rows onto it.
     """
     t0 = epoch_from_offset(trigger_time, 0.0, "s")
     if t0 is None or len(timed) != len(untied):
@@ -1306,8 +1315,8 @@ def _offsets_precede_the_observations(
         return False
     stated = [
         pair[0]
-        for _, pair in stated_epochs(text)
-        if not is_date_only(pair[1]) and pair[0] >= t0[0] - _START_SLACK_DAYS
+        for pos, pair in stated_epochs(text)
+        if pos < table_start and not is_date_only(pair[1]) and pair[0] >= t0[0] - _START_SLACK_DAYS
     ]
     return bool(stated) and max(placed) < min(stated) - _START_SLACK_DAYS
 

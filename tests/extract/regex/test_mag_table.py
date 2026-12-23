@@ -1116,6 +1116,27 @@ def test_a_stated_t0_that_puts_every_row_before_the_first_exposure_is_not_used()
     assert all(r.obs_mjd is None for r in rows)
 
 
+@pytest.mark.parametrize(
+    "later",
+    [
+        "The field was observed again by the NOT starting at 2026-06-05 21:00:00 UTC.\n",
+        "We obtained a spectrum with the VLT on 2026-06-05 01:00:00 UT.\n",
+    ],
+)
+def test_a_later_exposure_stated_after_the_table_keeps_a_correct_t0(later: str) -> None:
+    # A follow-up epoch or a spectrum after the table is later than every row
+    # a correct T0 places; it is not the first exposure the table lists.
+    body = (
+        "GRB 260604C was detected by Fermi/GBM at 2026-06-04 20:20:00 UTC (T0). We "
+        "observed the field with LAST in clear band.\n\n" + _LAST_TABLE + later
+    )
+    rows = _pipe(body)
+    t0 = 61195.0 + (20 + 20 / 60) / 24
+    assert [r.obs_mjd for r in rows] == [
+        pytest.approx(t0 + h / 24, abs=1e-6) for h in (0.33, 0.45, 0.57, 0.75)
+    ]
+
+
 def test_a_pre_trigger_row_does_not_make_t0_look_wrong() -> None:
     # A limit before T0 is meant to precede the first stated exposure.
     body = (
