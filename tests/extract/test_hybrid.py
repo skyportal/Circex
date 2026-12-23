@@ -505,6 +505,25 @@ def test_gcn_46508_prompt_phase_limits_keep_the_trigger_time() -> None:
     assert any("covering it" in n for n in merged.extraction_meta.notes)
 
 
+def test_rows_kept_at_the_trigger_are_not_moved_by_a_later_stated_exposure() -> None:
+    # GCN 46508 plus a later GWAC image: the rows the note says were kept at T0
+    # have to come out at T0, not at the later image's time.
+    body = _GCN_46508_BODY + (
+        "A follow-up image was obtained with the GWAC-F60A telescope at 2026-12-16 "
+        "11:40:00 UT, which shows no source either."
+    )
+    llm = _stub(
+        46508,
+        photometry=[
+            PhotometryExt(filter="G", limiting_mag=14.4, obs_time="2026-12-16T10:56:25Z"),
+            PhotometryExt(filter="G", limiting_mag=16.0, obs_time="2026-12-16T10:56:25Z"),
+        ],
+    )
+    merged = _merge(_stub(46508), llm, body)
+    assert [r.obs_mjd for r in merged.photometry] == [pytest.approx(_T0_MJD, abs=1e-6)] * 2
+    assert any("kept at the trigger time" in n for n in merged.extraction_meta.notes)
+
+
 def test_observations_covering_the_trigger_keep_t0_beside_later_epochs() -> None:
     # A stated later exposure is no reason to move a limit taken during the
     # prompt emission off T0.

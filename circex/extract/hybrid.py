@@ -393,6 +393,11 @@ def _prefer_stated_epoch(
         note = (
             f"{len(at_trigger)} photometry row(s) kept at the trigger time: the circular {reason}"
         )
+        # Rows kept at T0 on purpose are settled: the stated epoch below would
+        # otherwise move them anyway (GCN 46508 plus a later GWAC image), and
+        # the note would claim a T0 the result no longer has.
+        kept = {id(r) for r in at_trigger}
+        rest = [r for r in rest if id(r) not in kept]
 
     stated = exposure if len(distinct) < 2 else None
     if stated is not None:
