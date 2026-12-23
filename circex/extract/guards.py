@@ -33,9 +33,13 @@ from circex.schema import CircularExtraction, PhotometryExt, RedshiftMeasure, Sp
 log = structlog.get_logger(__name__)
 
 # Every spelling of a flux-density unit a radio circular writes. A radio row
-# from a circular that never writes one was not read from radio content.
+# from a circular that never writes one was not read from radio content. The
+# prefix comes spelled out ("microJy", "micro-Jansky"), in TeX ("\muJy",
+# "$\mu$Jy"), transliterated ("muJy", "mu Jy") or as a symbol ("uJy", "µJy");
+# a per-beam suffix ("mJy/beam", "uJy beam^-1") follows the "Jy" and needs no
+# spelling of its own.
 _FLUX_DENSITY_UNIT_RE: Final = re.compile(
-    r"(?<![A-Za-z])(?:micro[\s-]?|milli|u|µ|μ|m)?(?:Jy|Jansky)s?(?![A-Za-z])",
+    r"(?<![A-Za-z])(?:\\?(?:micro|milli|nano|mu)[\s-]?|[unmµμ])?(?:Jy|Jansky)s?(?![A-Za-z])",
     re.IGNORECASE,
 )
 

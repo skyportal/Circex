@@ -118,6 +118,24 @@ def test_any_flux_density_unit_admits_a_radio_row(unit: str) -> None:
     assert len(apply_text_guards(extraction, body).photometry) == 1
 
 
+@pytest.mark.parametrize(
+    "unit",
+    ["muJy", "\\muJy", "mu Jy", "$\\mu$Jy", "µJy/beam", "uJy beam^-1", "mJy/beam", "nJy"],
+)
+def test_a_micro_prefix_spelled_out_in_latin_or_tex_admits_a_radio_row(unit: str) -> None:
+    # A circular that writes its flux densities only as "muJy" or "\muJy" still
+    # states a flux density; its radio rows are not phantoms.
+    body = f"We detect the radio afterglow at 6 GHz with a flux density of 45 +/- 8 {unit}."
+    extraction = _llm(1, photometry=[{"frequency_ghz": 6.0, "flux_density": 45.0}])
+    assert len(apply_text_guards(extraction, body).photometry) == 1
+
+
+def test_a_name_that_starts_with_jy_is_not_a_flux_density() -> None:
+    body = "Jyoti et al. observed the field at 6 GHz; a flux of 45 counts was recorded."
+    extraction = _llm(1, photometry=[{"frequency_ghz": 6.0, "flux_density": 45.0}])
+    assert apply_text_guards(extraction, body).photometry == []
+
+
 def test_a_radio_value_written_only_as_an_energy_flux_is_dropped() -> None:
     body = (
         "The estimated flux of the flare is around 1.4 x 10^(-10) erg/s/cm^2 in 0.5-4.0 keV. "
