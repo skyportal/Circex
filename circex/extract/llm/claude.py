@@ -2,7 +2,7 @@
 
 The `submit_extraction` tool's input_schema IS the JSON Schema of
 CircularExtraction (minus circular_id + extraction_meta — those are runner-
-filled). The prompt asks for exactly one call to it; the 5.5 models refuse a
+filled). The prompt asks for exactly one call to it; these models refuse a
 forced tool_choice.
 
 System text + tool definition + few-shots are marked cache_control: ephemeral
@@ -39,7 +39,7 @@ log = structlog.get_logger(__name__)
 
 CLAUDE_MODELS: Final[dict[str, str]] = {
     "claude-haiku": "claude-haiku-5-5",
-    "claude-sonnet": "claude-sonnet-5-5",
+    "claude-sonnet": "claude-sonnet-5-6",
 }
 
 _PRICING: Final[dict[str, dict[str, float]]] = {
@@ -49,7 +49,7 @@ _PRICING: Final[dict[str, dict[str, float]]] = {
         "cache_write": 0.125,
         "cache_read": 0.01,
     },
-    "claude-sonnet-5-5": {
+    "claude-sonnet-5-6": {
         "input": 2.00,
         "output": 10.00,
         "cache_write": 2.50,
