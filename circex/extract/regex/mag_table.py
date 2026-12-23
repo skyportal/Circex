@@ -13,11 +13,18 @@ Mag-system inference rules (matching docs/labeling_spec.md):
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Final
 
 from circex.extract.regex.context import unrelated_spans
-from circex.extract.timing import epoch_from_absolute, epoch_from_offset, stated_trigger_time
+from circex.extract.timing import (
+    epoch_from_absolute,
+    epoch_from_offset,
+    is_date_only,
+    stated_epochs,
+    stated_trigger_time,
+)
 from circex.schema import MagSystem, PhotometryExt, Span
 
 # Filter classification.
@@ -963,41 +970,93 @@ def _epoch_from_number(cell: str | None) -> tuple[float, str] | None:
     return epoch_from_absolute(f"{value:.6f}")
 
 
-def _pipe_row_epoch(
-    by: dict[str, str], trigger_time: datetime | None, rel_unit: str | None
-) -> tuple[float, str] | None:
+@dataclass(frozen=True)
+class _TableClock:
+    """What a pipe table's rows are timed with."""
+
+    trigger_time: datetime | None = None
+    # The unit a relative mid-time column's header gives its bare numbers.
+    rel_unit: str | None = None
+    # The column stating each row's exposure ("6x70 s", "15"), and its header's unit.
+    exposure_col: int | None = None
+    exposure_unit: str | None = None
+
+
+# "6x70 s", "33*70", "20x20s", "15": a row's total exposure, frames times length.
+_EXPOSURE_CELL_RE = re.compile(
+    r"(?:(?P<frames>\d+)\s*[x\u00d7*]\s*)?(?P<length>\d+(?:\.\d+)?)\s*"
+    r"(?P<unit>s|secs?|seconds?|min|mins|minutes?|h|hrs?|hours?)?\b",
+    re.IGNORECASE,
+)
+_EXPOSURE_HEADER_RE = re.compile(r"\bexp(?:osure|time|\.|\b)", re.IGNORECASE)
+_SECONDS_PER_UNIT: Final[dict[str, float]] = {"s": 1.0, "m": 60.0, "h": 3600.0}
+# Without a stated exposure, an offset and an absolute time this far apart are
+# not one exposure's start and middle.
+_UNKNOWN_EXPOSURE_SECONDS = 3600.0
+# Rounding in the two columns: an offset given to 0.01 h is 18 s either way.
+_EPOCH_ROUNDING_SECONDS = 60.0
+
+
+def _exposure_seconds(cell: str | None, header_unit: str | None) -> float | None:
+    """A row's total exposure in seconds, from its exposure cell."""
+    m = _EXPOSURE_CELL_RE.search(cell or "")
+    if m is None:
+        return None
+    unit = (m.group("unit") or header_unit or "s")[0].lower()
+    frames = int(m.group("frames")) if m.group("frames") else 1
+    return frames * float(m.group("length")) * _SECONDS_PER_UNIT.get(unit, 1.0)
+
+
+def _pipe_row_epoch(by: dict[str, str], clock: _TableClock) -> tuple[float, str] | None:
     """A pipe row's epoch from whichever time column it has.
 
     A relative mid-time is the measurement's own epoch, where an absolute
-    column is as often the exposure's start, so it is tried first when T0 is
-    known. A mid-time column holding clock times is read as one.
+    column is as often the exposure's start, so it is preferred when T0 is
+    known -- unless the two are further apart than the exposure (an hour when
+    none is stated), which says T0 is not the one these offsets count from, and
+    the absolute time is kept. A mid-time column holding clock times is read as
+    one; hours from T0 are the last resort.
     """
-    if by.get("rel_mid"):
-        ep = _offset_epoch(by["rel_mid"], rel_unit, trigger_time)
-        if ep is not None:
-            return ep
+    absolute = None
     for role in ("abs_time", "rel_mid"):
-        if by.get(role) and (ep := epoch_from_absolute(by[role])) is not None:
-            return ep
-    if by.get("numeric_epoch") and (ep := _epoch_from_number(by["numeric_epoch"])) is not None:
-        return ep
-    if by.get("rel_hours") and trigger_time is not None:
+        if by.get(role) and (absolute := epoch_from_absolute(by[role])) is not None:
+            break
+    if absolute is None and by.get("numeric_epoch"):
+        absolute = _epoch_from_number(by["numeric_epoch"])
+    if by.get("rel_mid"):
+        mid = _offset_epoch(by["rel_mid"], clock.rel_unit, clock.trigger_time)
+        if mid is not None:
+            if absolute is None:
+                return mid
+            exposure = _exposure_seconds(by.get("exposure"), clock.exposure_unit)
+            tolerance = (exposure or _UNKNOWN_EXPOSURE_SECONDS) + _EPOCH_ROUNDING_SECONDS
+            if abs(mid[0] - absolute[0]) * 86400.0 <= tolerance:
+                return mid
+    if absolute is not None:
+        return absolute
+    if by.get("rel_hours") and clock.trigger_time is not None:
         num = re.search(r"[-+]?\d+(?:\.\d+)?", by["rel_hours"])
         if num:
-            return epoch_from_offset(trigger_time, float(num.group()), "h")
+            return epoch_from_offset(clock.trigger_time, float(num.group()), "h")
     return None
+
+
+def _row_times(cells: list[str], roles: dict[int, str], clock: _TableClock) -> dict[str, str]:
+    """A row's cells by role, with its exposure cell alongside when the table has one."""
+    by = {role: cells[idx] for idx, role in roles.items() if idx < len(cells)}
+    if clock.exposure_col is not None and clock.exposure_col < len(cells):
+        by["exposure"] = cells[clock.exposure_col]
+    return by
 
 
 def _parse_wide_row(
     cells: list[str],
     roles: dict[int, str],
     bands: dict[int, tuple[str, MagSystem | None]],
-    trigger_time: datetime | None,
-    rel_unit: str | None,
+    clock: _TableClock,
 ) -> list[PhotometryExt]:
     """One row per band column of a wide table line, all at the line's epoch."""
-    by = {role: cells[idx] for idx, role in roles.items() if idx < len(cells)}
-    epoch = _pipe_row_epoch(by, trigger_time, rel_unit)
+    epoch = _pipe_row_epoch(_row_times(cells, roles, clock), clock)
     rows: list[PhotometryExt] = []
     for idx, (band, system) in bands.items():
         if idx >= len(cells):
@@ -1029,9 +1088,8 @@ def _parse_wide_row(
 def _parse_pipe_row(
     cells: list[str],
     roles: dict[int, str],
-    trigger_time: datetime | None,
+    clock: _TableClock,
     prose_filter: str | None = None,
-    rel_unit: str | None = None,
 ) -> PhotometryExt | None:
     by = {role: cells[idx] for idx, role in roles.items() if idx < len(cells)}
     m = _PIPE_MAG_RE.search(by.get("mag", ""))
@@ -1094,7 +1152,7 @@ def _parse_pipe_row(
     for value in (mag, limit):
         if value is not None and not _plausible_mag(base, value):
             return None
-    ep = _pipe_row_epoch(by, trigger_time, rel_unit)
+    ep = _pipe_row_epoch(_row_times(cells, roles, clock), clock)
     obs_mjd, obs_time = ep if ep is not None else (None, None)
     return PhotometryExt(
         filter=base,
@@ -1119,8 +1177,10 @@ def parse_pipe_table_with_spans(
 
     T0 is the caller's trigger time, else the one the circular itself states,
     which is how a feed that is never handed a trigger time can still place a
-    table of offsets. A wide table, one magnitude column per band, gives one
-    row per band column of each line.
+    table of offsets. A T0 read from the prose is dropped for a table when it
+    would put every one of its exposures before the first one the circular
+    states it took. A wide table, one magnitude column per band, gives one row
+    per band column of each line.
     """
     rows: list[tuple[PhotometryExt, Span]] = []
     t0: list[datetime | None] = []
@@ -1130,6 +1190,31 @@ def parse_pipe_table_with_spans(
         if not t0:
             t0.append(trigger_time if trigger_time is not None else stated_trigger_time(text))
         return t0[0]
+
+    def table_rows(
+        start: int,
+        end: int,
+        roles: dict[int, str],
+        bands: dict[int, tuple[str, MagSystem | None]],
+        clock: _TableClock,
+    ) -> list[tuple[PhotometryExt, Span]]:
+        out: list[tuple[PhotometryExt, Span]] = []
+        for j in range(start, end):
+            # Blank lines and ASCII box frames sit inside a table without "|".
+            if "|" not in lines[j]:
+                continue
+            cells = _pipe_cells(lines[j])
+            if _is_separator_row(cells):
+                continue
+            if bands:
+                parsed = _parse_wide_row(cells, roles, bands, clock)
+            else:
+                one = _parse_pipe_row(cells, roles, clock, prose_filter)
+                parsed = [one] if one is not None else []
+            row_text = lines[j].rstrip("\r\n")
+            span = Span(start=offsets[j], end=offsets[j] + len(row_text), snippet=row_text)
+            out.extend((row, span) for row in parsed)
+        return out
 
     # A candidate table names no band per row; the circular states one in prose.
     prose_filter = _context_filter(text, len(text), window=len(text))
@@ -1152,7 +1237,20 @@ def parse_pipe_table_with_spans(
         bands = {} if "filter" in roles.values() else _band_mag_columns(header)
         rel_unit = next((_header_unit(header[k]) for k, r in roles.items() if r == "rel_mid"), None)
         relative = bool({"rel_mid", "rel_hours"} & set(roles.values()))
-        t_ref = trigger() if relative else trigger_time
+        exposure_col = next(
+            (
+                k
+                for k, cell in enumerate(header)
+                if k not in roles and _EXPOSURE_HEADER_RE.search(cell)
+            ),
+            None,
+        )
+        clock = _TableClock(
+            trigger_time=trigger() if relative else trigger_time,
+            rel_unit=rel_unit,
+            exposure_col=exposure_col,
+            exposure_unit=_header_unit(header[exposure_col]) if exposure_col is not None else None,
+        )
         j = i + 1
         while j < len(lines):
             if not lines[j].strip():
@@ -1167,22 +1265,51 @@ def parse_pipe_table_with_spans(
                 break
             if "|" not in lines[j] and not _PIPE_FRAME_RE.match(lines[j]):
                 break
-            if _PIPE_FRAME_RE.match(lines[j]):
-                j += 1  # ASCII box frame, not a data row — but not the end either
-                continue
-            cells = _pipe_cells(lines[j])
-            if not _is_separator_row(cells):
-                if bands:
-                    parsed = _parse_wide_row(cells, roles, bands, t_ref, rel_unit)
-                else:
-                    one = _parse_pipe_row(cells, roles, t_ref, prose_filter, rel_unit)
-                    parsed = [one] if one is not None else []
-                row_text = lines[j].rstrip("\r\n")
-                span = Span(start=offsets[j], end=offsets[j] + len(row_text), snippet=row_text)
-                rows.extend((row, span) for row in parsed)
             j += 1
+        table = table_rows(i + 1, j, roles, bands, clock)
+        if relative and trigger_time is None and clock.trigger_time is not None:
+            untied = table_rows(i + 1, j, roles, bands, replace(clock, trigger_time=None))
+            if _offsets_precede_the_observations(text, clock.trigger_time, table, untied):
+                table = untied
+        rows.extend(table)
         i = max(j, i + 1)
     return rows
+
+
+# Slack for rounding between a stated start and a table's offsets from T0.
+_START_SLACK_DAYS = 10.0 / 1440.0
+
+
+def _offsets_precede_the_observations(
+    text: str,
+    trigger_time: datetime,
+    timed: list[tuple[PhotometryExt, Span]],
+    untied: list[tuple[PhotometryExt, Span]],
+) -> bool:
+    """Whether T0 puts every exposure it times before the first one the circular states.
+
+    `timed` is the table read with T0 and `untied` the same table read without
+    it, so the rows whose epochs differ are the ones T0 placed. GCN 44828 read
+    "up to 2026-06-01 20:46:47 UTC (T0-T = 3d)" as T0 and put four detections
+    three days before "The first epoch began at 2026-06-04 20:35:04 UTC". Only
+    offsets after T0 count: a pre-trigger row is meant to precede the rest.
+    """
+    t0 = epoch_from_offset(trigger_time, 0.0, "s")
+    if t0 is None or len(timed) != len(untied):
+        return False
+    placed = [
+        a.obs_mjd
+        for (a, _), (b, _) in zip(timed, untied, strict=True)
+        if a.obs_mjd is not None and a.obs_mjd != b.obs_mjd and a.obs_mjd >= t0[0]
+    ]
+    if not placed:
+        return False
+    stated = [
+        pair[0]
+        for _, pair in stated_epochs(text)
+        if not is_date_only(pair[1]) and pair[0] >= t0[0] - _START_SLACK_DAYS
+    ]
+    return bool(stated) and max(placed) < min(stated) - _START_SLACK_DAYS
 
 
 def parse_pipe_candidate_with_span(text: str) -> tuple[list[str], float, float, Span] | None:

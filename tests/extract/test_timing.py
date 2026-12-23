@@ -907,3 +907,115 @@ def test_a_t_minus_t0_column_header_does_not_make_its_rows_trigger_times() -> No
     )
     result = parse_observation_epoch(text)
     assert result is not None and result[1] == "2026-12-18T19:51:10Z"
+
+
+# ---- what dates the trigger, and what only counts from it (Fritz report) ----
+
+# GCN 44828 (LAST): the first epoch is dated with its offset from T0, and a
+# pre-discovery limit is dated with an offset back from it.
+_GCN_44828 = (
+    "Observations of GRB 260604C were taken over 4 sequential epochs in clear band "
+    "(similar to the Gaia Bp band). The first epoch began at 2026-06-04 20:35:04 UTC "
+    "(T-T0 = 0.275 h). Each epoch consists of 20x20s exposures per telescope.\n\n"
+    "We detect one credible optical transient within the field reported by SVOM "
+    "(Gotz et al, GCN 44823) consistent with the position of AT 2026ofi (TNS Report "
+    "No. 307026) reported by MASTER (Lipunov et al, GCN 44827). The transient is well "
+    "detected within each epoch and shows a rapid decay, consistent with afterglow "
+    "emission.\n\n"
+    "| Tmid-T0 (h)  | Mag (AB)       |\n"
+    "| ------------ | -------------- |\n"
+    "| 0.33         | 16.42 +/- 0.02 |\n"
+    "| 0.45         | 16.63 +/- 0.02 |\n"
+    "| 0.57         | 16.85 +/- 0.02 |\n"
+    "| 0.75         | 17.12 +/- 0.02 |\n\n"
+    "Previous observations of the field yield no detections on the source positions "
+    "up to 2026-06-01 20:46:47 UTC (T0-T = 3d) with a 5-sigma limiting magnitude of "
+    "20.15 (AB).\n"
+)
+
+
+def test_a_t0_followed_by_a_sign_does_not_mark_a_trigger_time() -> None:
+    # "(T0-T = 3d)" counts back from the trigger; the datetime before it is the
+    # last pre-discovery image. T0 is the one the first epoch's offset implies.
+    assert stated_trigger_time(_GCN_44828) == datetime(2026, 6, 4, 20, 18, 34, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("mark", ["(T0-T = 3d)", "(T0−3 d)", "(T0 – 3 d)", "(T0 - 3 d)"])
+def test_no_sign_or_dash_after_t0_makes_it_a_trigger_mark(mark: str) -> None:
+    text = f"No detections on the source position up to 2026-06-01 20:46:47 UTC {mark}."
+    assert stated_trigger_time(text) is None
+
+
+def test_gcn_44828_rows_are_timed_from_the_implied_trigger() -> None:
+    extraction = RegexExtractor().extract(
+        Circular(circular_id=44828, subject="GRB 260604C: LAST detection", body=_GCN_44828)
+    )
+    # The gold label puts them at T0 = 20:20:00 plus each mid-time; the T0 the
+    # circular implies is 20:18:34, so each is 86 s earlier.
+    gold = [
+        "2026-06-04T20:39:48",
+        "2026-06-04T20:47:00",
+        "2026-06-04T20:54:12",
+        "2026-06-04T21:05:00",
+    ]
+    got = [r.obs_mjd for r in extraction.photometry]
+    want = [Time(t, scale="utc").mjd for t in gold]
+    assert got == [pytest.approx(w, abs=2 / 1440) for w in want]
+
+
+def test_pre_trigger_data_is_not_the_trigger() -> None:
+    # GCN 46404: ATLAS's pre-trigger stack and GOTO's last non-detection.
+    text = (
+        "In pre-trigger stacked ATLAS data (forced photometry service, Shingles et al. "
+        "(2021)) taken between 2026-11-30 19:37:18 UT and 2026-11-30 20:07:04 UT "
+        "(t0 -7.38h) we do not detect a transient with a 5-sigma limit m_o > 20.3 mag."
+    )
+    assert stated_trigger_epochs(text) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "The last non-detection before the trigger was at 2026-11-30 10:11:52 UT, "
+            "with L > 20.44 mag.",
+            "2026-11-30T10:11:52Z",
+        ),
+        (
+            "The optical afterglow of GRB 261216B was detected by Swift/UVOT at "
+            "2026-12-16 11:02:00 UT with white = 18.52 +/- 0.10 mag.",
+            "2026-12-16T11:02:00Z",
+        ),
+        (
+            "The X-ray afterglow was detected at 2026-12-16 11:09:00 UT by EP-FXT.",
+            "2026-12-16T11:09:00Z",
+        ),
+    ],
+)
+def test_follow_up_and_pre_trigger_exposures_are_not_trigger_times(
+    text: str, expected: str
+) -> None:
+    assert stated_trigger_epochs(text) == []
+    result = parse_observation_epoch(text)
+    assert result is not None and result[1] == expected
+
+
+def test_a_high_energy_trigger_instrument_still_dates_the_trigger() -> None:
+    for text in (
+        "GRB 261216B was detected by Swift/BAT at 2026-12-16 10:56:25 UT.",
+        "GRB 261216B was detected by Fermi-LAT at 2026-12-16 10:56:25 UT.",
+        "The burst was detected at 2026-12-16 10:56:25 UT by SVOM/ECLAIRs.",
+    ):
+        assert stated_trigger_time(text) == datetime(2026, 12, 16, 10, 56, 25, tzinfo=UTC)
+
+
+def test_a_citation_does_not_end_the_sentence_before_its_date() -> None:
+    # "et al. GCN" is a citation, not a sentence end, as it was before.
+    body = (
+        "We observed the afterglow of GRB 261221A (Smith et al. GCN 46546) with the "
+        "NOT/ALFOSC on 2026-12-21 13:17:57 UT. The afterglow has r = 21.05 +/- 0.10 mag (AB)."
+    )
+    extraction = RegexExtractor().extract(
+        Circular(circular_id=1, subject="GRB 261221A: NOT optical observations", body=body)
+    )
+    assert [r.obs_time for r in extraction.photometry] == ["2026-12-21T13:17:57Z"]

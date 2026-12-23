@@ -971,9 +971,21 @@ def test_a_wide_table_is_timed_from_the_stated_trigger_plus_its_mid_times() -> N
 def test_the_callers_trigger_time_comes_before_the_stated_one() -> None:
     from datetime import datetime
 
-    t0 = datetime(2026, 12, 16, 10, 0, 0, tzinfo=UTC)
+    # 25 s before the stated T0: close enough to the date-obs column that the
+    # offsets still count from it.
+    t0 = datetime(2026, 12, 16, 10, 56, 0, tzinfo=UTC)
     (first, *_) = _pipe(_GCN_46458_T0 + _VT_WIDE_TABLE, t0)
-    assert first.obs_mjd == pytest.approx(61390.416667 + 9.73 / 1440, abs=1e-6)
+    assert first.obs_mjd == pytest.approx(61390.455556 + 9.73 / 1440, abs=1e-6)
+
+
+def test_an_offset_disagreeing_with_the_rows_own_date_gives_way_to_it() -> None:
+    from datetime import datetime
+
+    # A T0 an hour out puts T0 + 9.73 min 53 min before the row's date-obs,
+    # far more than its 6x70 s exposure: the date-obs is the row's time.
+    t0 = datetime(2026, 12, 16, 10, 0, 0, tzinfo=UTC)
+    rows = _pipe(_GCN_46458_T0 + _VT_WIDE_TABLE, t0)
+    assert [r.obs_time for r in rows] == ["2026-12-16T11:02:39Z"] * 2 + ["2026-12-16T11:09:39Z"] * 2
 
 
 def test_with_no_trigger_time_a_wide_table_falls_back_to_its_dates() -> None:
@@ -1060,3 +1072,63 @@ def test_a_mid_time_column_headed_in_ut_is_still_a_clock_time() -> None:
     )
     (row,) = _pipe(text)
     assert row.obs_mjd == pytest.approx(61293.21, abs=1e-6)
+
+
+# GCN 44828 (LAST): hours from T0, which only the first epoch's offset dates.
+_LAST_TABLE = (
+    "| Tmid-T0 (h)  | Mag (AB)       |\n"
+    "| ------------ | -------------- |\n"
+    "| 0.33         | 16.42 +/- 0.02 |\n"
+    "| 0.45         | 16.63 +/- 0.02 |\n"
+    "| 0.57         | 16.85 +/- 0.02 |\n"
+    "| 0.75         | 17.12 +/- 0.02 |\n\n"
+)
+_LAST_FIRST_EPOCH = (
+    "Observations of GRB 260604C were taken over 4 sequential epochs in clear band "
+    "(similar to the Gaia Bp band). The first epoch began at 2026-06-04 20:35:04 UTC "
+    "(T-T0 = 0.275 h).\n\n"
+)
+_LAST_REFERENCE = (
+    "Previous observations of the field yield no detections on the source positions up "
+    "to 2026-06-01 20:46:47 UTC (T0-T = 3d) with a 5-sigma limiting magnitude of 20.15 "
+    "(AB).\n"
+)
+
+
+def test_gcn_44828_table_is_not_timed_from_the_reference_image() -> None:
+    rows = _pipe(_LAST_FIRST_EPOCH + _LAST_TABLE + _LAST_REFERENCE)
+    # T0 = 20:35:04 - 0.275 h = 20:18:34, then each row's mid-time.
+    t0 = 61195.0 + (20 + 18 / 60 + 34 / 3600) / 24
+    assert [r.obs_mjd for r in rows] == [
+        pytest.approx(t0 + h / 24, abs=1e-6) for h in (0.33, 0.45, 0.57, 0.75)
+    ]
+
+
+def test_a_stated_t0_that_puts_every_row_before_the_first_exposure_is_not_used() -> None:
+    # Three days between the T0 stated and the first epoch: the offsets cannot
+    # count from it, so the rows are left for the circular's own epoch.
+    body = (
+        "GRB 260604C triggered Fermi/GBM at 2026-06-01 20:46:47 UT (T0).\n\n"
+        "The first epoch in clear band began at 2026-06-04 20:35:04 UTC.\n\n" + _LAST_TABLE
+    )
+    rows = _pipe(body)
+    assert [r.mag for r in rows] == [16.42, 16.63, 16.85, 17.12]
+    assert all(r.obs_mjd is None for r in rows)
+
+
+def test_a_pre_trigger_row_does_not_make_t0_look_wrong() -> None:
+    # A limit before T0 is meant to precede the first stated exposure.
+    body = (
+        "GRB 261201A was detected by Fermi/GBM at 2026-12-01 02:50:00 UT (T0). GOTO "
+        "observations began at 2026-12-01 09:56:47 UT.\n\n"
+        "| t-T0 (h) | Filter | Mag (AB)       |\n"
+        "| -------- | ------ | -------------- |\n"
+        "| -16.8    | g      | limit: 20.44   |\n"
+        "| 7.14     | g      | 19.71 +/- 0.11 |\n"
+    )
+    rows = _pipe(body)
+    t0 = 61375.0 + (2 + 50 / 60) / 24
+    assert [r.obs_mjd for r in rows] == [
+        pytest.approx(t0 - 16.8 / 24, abs=1e-6),
+        pytest.approx(t0 + 7.14 / 24, abs=1e-6),
+    ]

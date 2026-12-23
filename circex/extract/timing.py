@@ -233,7 +233,10 @@ _TIME_FIRST_RE = re.compile(
 )
 _DATETIME_RE = re.compile(rf"{_DATE}{_TIME}", re.IGNORECASE)
 # How far a sentence may run past its verb before the date has to have come.
-_SENTENCE_REACH_RE = re.compile(r"(?:(?!(?<![A-Z])\.\s+[A-Z])[\s\S]){0,200}")
+# The same boundary rule as _WITHIN_SENTENCE, which is only ever compiled
+# case-blind: there a period after any letter is no sentence end, so "Smith et
+# al. GCN 46546" or an "Err. UL" header does not cut the verb off from its date.
+_SENTENCE_REACH_RE = re.compile(r"(?:(?!(?<![A-Z])\.\s+[A-Z])[\s\S]){0,200}", re.IGNORECASE)
 # The same sentence with the date first: "On 2017 Aug 18 UT in the process of
 # observing several galaxies". The verb still has to be there, so a bare date in
 # a citation is not mistaken for an observation epoch.
@@ -254,34 +257,47 @@ _TIME_OF_DAY_AFTER_RE = re.compile(
 )
 _MJD_MENTION_RE = re.compile(r"\bMJD\s*[=:~]?\s*(?P<mjd>\d{5}\.\d+)", re.IGNORECASE)
 
-# Gamma-ray, X-ray and gravitational-wave facilities: what a circular means by
-# "detected by" when the detection is the trigger rather than an exposure.
+# Gamma-ray, X-ray, neutrino and gravitational-wave facilities: what a circular
+# means by "detected by" when the detection is the trigger rather than an exposure.
 _TRIGGER_FACILITY = (
-    r"(?:Swift|BAT|Fermi|GBM|SVOM|ECLAIRs|GRM|EP|Einstein\s+Probe|WXT|INTEGRAL|IBIS"
-    r"|Konus(?:-Wind)?|MAXI|AGILE|GECAM|Insight-HXMT|HXMT|IPN|CALET|AstroSat|IceCube"
+    r"(?:Swift|BAT|Fermi|GBM|LAT|SVOM|ECLAIRs|GRM|EP|Einstein\s+Probe|WXT|INTEGRAL|IBIS"
+    r"|Konus(?:-Wind)?|MAXI|AGILE|GECAM|Insight-HXMT|HXMT|IPN|CALET|AstroSat|CZTI|IceCube"
     r"|LIGO|Virgo|KAGRA|LVK)"
 )
-# "T0", "T_0", "T_{0}", but not "T0+5 min" or a "t-T0" column header, which
-# measure from the trigger rather than date it.
-_T0 = r"(?<![-\u2212\u2013])\bT_?\{?0\}?(?!\w|\s*[-+]\s*\d)"
-# Words that put the datetime they lead up to on the trigger.
+# The follow-up telescopes those same missions carry. "Detected by Swift/UVOT
+# at 11:02 UT" or "by EP-FXT" dates an exposure, not the trigger, so naming one
+# of these after the mission takes the trigger reading away.
+_FOLLOW_UP_INSTRUMENT = (
+    r"(?:UVOT|XRT|FXT|MXT|VT|GWAC|[CF]-?GFT|UVIT|SXT|OMC|JEM-?X"
+    r"|X-?ray\s+Telescope|UV(?:/|\s+)Optical|Visible\s+Telescope)"
+)
+_TRIGGER_INSTRUMENT = rf"{_TRIGGER_FACILITY}\b(?![\s/-]*{_FOLLOW_UP_INSTRUMENT}\b)"
+# "T0", "T_0", "T_{0}", but not "T0+5 min", "(T0-T = 3d)", "T0 - 11 s" or a
+# "t-T0" column header, which measure from the trigger rather than date it. Any
+# sign or dash after the T0 counts, whether ASCII or a typeset minus or dash.
+_T0 = r"(?<![-\u2212\u2013\u2014])\bT_?\{?0\}?(?!\w|\s*[-+\u2212\u2013\u2014])"
+# Words that put the datetime they lead up to on the trigger. "Pre-trigger"
+# data is an exposure taken before the trigger, not the trigger itself.
 _TRIGGER_CUE_RE = re.compile(
-    rf"\btrigger(?:ed|s|ing)?\b|{_T0}|\bburst\s+time\b"
-    rf"|\b(?:detected|discovered)\s+by\s+(?:the\s+)?{_TRIGGER_FACILITY}\b"
-    rf"|\b{_TRIGGER_FACILITY}(?:/[\w-]+)?\s+(?:detected|discovered)\b",
+    rf"(?<!pre-)(?<!pre\s)\btrigger(?:ed|s|ing)?\b|{_T0}|\bburst\s+time\b"
+    rf"|\b(?:detected|discovered)\s+by\s+(?:the\s+)?{_TRIGGER_INSTRUMENT}"
+    rf"|\b{_TRIGGER_INSTRUMENT}(?:/[\w-]+)?\s+(?:detected|discovered)\b",
     re.IGNORECASE,
 )
 # "2.4 hours after the BAT trigger at 14:24 UT" measures from the trigger rather
-# than dating it, so the datetime that follows is still the exposure's.
+# than dating it, so the datetime that follows is still the exposure's. So does
+# "the last non-detection before the trigger was at ...", with or without a
+# number: what comes before the trigger is an exposure.
 _OFFSET_BEFORE_CUE_RE = re.compile(
-    r"\d\s*(?:s|sec|seconds?|ks|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\s+"
-    r"(?:after|since|post|from)\s+(?:the\s+)?(?:[\w/-]+\s+){0,3}\Z",
+    r"(?:\d\s*(?:s|sec|seconds?|ks|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\s+"
+    r"(?:after|since|post|from)|\b(?:before|prior\s+to|preceding))"
+    r"\s+(?:the\s+)?(?:[\w/-]+\s+){0,3}\Z",
     re.IGNORECASE,
 )
 # What follows a trigger time: "2026-12-16T10:56:25 UTC(T0)", "... UT by Swift/BAT".
 _TRIGGER_MARK_AFTER_RE = re.compile(
     rf"\s*(?:UTC?\b)?\s*[(\[]?\s*(?:[=:]\s*|hereafter\s+|i\.e\.\s*)?(?:{_T0}|trigger\s+time\b)"
-    rf"|\s*(?:UTC?\b)?\s*,?\s*by\s+(?:the\s+)?{_TRIGGER_FACILITY}\b",
+    rf"|\s*(?:UTC?\b)?\s*,?\s*by\s+(?:the\s+)?{_TRIGGER_INSTRUMENT}",
     re.IGNORECASE,
 )
 # "began at 2026-12-16T11:01:29 UTC, 304 seconds after T0": an exposure time
@@ -290,6 +306,14 @@ _OFFSET_FROM_T0_AFTER_RE = re.compile(
     r"\s*(?:UTC?\b)?\s*[,(]?\s*(?:i\.e\.,?\s*)?(?:~\s*|about\s+)?"
     r"(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>s|sec|seconds?|min|mins|minutes?|h|hr|hrs|hours?)\s+"
     rf"(?:after|post|since)\s+(?:the\s+)?(?:[\w/-]+\s+)?(?:{_T0}|trigger\b|burst\b)",
+    re.IGNORECASE,
+)
+# "began at 2026-06-04 20:35:04 UTC (T-T0 = 0.275 h)": the same offset written
+# as a difference from T0 (GCN 44828). Only "T - T0" itself: "T0 - T" counts
+# back from the trigger, and days are too coarse to date one.
+_T_MINUS_T0_AFTER_RE = re.compile(
+    r"\s*(?:UTC?\b)?\s*[,(\[]?\s*T\s*[-\u2212\u2013]\s*T_?\{?0\}?\s*[=~:]\s*"
+    r"(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>s|sec|seconds?|min|mins|minutes?|h|hr|hrs|hours?)\b",
     re.IGNORECASE,
 )
 _OFFSET_UNIT_SECONDS = {"s": 1.0, "m": 60.0, "h": 3600.0}
@@ -558,7 +582,10 @@ def _trigger_times(text: str) -> Iterator[datetime]:
             continue
         if _is_trigger_epoch(text, m.start(), m.end()):
             yield _as_datetime(pair[1])
-        elif (offset := _OFFSET_FROM_T0_AFTER_RE.match(text, m.end())) is not None:
+        elif (
+            offset := _OFFSET_FROM_T0_AFTER_RE.match(text, m.end())
+            or _T_MINUS_T0_AFTER_RE.match(text, m.end())
+        ) is not None:
             seconds = (
                 float(offset.group("value")) * _OFFSET_UNIT_SECONDS[offset.group("unit")[0].lower()]
             )
