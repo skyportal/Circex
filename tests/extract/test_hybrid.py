@@ -419,15 +419,18 @@ def test_a_trigger_time_is_never_the_stated_epoch() -> None:
     assert merged.photometry[0].obs_time == "2026-01-01T21:05:00Z"
 
 
-def test_rows_stamped_at_the_trigger_lose_the_epoch() -> None:
-    # Nothing else in the body dates the rows, and T0 is not an exposure time.
+def test_rows_stamped_at_the_trigger_keep_it_when_nothing_else_dates_them() -> None:
+    # Nothing else in the body dates the rows. T0 is probably not their
+    # exposure time, but dropping it would leave them unpostable, so they keep
+    # it and the merge says so.
     body = _GCN_46458_BODY.split("| **date-obs")[0]
     llm = _stub(46458, photometry=_vt_rows(_T0_MJD, _T0_MJD, _T0_MJD, _T0_MJD))
     merged = _merge(_stub(46458), llm, body)
-    assert all(r.obs_mjd is None for r in merged.photometry)
+    assert [r.obs_mjd for r in merged.photometry] == [_T0_MJD] * 4
+    assert any("kept at the trigger time" in n for n in merged.extraction_meta.notes)
 
 
-def test_the_callers_trigger_time_is_never_an_epoch_either() -> None:
+def test_the_callers_trigger_time_is_kept_when_nothing_else_dates_the_row() -> None:
     from datetime import UTC, datetime
 
     llm = _stub(1, photometry=[PhotometryExt(filter="r", mag=19.5, obs_mjd=_T0_MJD)])
@@ -439,7 +442,87 @@ def test_the_callers_trigger_time_is_never_an_epoch_either() -> None:
             trigger_time=datetime(2026, 12, 16, 10, 56, 25, tzinfo=UTC),
         )
     )
-    assert merged.photometry[0].obs_mjd is None
+    assert merged.photometry[0].obs_mjd == _T0_MJD
+
+
+def test_the_callers_trigger_time_gives_way_to_a_stated_exposure_time() -> None:
+    from datetime import UTC, datetime
+
+    llm = _stub(1, photometry=[PhotometryExt(filter="r", mag=19.5, obs_mjd=_T0_MJD)])
+    merged = HybridExtractor(_Fixed(_stub(1), "regex"), _Fixed(llm, "llm")).extract(
+        Circular(
+            circular_id=1,
+            subject="s",
+            body="We observed the field starting at 2026-12-16 11:30:00 UT, r = 19.5 +/- 0.1.",
+            trigger_time=datetime(2026, 12, 16, 10, 56, 25, tzinfo=UTC),
+        )
+    )
+    assert merged.photometry[0].obs_time == "2026-12-16T11:30:00Z"
+
+
+def test_a_row_at_the_trigger_among_distinct_epochs_takes_the_stated_exposure_time() -> None:
+    # The model kept two epochs apart but put one row at T0, which the
+    # circular never gives as an exposure time; its stated start replaces it.
+    body = (
+        "After the trigger by SVOM/ECLAIRs at 2026-12-16T10:56:25 UTC(T0), we observed "
+        "the field starting at 2026-12-16 11:30:00 UT and detect r = 19.5 +/- 0.1, then "
+        "r = 20.4 +/- 0.2 an hour later."
+    )
+    llm = _stub(
+        1,
+        photometry=[
+            PhotometryExt(filter="r", mag=19.5, obs_mjd=_T0_MJD),
+            PhotometryExt(filter="r", mag=20.4, obs_mjd=61390.52),
+        ],
+    )
+    merged = _merge(_stub(1), llm, body)
+    assert [r.obs_time for r in merged.photometry][0] == "2026-12-16T11:30:00Z"
+    assert merged.photometry[1].obs_mjd == 61390.52
+
+
+# GCN 46508 (SVOM/GWAC): limits from frames straddling T0, which states no other time.
+_GCN_46508_BODY = (
+    "The field of GRB 261216B, triggered by SVOM/ECLAIRs (sb26121602,T0 = "
+    "2026-12-16T10:56:25 UTC; Zhao et al., GCN 46456), was monitored by GWAC system "
+    "\uff08#41 and #45 cameras\uff09continuously during about 39 minutes before and 64 minutes "
+    "post trigger. The exposure time for each frame is 3 sec.\n\n"
+    "The 5 sigma upper limits are 14.4 mag in each of the individual 3-s frames from "
+    "-127 s to 101 seconds post the trigger time. After stacked images of the 34 frames "
+    "from T0-11 s to T0+101 sec\uff0can 5 sigma upper limit of 16.0 mag was obtained, "
+)
+
+
+def test_gcn_46508_prompt_phase_limits_keep_the_trigger_time() -> None:
+    llm = _stub(
+        46508,
+        photometry=[
+            PhotometryExt(filter="G", limiting_mag=14.4, obs_time="2026-12-16T10:56:25Z"),
+            PhotometryExt(filter="G", limiting_mag=16.0, obs_time="2026-12-16T10:56:25Z"),
+        ],
+    )
+    merged = _merge(_stub(46508), llm, _GCN_46508_BODY)
+    assert [r.obs_mjd for r in merged.photometry] == [pytest.approx(_T0_MJD, abs=1e-6)] * 2
+    assert any("covering it" in n for n in merged.extraction_meta.notes)
+
+
+def test_observations_covering_the_trigger_keep_t0_beside_later_epochs() -> None:
+    # A stated later exposure is no reason to move a limit taken during the
+    # prompt emission off T0.
+    body = (
+        "GRB 261216B was triggered by SVOM/ECLAIRs at 2026-12-16T10:56:25 UTC (T0). "
+        "During the prompt emission the GWAC frames give a limit of G > 14.4 mag. "
+        "We observed the field starting at 2026-12-16 11:30:00 UT and detect "
+        "G = 17.2 +/- 0.1."
+    )
+    llm = _stub(
+        1,
+        photometry=[
+            PhotometryExt(filter="G", limiting_mag=14.4, obs_mjd=_T0_MJD),
+            PhotometryExt(filter="G", mag=17.2, mag_error=0.1, obs_mjd=61390.4792),
+        ],
+    )
+    merged = _merge(_stub(1), llm, body)
+    assert merged.photometry[0].obs_mjd == _T0_MJD
 
 
 # ---- date-only epochs ----
@@ -534,3 +617,39 @@ def test_gcn_46458_rows_flattened_onto_t0_are_timed_from_the_vt_table() -> None:
     )
     epochs = [r.obs_mjd for r in merged.photometry]
     assert epochs == [pytest.approx(m, abs=1e-5) for m in (_MID_1, _MID_1, _MID_2, _MID_2)]
+
+
+def test_a_pre_trigger_limit_keeps_its_epoch() -> None:
+    # GCN 46404: ATLAS's pre-trigger stack is an exposure, not the trigger, so
+    # the model's row at its start is left alone.
+    body = (
+        "GOTO26ncg/AT2026alij (RA,Dec = 2.762596, -51.05367) is located within the 49% "
+        "credible region and was detected at L=19.58±0.08 AB mag at 2026-12-01 "
+        "10:28:34 UT (t0 +7.47h). In pre-trigger stacked ATLAS data (forced photometry "
+        "service, Shingles et al. (2021)) taken between 2026-11-30 19:37:18 UT and "
+        "2026-11-30 20:07:04 UT (t0 -7.38h) we do not detect a transient with a 5-sigma "
+        "limit m_o > 20.3 mag."
+    )
+    llm = _stub(
+        46404,
+        photometry=[
+            PhotometryExt(filter="L", mag=19.58, mag_error=0.08, obs_time="2026-12-01T10:28:34Z"),
+            PhotometryExt(filter="o", limiting_mag=20.3, obs_time="2026-11-30T19:37:18Z"),
+        ],
+    )
+    merged = _merge(_stub(46404), llm, body)
+    assert [r.obs_time for r in merged.photometry] == [
+        "2026-12-01T10:28:34Z",
+        "2026-11-30T19:37:18Z",
+    ]
+
+
+def test_a_gamma_ray_spectrum_interval_is_not_an_exposure_covering_the_trigger() -> None:
+    from circex.extract.hybrid import _covers_trigger
+
+    # GCN 46270 (SVOM/ECLAIRs) against GCN 46508 (SVOM/GWAC).
+    assert not _covers_trigger(
+        "The time-averaged spectrum from T0-0.68  s to T0+7.16 s in the 5-120 keV energy "
+        "range is best fitted by a cutoff power law."
+    )
+    assert _covers_trigger(_GCN_46508_BODY)
