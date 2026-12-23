@@ -497,3 +497,19 @@ def test_46350_follow_up_of_an_ep_detection_posts_its_limit_at_the_fxt_position(
     assert actions.source.id == "EP261122a"
     assert (actions.source.ra, actions.source.dec) == pytest.approx((49.3112, 16.4443))
     assert any(p.limiting_mag == pytest.approx(19.93) for p in actions.photometry)
+
+
+def test_a_bare_plus_minus_that_names_another_unit_is_not_the_position_error() -> None:
+    """MASTER's unitless "+-0.26" after decimal degrees is the box radius; a value
+    followed by "mag" is the magnitude's error and must not make the counterpart
+    an error region."""
+    from circex.extract.regex.coords import parse_coords_with_span, parse_position_error
+
+    for text, expected in (
+        ("RA, Dec = 98.59, -29.37 +-0.26 (J2000)", 0.26),
+        ("RA, Dec = 188.73659, +12.58242 +/- 0.05 mag", None),
+        ("RA, Dec = 188.73659, +12.58242 +- 0.05 magnitudes", None),
+    ):
+        hit = parse_coords_with_span(text)
+        assert hit is not None
+        assert parse_position_error(text, hit[1]) == expected, text

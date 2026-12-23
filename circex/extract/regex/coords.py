@@ -344,7 +344,11 @@ _SYMMETRIC_RE = re.compile(
     re.IGNORECASE,
 )
 # MASTER's unitless error, read only where it directly follows the declination.
-_BARE_PLUS_MINUS_RE = re.compile(r"\s*" + _PLUS_MINUS + r"\s*(?P<value>" + _NUMBER + r")(?![\d.])")
+# A word after the number names what it measures ("+/- 0.05 mag"), so it is not
+# the position's error; an angle unit is read by _SYMMETRIC_RE instead.
+_BARE_PLUS_MINUS_RE = re.compile(
+    r"\s*" + _PLUS_MINUS + r"\s*(?P<value>" + _NUMBER + r")(?![\d.])(?!\s*[A-Za-zµμ%])"
+)
 
 # An angle in the same clause as these words measures something other than the
 # position's own error: "within the reported 9.81 arcmin 90% confidence region",
