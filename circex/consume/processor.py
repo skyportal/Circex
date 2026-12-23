@@ -16,6 +16,7 @@ from circex.bot import aggregate_event
 from circex.bot.aggregate import (
     gate_position_moves,
     gather_by_xref,
+    mark_existing_targets,
     remember_aliases,
     remember_positions,
     resolve_aliases,
@@ -233,10 +234,11 @@ def process_circular(
 ) -> ProcessResult:
     """Reconstruct the circular's event, aggregate it, and post the new photometry.
 
-    `known_ids` is the run's memory of the event ids it has posted (alias ->
-    id posted under) and `exists(obj_id)` asks SkyPortal whether a source is
+    `known_ids` is the run's memory of the ids it has written to (alias -> id
+    written under) and `exists(obj_id)` asks SkyPortal whether a source is
     already there; with them an event that a circular names by another of its
-    designations still lands on the source it already has. `placed` is the
+    designations still lands on the source it already has, and a follow-up
+    with no position of its own still reaches a source placed earlier. `placed` is the
     run's memory of how good a position each source was given (id -> error in
     degrees); a source is only moved onto a strictly better one.
     """
@@ -250,14 +252,21 @@ def process_circular(
         group_ids=group_ids,
     )
     actions = resolve_aliases(actions, known=known_ids, exists=exists)
+    actions = mark_existing_targets(actions, known=known_ids, exists=exists)
     if placed is not None:
         actions = gate_position_moves(actions, placed)
 
-    # Postable means a source to write and something to write to it: a point or
-    # a redshift for the event or for one of its candidates. A candidate carries
-    # its own light curve even while the event has no position of its own.
+    # Postable means a source to write to and something to write to it: a point
+    # or a redshift for the event or for one of its candidates. A candidate
+    # carries its own light curve even while the event has no position of its
+    # own, and a source placed by an earlier circular takes a follow-up's points
+    # and redshift without being created again.
     planned = {s.id for s in (actions.source, *actions.candidate_sources) if s is not None}
-    has_redshift = (actions.redshift is not None and actions.source is not None) or any(
+    planned |= set(actions.existing_targets)
+    event_id = actions.source.id if actions.source is not None else None
+    if event_id is None and actions.source_aliases:
+        event_id = actions.source_aliases[0]
+    has_redshift = (actions.redshift is not None and event_id in planned) or any(
         cid in planned for cid, _, _ in actions.candidate_redshifts
     )
     if not planned or not (any(p.obj_id in planned for p in actions.photometry) or has_redshift):
@@ -267,7 +276,12 @@ def process_circular(
     # later circular would have its earlier points skipped as duplicates.
     actions = replace(actions, photometry=[p for p in actions.photometry if p.obj_id in planned])
 
-    obj_id = (actions.source or actions.candidate_sources[0]).id
+    if actions.source is not None:
+        obj_id = actions.source.id
+    elif event_id in actions.existing_targets:
+        obj_id = event_id
+    else:
+        obj_id = (*(c.id for c in actions.candidate_sources), *actions.existing_targets)[0]
     skipped = 0
     if seen is not None:
         # Live idempotency: prime `seen` once per object from SkyPortal's existing

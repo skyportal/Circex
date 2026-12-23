@@ -276,6 +276,26 @@ def test_the_svom_retraction_creates_no_source() -> None:
     assert _plan(actions) == []
 
 
+def test_the_svom_retraction_withdraws_the_grb_its_burst_id_names() -> None:
+    """GCN 46486 names its trigger "GRB 261218C (SVOM burst-id sb26121801)"; the
+    retraction used to leave it out as a circular about another object."""
+    records = gather_by_xref(46491, _fetch_from(SB26121801))
+    actions = aggregate_event(records, RegexExtractor(), default_instrument_id=4, group_ids=[1])
+    assert actions.source_aliases == ("GRB261218C", "sb26121801")
+    assert [e.circular_id for e in actions.extractions] == [46491, 46486]
+    assert not any("left out" in c for c in actions.comments)
+
+
+def test_a_grb_circular_citing_another_burst_id_takes_neither() -> None:
+    body = (
+        SB26121801[46486]["body"]
+        + "\n\nUnlike the noise trigger sb26121702 (GCN 46480), the light curve is smooth."
+    )
+    record = _rec(46486, "GRB 261218C", SB26121801[46486]["subject"], body)
+    actions = aggregate_event([record], RegexExtractor(), default_instrument_id=4)
+    assert actions.source_aliases == ("GRB261218C",)
+
+
 # ---- cross-references to other events --------------------------------------
 
 GRB251222A = {
@@ -317,7 +337,9 @@ def test_a_mistyped_citation_does_not_bring_another_events_limits() -> None:
     records = gather_by_xref(43203, _fetch_from(GRB251222A))
     assert [r["circularId"] for r in records] == [43203, 43819]
     actions = aggregate_event(records, RegexExtractor(), default_instrument_id=4)
-    assert actions.source_aliases == ("GRB251222A", "EP251222b")
+    # The body's "SVOM trigger reference:sb25122206" is the burst's own SVOM id;
+    # the cited sb26021801 is another trigger and stays out.
+    assert actions.source_aliases == ("GRB251222A", "EP251222b", "sb25122206")
     assert {p.altdata["circex_circular_id"] for p in actions.photometry} == {43203}
     assert [e.circular_id for e in actions.extractions] == [43203]
     assert any("GCN 43819 (sb26021801)" in c for c in actions.comments)

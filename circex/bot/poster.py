@@ -59,11 +59,13 @@ class SkyPortalPoster:
         for upsert in sources.values():
             plan.append({"method": "POST", "path": "/sources", "payload": upsert.to_payload()})
 
-        # A point can only be posted to a source that exists; one written under an
-        # id nothing creates is refused by SkyPortal, so say so here instead.
+        # A point can only be posted to a source that exists: one created here,
+        # or one the caller knows is already there. One written under an id
+        # nothing creates is refused by SkyPortal, so say so here instead.
+        targets = set(sources) | set(actions.existing_targets)
         orphaned: Counter[str] = Counter()
         for point in actions.photometry:
-            if point.obj_id in sources:
+            if point.obj_id in targets:
                 plan.append(
                     {"method": "POST", "path": "/photometry", "payload": point.to_payload()}
                 )
@@ -72,12 +74,17 @@ class SkyPortalPoster:
         if orphaned:
             log.info("photometry_not_planned", reason="no source planned", obj_ids=dict(orphaned))
 
+        # The event's redshift goes to its source, or, with none created here,
+        # to the event's id when that source already exists.
+        event_id = actions.source.id if actions.source is not None else None
+        if event_id is None and actions.source_aliases:
+            event_id = actions.source_aliases[0]
         redshifts: list[tuple[str, float, float | None]] = []
-        if actions.redshift is not None and actions.source is not None:
-            redshifts.append((actions.source.id, *actions.redshift))
+        if actions.redshift is not None and event_id is not None:
+            redshifts.append((event_id, *actions.redshift))
         redshifts.extend(actions.candidate_redshifts)
         for obj_id, z, z_err in redshifts:
-            if obj_id not in sources:
+            if obj_id not in targets:
                 log.info("redshift_not_planned", reason="no source planned", obj_id=obj_id)
                 continue
             plan.append(

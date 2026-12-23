@@ -719,6 +719,7 @@ def event(
     import json as _json
 
     from circex.bot import aggregate_event, gather_by_xref, resolve_aliases
+    from circex.bot.aggregate import mark_existing_targets
     from circex.bot.poster import SkyPortalPoster, render_plan
     from circex.fetch.gcn_poller import fetch_circular
 
@@ -775,9 +776,13 @@ def event(
     )
     # Live, write to whichever of the event's ids SkyPortal already has, so one
     # event never becomes two sources. An explicit --event-name is the caller's
-    # choice and is left alone.
-    if live and token and url and not event_name:
-        actions = resolve_aliases(actions, exists=_skyportal_exists(url, token))
+    # choice and is left alone. A source SkyPortal already has also takes
+    # points and a redshift when no gathered circular gives it a position.
+    if live and token and url:
+        exists = _skyportal_exists(url, token)
+        if not event_name:
+            actions = resolve_aliases(actions, exists=exists)
+        actions = mark_existing_targets(actions, exists=exists)
 
     poster = SkyPortalPoster(
         base_url=url or "https://skyportal.example/api", token=token or None, live=live

@@ -267,6 +267,11 @@ class SkyPortalActions:
     # (candidate id, z, z_err): a redshift measured for a counterpart candidate
     # belongs to that candidate, not to the trigger it may or may not be.
     candidate_redshifts: tuple[tuple[str, float, float | None], ...] = ()
+    # Ids known to exist on SkyPortal already (posted earlier in the run, or
+    # found there) that photometry and redshifts may be written to although
+    # these actions create no source for them: a follow-up redshift needs no
+    # position, and its source was placed by an earlier circular.
+    existing_targets: tuple[str, ...] = ()
     # The extractions these actions were built from. Callers that need fields with
     # no place in the SkyPortal write bundle (event designations, classification)
     # would otherwise have to run the extractor a second time.

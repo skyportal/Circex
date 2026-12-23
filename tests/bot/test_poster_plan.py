@@ -162,3 +162,26 @@ def test_a_required_request_still_raises_in_strict_mode(monkeypatch: pytest.Monk
     actions = _actions(source=SourceUpsert(id="EP261221a", ra=1.0, dec=2.0, refined=True))
     with pytest.raises(requests.HTTPError):
         SkyPortalPoster(token="t", live=True).post(actions)
+
+
+def test_an_existing_source_takes_points_and_the_event_redshift_without_a_post() -> None:
+    """A follow-up whose gather places no source still writes to the one an
+    earlier circular placed (GCN 46419's redshift for GRB261205A)."""
+    actions = _actions(
+        photometry=[_point("GRB261205A"), _point("AT2026zzz")],
+        redshift=(4.32, 0.01),
+        source_aliases=("GRB261205A",),
+        existing_targets=("GRB261205A",),
+    )
+    plan = SkyPortalPoster().post(actions)
+    assert [(r["method"], r["path"]) for r in plan] == [
+        ("POST", "/photometry"),
+        ("PATCH", "/sources/GRB261205A"),
+    ]
+    assert plan[0]["payload"]["obj_id"] == "GRB261205A"
+    assert plan[1]["payload"] == {"redshift": 4.32, "redshift_error": 0.01}
+
+
+def test_without_a_source_the_event_redshift_is_not_planned() -> None:
+    actions = _actions(redshift=(4.32, 0.01), source_aliases=("GRB261205A",))
+    assert _calls(actions) == []

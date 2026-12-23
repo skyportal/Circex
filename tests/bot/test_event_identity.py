@@ -390,6 +390,96 @@ def test_a_candidate_on_the_events_own_position_is_folded_into_the_event() -> No
     assert "AT2026xyz" in actions.source_aliases
 
 
+def test_a_candidate_named_with_the_event_and_no_position_of_its_own_is_the_event() -> None:
+    """'EP261015a/SN 2026ahoa:' announces the event's counterpart (GCN 46131); its
+    redshift went to a candidate with no position and was lost."""
+    stub = _Stub(
+        c1={"localization": _loc(44.332625, -13.354806), "photometry": [_row(22.74)]},
+        c2={"redshift": Redshift(redshift=0.31, redshift_measure="spectroscopic")},
+    )
+    actions = aggregate_event(
+        [
+            _rec(2, "EP261015a/SN 2026ahoa: VLT/FORS2 discovery", "EP261015a", "GCN 1"),
+            _rec(1, "EP261015a: Possible optical counterpart from NOT", "EP261015a"),
+        ],
+        stub,
+        default_instrument_id=1,
+    )
+    assert actions.source is not None and actions.source.id == "EP261015a"
+    assert actions.candidate_sources == ()
+    assert actions.redshift == (0.31, None)
+    assert actions.candidate_redshifts == ()
+    assert "AT2026ahoa" in actions.source_aliases
+
+
+def test_a_subject_pair_never_folds_a_candidate_into_an_event_with_no_source() -> None:
+    stub = _Stub(c2={"redshift": Redshift(redshift=0.0505, redshift_measure="spectroscopic")})
+    actions = aggregate_event(
+        [
+            _rec(2, "GRB 261201A / SN 2026alij: spectroscopy", "GRB 261201A"),
+            _rec(1, "GRB 261201A: Fermi GBM", "GRB 261201A"),
+        ],
+        stub,
+    )
+    assert actions.source is None
+    assert actions.candidate_redshifts == (("AT2026alij", 0.0505, None),)
+    assert "AT2026alij" not in actions.source_aliases
+
+
+def test_a_row_naming_the_event_by_another_name_is_no_candidate() -> None:
+    """A row carrying its own position and the EP name of 'GRB 261221A / EP261221a'
+    became a second source beside GRB261221A."""
+    stub = _Stub(
+        c1={
+            "localization": _loc(33.95, 17.76, 0.0028),
+            "photometry": [_row(19.5, object_name="EP261221a", ra=33.95208, dec=17.76347)],
+        }
+    )
+    actions = aggregate_event(
+        [_rec(1, "GRB 261221A / EP261221a: optical afterglow", "GRB 261221A")],
+        stub,
+        default_instrument_id=1,
+    )
+    assert actions.source is not None and actions.source.id == "GRB261221A"
+    assert actions.candidate_sources == ()
+    assert [p.obj_id for p in actions.photometry] == ["GRB261221A"]
+    # The row's own position is the counterpart's, and beats the 10" box.
+    assert (actions.source.ra, actions.source.dec) == (33.95208, 17.76347)
+
+
+def test_two_triggers_of_one_family_in_a_gathered_subject_are_two_events() -> None:
+    stub = _Stub(c2={"localization": _loc(100.0, 20.0), "photometry": [_row(19.0)]})
+    actions = aggregate_event(
+        [
+            _rec(2, "GRB 261219F: optical afterglow detection", "GRB 261219F", "IPN (GCN 1)"),
+            _rec(1, "IPN triangulation of GRB 261219E and GRB 261219F", "GRB 261219E"),
+        ],
+        stub,
+        default_instrument_id=1,
+    )
+    assert actions.source_aliases == ("GRB261219F",)
+    assert actions.source is not None and actions.source.id == "GRB261219F"
+    assert {p.obj_id for p in actions.photometry} == {"GRB261219F"}
+
+
+def test_a_second_name_in_a_family_the_event_already_has_is_not_an_alias() -> None:
+    actions = aggregate_event(
+        [
+            _rec(1, "GRB 261221A / EP261221a: X", "GRB 261221A"),
+            _rec(2, "GRB 261221B / EP261221a: a typo in the GRB letter", "GRB 261221B"),
+        ],
+        _Stub(),
+    )
+    assert actions.source_aliases == ("GRB261221A", "EP261221a")
+
+
+def test_a_seed_naming_two_bursts_is_about_the_one_its_event_id_names() -> None:
+    actions = aggregate_event(
+        [_rec(1, "IPN triangulation of GRB 261219E and GRB 261219F", "GRB 261219F")], _Stub()
+    )
+    assert actions.source_aliases == ("GRB261219F",)
+
+
 def test_an_extractors_list_of_names_never_pairs_two_candidates() -> None:
     """A two-candidate ZTF table, one candidate on TNS: the extractor's list of every
     name in the body made the other one the same object."""

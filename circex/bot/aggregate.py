@@ -34,9 +34,12 @@ import structlog
 
 from circex.bot.designations import (
     alias_priority,
+    canonical_designation,
     designation_year,
     designations_of_names,
+    family,
     find_designations,
+    is_designation,
     is_tns,
     kind,
 )
@@ -176,17 +179,37 @@ class _Described:
         return str(self.record.get("body") or "")
 
 
+# An SVOM burst id as a GRB circular gives it for its own trigger: "(SVOM
+# burst-id sb26121801)", "The SVOM burst id is sb26111302", "(sb26112202, Ber...",
+# "SVOM/ECLAIRs trigger sb26111302", "SVOM trigger reference:sb25122206".
+_BURST_ID = re.compile(r"(?<![A-Za-z0-9])sb\d{8}(?![A-Za-z0-9])")
+_OWN_BURST_ID = re.compile(
+    r"(?i:burst[-\s]?id\s*(?:is\s*)?[:=]?\s*|trigger(?:\s+reference)?\s*[:=]?\s*|\(\s*)"
+    r"(sb\d{8})(?![A-Za-z0-9])"
+)
+
+
 def _stated_designations(record: dict[str, Any]) -> list[str]:
     """What a circular says it is about: its GCN eventId and its subject line.
 
     The body is left out on purpose. It cites other events ("fainter than
-    GRB 221009A (GCN 32632)"), and a citation is not an identity.
+    GRB 221009A (GCN 32632)"), and a citation is not an identity. The one
+    exception is the SVOM burst id a GRB circular gives for its own trigger:
+    "GRB 261218C (SVOM burst-id sb26121801)" is how the trigger is tied to the
+    sb name its retraction ("SVOM trigger sb26121801 is not a GRB") uses.
     """
     event_id = str(record.get("eventId") or "").strip()
     out = designations_of_names([event_id]) if event_id else []
     for designation in find_designations(str(record.get("subject") or "")):
         if designation not in out:
             out.append(designation)
+    families = [family(d) for d in out]
+    if families.count("GRB") == 1 and "sb" not in families:
+        body = str(record.get("body") or "")
+        # Only when the body names a single burst id: a second one is another
+        # trigger, cited, and there is no telling which is whose.
+        if len(set(_BURST_ID.findall(body))) == 1 and (own := _OWN_BURST_ID.search(body)):
+            out.append(canonical_designation(own.group(1)))
     return out
 
 
@@ -214,6 +237,33 @@ def _describe(index: int, record: dict[str, Any], extraction: CircularExtraction
     return _Described(
         index, record, extraction, frozenset(events), tuple(opticals), opticals_stated
     )
+
+
+def _repeated_families(designations: Iterable[str]) -> set[str]:
+    """Families a designation list names more than one designation of.
+
+    One trigger has one name per family. "IPN triangulation of GRB 261219E and
+    GRB 261219F" names two bursts, not two names of one. Unrecognised names say
+    nothing about their family and are left out.
+    """
+    seen: set[str] = set()
+    repeated: set[str] = set()
+    for designation in designations:
+        name = family(designation)
+        if name == "other":
+            continue
+        (repeated if name in seen else seen).add(name)
+    return repeated
+
+
+def _first_per_family(designations: Iterable[str]) -> list[str]:
+    """The first designation of each family, in the order given."""
+    kept: list[str] = []
+    for designation in designations:
+        name = family(designation)
+        if name == "other" or name not in {family(k) for k in kept}:
+            kept.append(designation)
+    return kept
 
 
 def _optical_aliases(described: Iterable[_Described]) -> dict[str, str]:
@@ -288,6 +338,13 @@ class _Identity:
         """An optical designation as the object it names (its TNS name if known)."""
         return self.optical_alias.get(designation, designation)
 
+    def named(self, designation: str) -> str:
+        """The object a row's designation names: the event when it is one of the
+        event's own names ("EP261221A" in a GRB 261221A circular), else the
+        counterpart it names."""
+        oid = self.obj(designation) if kind(designation) == "optical" else designation
+        return self.event_id if self.event_id is not None and oid in self.aliases else oid
+
     def contemporaneous(self, designation: str) -> bool:
         """Whether a counterpart designation dates from around the event.
 
@@ -348,14 +405,27 @@ def _identify(
     aliases: set[str] = set()
     orphan = False
     if seed.events:
-        aliases = set(seed.events)
+        # A seed naming two triggers of one family is about several events;
+        # its own is the one its eventId names, which comes first.
+        stated = [d for d in _stated_designations(seed.record) if d in seed.events]
+        aliases = set(_first_per_family(stated or sorted(seed.events, key=alias_priority)))
         grown = True
         while grown:
             grown = False
             for item in described:
-                if item.events & aliases and not item.events <= aliases:
-                    aliases |= item.events
-                    grown = True
+                new = item.events - aliases
+                if not (item.events & aliases) or not new:
+                    continue
+                # Only another name of this event grows it: never from a
+                # circular naming two triggers of one family, and never a
+                # second name in a family the event already has a name in.
+                # Otherwise a joint note on two bursts merges them for good.
+                if _repeated_families(item.events) or {family(n) for n in new} & {
+                    family(a) for a in aliases if family(a) != "other"
+                }:
+                    continue
+                aliases |= item.events
+                grown = True
     elif seed.opticals:
         # No trigger: an optical transient in its own right.
         orphan = True
@@ -400,7 +470,11 @@ def _identify(
     linked: set[str] = set()
     pending: list[_Described] = []
     for item in described:
-        if item is seed or item.events & aliases:
+        if item is not seed and _repeated_families(item.events):
+            # About several triggers at once: nothing in it can be told to be
+            # this event's rather than the other's.
+            dropped.append((item.circular_id, sorted(item.events)))
+        elif item is seed or item.events & aliases:
             kept.add(item.index)
             linked |= {identity.obj(d) for d in item.opticals}
             linked |= {
@@ -443,6 +517,25 @@ def _attribute(item: _Described, identity: _Identity) -> _Attribution:
     if about is not None and about != identity.event_id:
         return _Attribution(about=about, multi=False)
     return _Attribution(about=None, multi=len(identity.tns_objects_in(item.body)) >= 2)
+
+
+def _joined_in_subject(kept: Iterable[_Described], identity: _Identity) -> set[str]:
+    """Candidates a kept circular's subject names together with the event.
+
+    Only the part before the colon counts: "EP261015a/SN 2026ahoa: VLT
+    discovery" pairs the two as one transient, where "GRB 261201A: LCO
+    observations of AT 2026alij" reports on a candidate in the burst's field.
+    """
+    joined: set[str] = set()
+    for item in kept:
+        subject = str(item.record.get("subject") or "")
+        if ":" not in subject:
+            continue
+        head = find_designations(subject.split(":", 1)[0])
+        if not {d for d in head if kind(d) == "event"} & set(identity.aliases):
+            continue
+        joined |= identity.objects(d for d in head if kind(d) == "optical")
+    return joined
 
 
 def _paragraph_object(item: _Described, identity: _Identity, span: Span | None) -> str | None:
@@ -675,12 +768,14 @@ def aggregate_event(
             group_ids=group_ids,
         )
         for point in part.photometry:
-            oid = identity.obj(point.obj_id) if kind(point.obj_id) == "optical" else point.obj_id
+            # A row naming the event by another of its names is the event's,
+            # not a candidate of its own beside it.
+            oid = identity.named(point.obj_id)
             if kind(oid) == "optical":
                 note_candidate(oid)
             photometry.append(point if oid == point.obj_id else replace(point, obj_id=oid))
         for candidate in part.candidate_sources:
-            cid = identity.obj(candidate.id)
+            cid = identity.named(candidate.id)
             # A row's own position is where the object it names was measured.
             pos = _position(item, candidate.ra, candidate.dec, None, transient=True)
             if cid == event_id:
@@ -756,10 +851,21 @@ def aggregate_event(
         )
 
     # ---- one source per candidate with a position of its own ----
+    # A candidate with no position here that a kept circular names with the
+    # event before the colon of its subject ("EP261015a/SN 2026ahoa: ...") is
+    # the counterpart that circular announces for the event: its redshift and
+    # light curve go to the event's source rather than waiting for a position.
+    # Only with an event source to take them; a candidate that has a position
+    # of its own here is its own source, whatever a subject pairs it with.
+    joined = _joined_in_subject(kept, identity) if source is not None else set()
+    subject_folded: set[str] = set()
     candidates: list[SourceUpsert] = []
     for cid in [] if retracted else candidate_order:
         options = candidate_positions.get(cid)
         if not options:
+            if cid in joined:
+                subject_folded.add(cid)
+                continue
             comments.append(f"Candidate {cid} not created: no position in the gathered circulars.")
             continue
         best = max(options, key=lambda p: p.key)
@@ -779,13 +885,14 @@ def aggregate_event(
     # the same place. Its light curve and redshift go to the event.
     aliases = identity.aliases
     if source is not None and source.ra is not None and source.dec is not None:
-        folded = {
+        on_position = {
             c.id
             for c in candidates
             if c.ra is not None
             and c.dec is not None
             and _separation_arcsec(source.ra, source.dec, c.ra, c.dec) <= SAME_OBJECT_ARCSEC
         }
+        folded = on_position | subject_folded
         if folded:
             candidates = [c for c in candidates if c.id not in folded]
             photometry = [
@@ -794,9 +901,15 @@ def aggregate_event(
             for cid in sorted(folded):
                 event_redshifts.extend(candidate_redshifts.pop(cid, []))
             aliases = (*aliases, *(c for c in sorted(folded) if c not in aliases))
+        if on_position:
             comments.append(
-                f"{', '.join(sorted(folded))} sits on {source.id}'s position; "
+                f"{', '.join(sorted(on_position))} sits on {source.id}'s position; "
                 f"posted as {source.id}."
+            )
+        if subject_folded:
+            comments.append(
+                f"{', '.join(sorted(subject_folded))} is named with {source.id} in a subject "
+                f"and has no position of its own here; posted as {source.id}."
             )
 
     # A later circular routinely improves on the discovery circular's guess, so
@@ -843,38 +956,126 @@ def resolve_aliases(
     known: Mapping[str, str] | None = None,
     exists: Callable[[str], bool] | None = None,
 ) -> SkyPortalActions:
-    """Write the event under whichever of its ids already exists.
+    """Write the event, and each candidate, under the id it already has.
 
     One circular names an event "GRB 261221A / EP261221a" while the ones before
     it said only "EP261221a"; the canonical id for the first is the GRB name,
     but the source is already EP261221a. Posting under the GRB name would split
     the event in two. `known` maps each id posted earlier in the run to the id
-    it was posted under; `exists(obj_id)` asks SkyPortal. The first alias in
-    priority order that either knows of wins; with none, nothing changes.
+    it was posted under, in the order they were posted; `exists(obj_id)` asks
+    SkyPortal.
+
+    The run's own memory decides first: the id the event was first posted
+    under stays its id, even when SkyPortal also holds another of its names
+    (an old duplicate). Only an event the run has not posted yet is looked up,
+    alias by alias in priority order. A candidate the run already posted under
+    another id (folded into the event) is not created again: its points and
+    redshift go to that id.
     """
+    known = known or {}
+    actions = _resolve_event_id(actions, known, exists)
+    return _remap_candidates(actions, known)
+
+
+def _resolve_event_id(
+    actions: SkyPortalActions, known: Mapping[str, str], exists: Callable[[str], bool] | None
+) -> SkyPortalActions:
     aliases = list(actions.source_aliases)
     if not aliases:
         return actions
-    known = known or {}
-    pool = set(aliases) | {known[a] for a in aliases if a in known}
-    if len(pool) < 2:
+    remembered = [a for a in aliases if a in known]
+    if remembered:
+        order = {alias: i for i, alias in enumerate(known)}
+        target = known[min(remembered, key=order.__getitem__)]
+    elif len(aliases) >= 2 and exists is not None:
+        target = next((a for a in sorted(aliases, key=alias_priority) if exists(a)), aliases[0])
+    else:
         return actions
-    posted = set(known.values())
-    for alias in sorted(pool, key=alias_priority):
-        if alias in posted or (exists is not None and exists(alias)):
-            if alias == aliases[0]:
-                return actions
-            log.info("source_alias_resolved", canonical=aliases[0], existing=alias)
-            return rekey_actions(actions, alias)
-    return actions
+    if target == aliases[0]:
+        return actions
+    log.info("source_alias_resolved", canonical=aliases[0], existing=target)
+    return rekey_actions(actions, target)
+
+
+def _event_id_of(actions: SkyPortalActions) -> str | None:
+    if actions.source is not None:
+        return actions.source.id
+    return actions.source_aliases[0] if actions.source_aliases else None
+
+
+def _remap_candidates(actions: SkyPortalActions, known: Mapping[str, str]) -> SkyPortalActions:
+    event_id = _event_id_of(actions)
+    ids = {c.id for c in actions.candidate_sources}
+    ids |= {cid for cid, _, _ in actions.candidate_redshifts}
+    ids |= {p.obj_id for p in actions.photometry}
+    remap = {i: known[i] for i in ids if i != event_id and known.get(i, i) != i}
+    if not remap:
+        return actions
+    log.info("candidate_alias_resolved", remap=remap)
+    redshift = actions.redshift
+    candidate_z: list[tuple[str, float, float | None]] = []
+    for cid, z, z_err in actions.candidate_redshifts:
+        target = remap.get(cid, cid)
+        if target == event_id:
+            # The event's own redshift, if it has one, is kept.
+            redshift = redshift or (z, z_err)
+        else:
+            candidate_z.append((target, z, z_err))
+    return replace(
+        actions,
+        candidate_sources=tuple(c for c in actions.candidate_sources if c.id not in remap),
+        photometry=[
+            replace(p, obj_id=remap[p.obj_id]) if p.obj_id in remap else p
+            for p in actions.photometry
+        ],
+        redshift=redshift,
+        candidate_redshifts=tuple(candidate_z),
+    )
+
+
+def mark_existing_targets(
+    actions: SkyPortalActions,
+    *,
+    known: Mapping[str, str] | None = None,
+    exists: Callable[[str], bool] | None = None,
+) -> SkyPortalActions:
+    """Let photometry and redshifts go to ids that need no source created here.
+
+    A follow-up circular often carries no usable position (GCN 46419: a GTC
+    redshift citing only a 0.26-degree LAT box), yet its event's source was
+    placed by an earlier circular. Each id written to without an upsert here
+    becomes a write target when the run posted it already or SkyPortal has it.
+    """
+    planned = {s.id for s in (actions.source, *actions.candidate_sources) if s is not None}
+    wanted: list[str] = []
+    event_id = _event_id_of(actions)
+    if actions.redshift is not None and actions.source is None and event_id is not None:
+        wanted.append(event_id)
+    wanted.extend(p.obj_id for p in actions.photometry)
+    wanted.extend(cid for cid, _, _ in actions.candidate_redshifts)
+    posted = set((known or {}).values())
+    existing: list[str] = []
+    for obj_id in wanted:
+        if obj_id in planned or obj_id in existing or not is_designation(obj_id):
+            continue
+        if obj_id in posted or (exists is not None and exists(obj_id)):
+            existing.append(obj_id)
+    if not existing:
+        return actions
+    return replace(actions, existing_targets=(*actions.existing_targets, *existing))
 
 
 def remember_aliases(known: MutableMapping[str, str], actions: SkyPortalActions) -> None:
-    """Record that the event's source was posted, under which id, for every alias."""
-    if actions.source is None:
-        return
-    for alias in (actions.source.id, *actions.source_aliases):
-        known.setdefault(alias, actions.source.id)
+    """Record every id the actions wrote to, and the id each alias was written under.
+
+    The event's aliases map to its source's id; a candidate source, and an id
+    written to because it already existed, map to themselves.
+    """
+    if actions.source is not None:
+        for alias in (actions.source.id, *actions.source_aliases):
+            known.setdefault(alias, actions.source.id)
+    for obj_id in (*(c.id for c in actions.candidate_sources), *actions.existing_targets):
+        known.setdefault(obj_id, obj_id)
 
 
 def gate_position_moves(actions: SkyPortalActions, placed: Mapping[str, float]) -> SkyPortalActions:

@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import Any
 
 from circex.bot import remember_aliases, resolve_aliases
+from circex.bot.aggregate import mark_existing_targets
 from circex.bot.poster import SkyPortalPoster
 from circex.bot.skyportal_map import PhotometryPoint, SkyPortalActions, SourceUpsert
 from circex.consume import process_circular, run
@@ -86,6 +87,62 @@ def test_nothing_is_remembered_without_a_source() -> None:
     known: dict[str, str] = {}
     remember_aliases(known, replace(_event(("GRB261221A",)), source=None))
     assert known == {}
+
+
+def _candidate(cid: str) -> SkyPortalActions:
+    """An event with no position here, and a candidate with one, a point and a z."""
+    return SkyPortalActions(
+        source=None,
+        photometry=[_point(cid)],
+        redshift=None,
+        comments=[],
+        skipped_rows=0,
+        candidate_sources=(SourceUpsert(id=cid, ra=44.33, dec=-13.35),),
+        source_aliases=("EP261015a",),
+        candidate_redshifts=((cid, 0.31, None),),
+    )
+
+
+def test_a_candidate_the_run_posted_as_the_event_is_written_to_the_event() -> None:
+    known = {"EP261015a": "EP261015a", "AT2026ahoa": "EP261015a"}
+    actions = resolve_aliases(_candidate("AT2026ahoa"), known=known)
+    assert actions.candidate_sources == ()
+    assert [p.obj_id for p in actions.photometry] == ["EP261015a"]
+    assert actions.redshift == (0.31, None)
+    assert actions.candidate_redshifts == ()
+
+
+def test_a_candidate_the_run_posted_as_itself_stays_itself() -> None:
+    original = _candidate("AT2026alij")
+    assert resolve_aliases(original, known={"AT2026alij": "AT2026alij"}) is original
+
+
+def test_an_id_the_run_wrote_to_becomes_a_write_target() -> None:
+    actions = replace(_candidate("AT2026ahoa"), candidate_sources=(), photometry=[])
+    actions = replace(actions, redshift=(0.31, None), candidate_redshifts=())
+    marked = mark_existing_targets(actions, known={"EP261015a": "EP261015a"})
+    assert marked.existing_targets == ("EP261015a",)
+    assert mark_existing_targets(actions, known={}).existing_targets == ()
+
+
+def test_skyportal_is_asked_only_about_ids_nothing_here_creates() -> None:
+    asked: list[str] = []
+
+    def exists(obj_id: str) -> bool:
+        asked.append(obj_id)
+        return True
+
+    actions = replace(_candidate("AT2026alhu"), photometry=[_point("AT2026alhu"), _point("-")])
+    marked = mark_existing_targets(actions, exists=exists)
+    assert marked.existing_targets == ()
+    assert asked == []
+
+
+def test_candidates_and_write_targets_are_remembered_as_themselves() -> None:
+    known: dict[str, str] = {}
+    actions = replace(_candidate("AT2026alij"), existing_targets=("GRB261201A",))
+    remember_aliases(known, actions)
+    assert known == {"AT2026alij": "AT2026alij", "GRB261201A": "GRB261201A"}
 
 
 # ---- what the consumer posts ------------------------------------------------
