@@ -602,6 +602,27 @@ def _last_digit_deg(token: str, *, ra: bool, sexagesimal: bool) -> float:
     return unit * (15.0 if ra else 1.0) / 60.0 ** (min(len(fields), 3) - 1)
 
 
+# A position stating no error is a point only if it is written as finely as one.
+# Optical positions are written to 0.1 s of RA (1.5 arcsec) or better; GBM,
+# LAT and EP/WXT centres to 0.001 deg (3.6 arcsec) or coarser, and their
+# errors are not always in words this module reads: GCN 46402's Fermi
+# candidate, "RA = 321.38 deg, Decl. = 24.66 deg (0.13 deg 99% containment, ...)",
+# is no source.
+POINT_PRECISION_DEG: Final = 2.0 / 3600.0
+
+
+def written_precision(text: str, span: Span) -> float | None:
+    """The coarser of the last digits the pair at `span` writes [deg], or None."""
+    own = _own_pair(text, span)
+    if own is None:
+        return None
+    sexagesimal = _is_sexagesimal(_parse_one_ra(own.group("ra")), _parse_one_dec(own.group("dec")))
+    return max(
+        _last_digit_deg(own.group("ra"), ra=True, sexagesimal=sexagesimal),
+        _last_digit_deg(own.group("dec"), ra=False, sexagesimal=sexagesimal),
+    )
+
+
 def _same_position(a: re.Match[str], b: re.Match[str]) -> bool:
     """Whether pair `b` restates pair `a`, differing by no more than rounding."""
     a_deg, b_deg = _pair_degrees(a), _pair_degrees(b)

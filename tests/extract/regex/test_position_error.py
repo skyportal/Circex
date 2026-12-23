@@ -503,9 +503,10 @@ def test_a_later_position_fine_enough_for_a_source_replaces_an_error_circle(
     )
 
 
-def test_a_later_position_without_a_stated_error_does_not_replace_the_circle() -> None:
-    # GCN 46540: the 2.16-m source is placed in the WXT circle but given no
-    # uncertainty, so nothing says it is fine enough to stand for the event.
+def test_a_later_position_without_a_stated_error_replaces_the_circle() -> None:
+    # GCN 46540: an optical follow-up quotes the WXT circle first and then gives
+    # the source it found inside it, with no error, as optical positions are
+    # given. That source is the transient; the circle is only where it lies.
     body = (
         "The EP/WXT position is R.A. = 08:01:02.64, Dec. = +44:54:10.8 (J2000), with an error "
         "radius of about 3 arcmin (Gress et al., GCN 46534). We obtained three consecutive "
@@ -516,8 +517,72 @@ def test_a_later_position_without_a_stated_error_does_not_replace_the_circle() -
     extraction = RegexExtractor().extract(Circular(circular_id=46540, subject="EP", body=body))
     loc = extraction.localization
     assert loc is not None
-    assert loc.ra_dec_error == pytest.approx(3 * ARCMIN)
-    assert loc.ra == pytest.approx(120.261, abs=1e-3)
+    assert loc.ra_dec_error is None
+    assert (loc.ra, loc.dec) == pytest.approx((120.25121, 44.89003), abs=1e-4)
+
+
+def test_a_later_position_with_a_fine_error_beats_one_without() -> None:
+    body = (
+        "The EP/WXT position is R.A. = 08:01:02.64, Dec. = +44:54:10.8 (J2000), with an error "
+        "radius of about 3 arcmin. A nearby catalogued X-ray source lies at R.A. = 08:01:10.00, "
+        "Dec. = +44:55:00.0 (J2000). The FXT detected the transient at R.A. = 08:01:00.29, "
+        "Dec. = +44:53:24.12 (J2000) with an uncertainty of 10 arcsec.\n"
+    )
+    extraction = RegexExtractor().extract(Circular(circular_id=1, subject="EP", body=body))
+    loc = extraction.localization
+    assert loc is not None
+    assert loc.ra_dec_error == pytest.approx(10 * ARCSEC)
+    assert (loc.ra, loc.dec) == pytest.approx((120.25121, 44.89003), abs=1e-4)
+
+
+def test_a_later_position_as_coarse_as_the_first_does_not_replace_it() -> None:
+    body = (
+        "The GBM position is RA = 120.5, Dec = -40.3 (J2000) with an uncertainty of 5 deg. "
+        "The IPN annulus is centred at RA = 121.0, Dec = -41.0 (J2000) with a width of 2 deg, "
+        "and the refined position is RA = 120.7, Dec = -40.5 (J2000) with an uncertainty of "
+        "1.5 deg.\n"
+    )
+    extraction = RegexExtractor().extract(Circular(circular_id=1, subject="GRB", body=body))
+    loc = extraction.localization
+    assert loc is not None
+    assert loc.ra == pytest.approx(120.5)
+    assert loc.ra_dec_error == pytest.approx(5.0)
+
+
+def test_46402_a_later_gamma_ray_centre_with_an_unread_error_does_not_replace_the_circle() -> None:
+    # The Fermi candidate's "(0.13 deg 99% containment, ...)" is not an error
+    # phrase this module reads, but a position written to 0.01 deg is no
+    # source's whatever its error.
+    body = (
+        "The IceCube event was detected on 2026-11-23 at 06:54:16.99 UTC (T0) with position RA "
+        "= 320.45 (+1.59, -1.35) deg, Decl. = 24.58 (+1.68, -1.56) deg 90% PSF containment "
+        "(J2000).\n\nWithin the error circle for the direction of the neutrino, 0.85 deg offset "
+        "from the best-fit IC261123A position, a new 6.0 sigma excess of gamma rays, Fermi "
+        "J2125.5+2439, was detected. Assuming a power-law spectrum, the candidate gamma-ray "
+        "source has a best-fit localization of RA = 321.38 deg, Decl. = 24.66 deg (0.13 deg 99% "
+        "containment, 0.09 deg 68% containment).\n"
+    )
+    extraction = RegexExtractor().extract(Circular(circular_id=46402, subject="IC", body=body))
+    loc = extraction.localization
+    assert loc is not None
+    assert (loc.ra, loc.dec, loc.ra_dec_error) == pytest.approx((320.45, 24.58, 1.68))
+
+
+def test_a_wxt_first_optical_follow_up_places_its_source() -> None:
+    body = (
+        "We observed the field of EP261230a with the 2-m telescope starting at "
+        "2026-12-30T20:00:00 UTC. The EP/WXT position is RA = 188.745, Dec = 12.590 (J2000) "
+        "with an error radius of 3 arcmin (Li et al., GCN 12345). Within the WXT error circle "
+        "we detect a new source at RA = 12:34:56.78, Dec = +12:34:56.7 (J2000) with r = 20.10 "
+        "+/- 0.10 (AB).\n"
+    )
+    extraction = RegexExtractor().extract(
+        Circular(circular_id=1, subject="EP261230a: 2-m optical counterpart", body=body)
+    )
+    actions = to_actions(extraction)
+    assert actions.source is not None
+    assert (actions.source.ra, actions.source.dec) == pytest.approx((188.7366, 12.5824), abs=1e-3)
+    assert [row.mag for row in extraction.photometry] == [pytest.approx(20.1)]
 
 
 def test_a_precise_first_position_is_kept() -> None:

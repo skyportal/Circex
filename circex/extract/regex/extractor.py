@@ -18,11 +18,13 @@ from circex.extract.regex.classification import (
     parse_xrf_subtype,
 )
 from circex.extract.regex.coords import (
+    POINT_PRECISION_DEG,
     PRECISE_POSITION_ERROR_DEG,
     parse_coords_with_span,
     parse_ipn_error_box_with_span,
     parse_later_coords_with_spans,
     parse_position_error,
+    written_precision,
 )
 from circex.extract.regex.dates import parse_time_offsets_with_spans
 from circex.extract.regex.mag_table import (
@@ -97,19 +99,35 @@ def _precise_position(
     """The circular's position for the transient, with the error it states.
 
     The first pair is the circular's position unless it states an error too
-    coarse to place a source and a later pair states one fine enough: an
-    Einstein Probe detection gives the WXT centre to 3 arcmin and then the
-    FXT position of the same source to 20 arcsec (GCN 46331). Kept on the WXT
-    circle, every follow-up that gathers only that circular posts nothing.
+    coarse to place a source and a later pair does better: an Einstein Probe
+    detection gives the WXT centre to 3 arcmin and then the FXT position of
+    the same source to 20 arcsec (GCN 46331). Kept on the WXT circle, every
+    follow-up that gathers only that circular posts nothing. A later pair
+    stating a fine error is preferred; failing one, a later pair stating no
+    error at all but written to arcseconds, which is how an optical follow-up
+    gives the source it found inside the X-ray circle it quoted first (GCN
+    46540). A later pair stating an error as coarse, or written no finer than
+    a gamma-ray centre (GCN 46402), is no better than the first.
     """
     (ra_dec, span) = first
     error = parse_position_error(body, span)
     if error is None or error <= PRECISE_POSITION_ERROR_DEG:
         return ra_dec, span, error
+    unstated: tuple[tuple[float, float], Span] | None = None
     for later_ra_dec, later_span in parse_later_coords_with_spans(body, span.end):
         later_error = parse_position_error(body, later_span)
         if later_error is not None and later_error <= PRECISE_POSITION_ERROR_DEG:
             return later_ra_dec, later_span, later_error
+        precision = written_precision(body, later_span)
+        if (
+            later_error is None
+            and unstated is None
+            and precision is not None
+            and precision <= POINT_PRECISION_DEG
+        ):
+            unstated = (later_ra_dec, later_span)
+    if unstated is not None:
+        return unstated[0], unstated[1], None
     return ra_dec, span, error
 
 
