@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from circex.bot import aggregate_event
+from circex.bot.aggregate import Placement
 from circex.extract.protocol import Circular
 from circex.schema import (
     CircularExtraction,
@@ -732,6 +733,199 @@ def test_a_candidate_a_few_arcsec_away_stays_its_own_source() -> None:
         stub,
     )
     assert [c.id for c in actions.candidate_sources] == ["AT2026xyz"]
+
+
+def _fxt_and_candidate(offset_arcsec: float, body: str, subject: str | None = None) -> Any:
+    """EP251023a's 20-arcsec EP-FXT position, the afterglow GOTO25ixt's own position
+    `offset_arcsec` north of it, and a third circular saying `body`."""
+    stub = _Stub(
+        c1={"localization": _loc(127.1368, 20.8634, 20 / 3600)},
+        c2={
+            "localization": _loc(127.1368, 20.8634 + offset_arcsec / 3600),
+            "photometry": [_row(18.57)],
+        },
+    )
+    return aggregate_event(
+        [
+            _rec(3, "EP251023a: Keck/LRIS spectroscopic redshift", "EP251023a", body),
+            _rec(1, "EP251023a: Einstein Probe detection of an X-ray transient", "EP251023a"),
+            _rec(2, subject or "EP251023a: GOTO observations of GOTO25ixt", "EP251023a"),
+        ],
+        stub,
+        default_instrument_id=1,
+    )
+
+
+def test_a_named_counterpart_within_both_errors_places_the_event() -> None:
+    """The optical afterglow 9.3 arcsec from a 20-arcsec EP-FXT position stayed a
+    source of its own beside the event (GCN 42398)."""
+    actions = _fxt_and_candidate(
+        9.3, "We observed the optical afterglow GOTO25ixt of the X-ray transient EP251023a."
+    )
+    assert actions.source is not None and actions.source.id == "EP251023a"
+    assert (actions.source.ra, actions.source.dec) == (127.1368, 20.8634 + 9.3 / 3600)
+    assert actions.candidate_sources == ()
+    assert [p.obj_id for p in actions.photometry] == ["EP251023a"]
+    assert "GOTO25ixt" in actions.source_aliases
+
+
+def test_a_named_counterpart_outside_both_errors_stays_its_own_source() -> None:
+    actions = _fxt_and_candidate(
+        30.0, "We observed the optical afterglow GOTO25ixt of the X-ray transient EP251023a."
+    )
+    assert [c.id for c in actions.candidate_sources] == ["GOTO25ixt"]
+    assert actions.source is not None and actions.source.dec == 20.8634
+
+
+def test_an_unnamed_candidate_inside_the_x_ray_error_stays_its_own_source() -> None:
+    actions = _fxt_and_candidate(9.3, "We observed GOTO25ixt with Keck.")
+    assert [c.id for c in actions.candidate_sources] == ["GOTO25ixt"]
+    assert [p.obj_id for p in actions.photometry] == ["GOTO25ixt"]
+
+
+def test_a_counterpart_cited_by_its_circular_is_named() -> None:
+    """'the optical afterglow (Wortley et al., GCN 42387) of the X-ray transient
+    EP251023a' (GCN 42398) names GOTO25ixt through the circular reporting it, which
+    names no trigger and was left out."""
+    actions = _fxt_and_candidate(
+        9.3,
+        "We observed the optical afterglow (Wortley et al., GCN 2) of the X-ray transient "
+        "EP251023a (Wu et al., GCN 1).",
+        subject="EP/WXT 01709247295: GOTO optical afterglow candidate GOTO25ixt.",
+    )
+    assert not any("left out" in c for c in actions.comments)
+    assert actions.source is not None and actions.source.dec == 20.8634 + 9.3 / 3600
+    assert actions.candidate_sources == ()
+    assert "GOTO25ixt" in actions.source_aliases
+
+
+def test_a_citation_of_two_candidates_names_neither() -> None:
+    stub = _Stub(
+        c1={"localization": _loc(127.1368, 20.8634, 20 / 3600)},
+        c2={"localization": _loc(127.1368, 20.8634 + 9.3 / 3600), "photometry": [_row(18.57)]},
+        c4={"localization": _loc(127.1368, 20.8634 - 9.3 / 3600), "photometry": [_row(19.0)]},
+    )
+    actions = aggregate_event(
+        [
+            _rec(
+                3,
+                "EP251023a: Keck/LRIS spectroscopy",
+                "EP251023a",
+                "We observed the optical afterglow (GCN 2; GCN 4) of EP251023a.",
+            ),
+            _rec(1, "EP251023a: Einstein Probe detection", "EP251023a"),
+            _rec(2, "EP251023a: GOTO observations of GOTO25ixt", "EP251023a"),
+            _rec(4, "EP251023a: ZTF observations of ZTF25aaaaaaa", "EP251023a"),
+        ],
+        stub,
+        default_instrument_id=1,
+    )
+    assert sorted(c.id for c in actions.candidate_sources) == ["GOTO25ixt", "ZTF25aaaaaaa"]
+
+
+def test_a_candidate_reported_at_the_events_position_folds_within_both_errors() -> None:
+    """GCN 42386 places GRB 251022A at GOTO25iym; a 4.8-arcsec position for
+    GOTO25iym 2.6 arcsec off is the same object, not a second source."""
+    body = (
+        "We detect a new optical source, GOTO25iym, with coordinates:\n"
+        "RA,DEC (J2000) = 65.497023, -18.9195"
+    )
+    start = body.index("65.497023")
+
+    def gathered(first_body: str) -> Any:
+        stub = _Stub(
+            c1={
+                "localization": _loc(65.497023, -18.9195),
+                "provenance": {"localization": Span(start=start, end=len(body), snippet="")},
+            },
+            c2={"localization": _loc(65.4968, -18.9188, 4.8 / 3600)},
+        )
+        return aggregate_event(
+            [
+                _rec(1, "GRB 251022A: GOTO optical observations", "GRB 251022A", first_body),
+                _rec(2, "GRB 251022A: Swift-XRT observations of GOTO25iym", "GRB 251022A"),
+            ],
+            stub,
+        )
+
+    actions = gathered(body)
+    assert actions.candidate_sources == ()
+    assert actions.source is not None and actions.source.ra == 65.497023
+    assert "GOTO25iym" in actions.source_aliases
+    # Coordinates whose paragraph names no candidate place only the event.
+    other = gathered(body.replace("GOTO25iym", "a source"))
+    assert [c.id for c in other.candidate_sources] == ["GOTO25iym"]
+
+
+def test_one_transient_listed_under_a_survey_and_a_tns_name_is_one_candidate() -> None:
+    """GCN 42677 lists ZTF25aceekwp, GCN 42722 the same transient as AT 2025adhu,
+    0.17 arcsec away; both became sources."""
+    stub = _Stub(
+        c1={"photometry": [_row(21.23, object_name="ZTF25aceekwp", ra=181.804049, dec=55.653636)]},
+        c2={
+            "photometry": [
+                _row(21.4, mjd=61381.0, object_name="AT2025adhu", ra=181.8041, dec=55.6536),
+                _row(21.7, mjd=61381.0, object_name="AT2025adie", ra=185.3958, dec=56.5862),
+            ]
+        },
+    )
+    actions = aggregate_event(
+        [
+            _rec(2, "LIGO/Virgo/KAGRA S251112cm: WFST follow-up", "S251112cm"),
+            _rec(1, "LIGO/Virgo/KAGRA S251112cm: Candidates from ZTF", "S251112cm"),
+        ],
+        stub,
+        default_instrument_id=1,
+    )
+    assert sorted(c.id for c in actions.candidate_sources) == ["AT2025adhu", "AT2025adie"]
+    assert actions.candidate_aliases == (("ZTF25aceekwp", "AT2025adhu"),)
+    assert sorted((p.obj_id, p.mag) for p in actions.photometry) == [
+        ("AT2025adhu", 21.23),
+        ("AT2025adhu", 21.4),
+        ("AT2025adie", 21.7),
+    ]
+
+
+def _restart_gather(held: dict[str, Placement]) -> Any:
+    """GRB 260310A's GBM box and AT2026fgk's VLA position: after a restart GCN
+    44160's gather places the counterpart but not the burst."""
+    stub = _Stub(
+        c1={"localization": _loc(213.6, 78.7, 4.3)},
+        c2={
+            "localization": _loc(219.31726, 71.84176),
+            "photometry": [_row(18.3)],
+            "redshift": Redshift(redshift=0.153, redshift_measure="spectroscopic"),
+        },
+    )
+    return aggregate_event(
+        [
+            _rec(2, "GRB 260310A / AT 2026fgk: radio detection with the VLA", "GRB 260310A"),
+            _rec(1, "GRB 260310A: Fermi GBM Final Real-time Localization", "GRB 260310A"),
+        ],
+        stub,
+        default_instrument_id=1,
+        held=held.get,
+    )
+
+
+def test_a_candidate_on_the_source_skyportal_holds_for_the_event_is_the_event() -> None:
+    actions = _restart_gather({"GRB260310A": Placement(219.3158, 71.8417, 10 / 3600)})
+    assert actions.source is None
+    assert actions.candidate_sources == ()
+    assert [p.obj_id for p in actions.photometry] == ["GRB260310A"]
+    assert actions.redshift == (0.153, None)
+    assert "AT2026fgk" in actions.source_aliases
+
+
+def test_a_candidate_with_a_source_of_its_own_is_not_folded_into_the_held_event() -> None:
+    held = Placement(219.3158, 71.8417, 10 / 3600)
+    actions = _restart_gather({"GRB260310A": held, "AT2026fgk": held})
+    assert [c.id for c in actions.candidate_sources] == ["AT2026fgk"]
+
+
+def test_a_candidate_away_from_the_held_event_stays_its_own_source() -> None:
+    actions = _restart_gather({"GRB260310A": Placement(219.3158, 71.85, 10 / 3600)})
+    assert [c.id for c in actions.candidate_sources] == ["AT2026fgk"]
 
 
 # ---- which redshift the event gets ------------------------------------------

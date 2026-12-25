@@ -15,10 +15,13 @@ from typing import Any
 
 from circex.bot import aggregate_event
 from circex.bot.aggregate import (
+    UNKNOWN_PLACEMENT,
+    HeldLookup,
     Placement,
     StoredLookup,
     gate_position_moves,
     gather_by_xref,
+    held_in,
     locate_sources,
     mark_existing_targets,
     remember_aliases,
@@ -225,6 +228,31 @@ def _exists_in(stored: StoredLookup) -> Callable[[str], bool]:
     return lambda obj_id: stored(obj_id) is not None
 
 
+def _held(
+    stored: StoredLookup | None,
+    placed: dict[str, Placement] | None,
+    known: dict[str, str] | None,
+    exists: Callable[[str], bool] | None,
+) -> HeldLookup | None:
+    """Where SkyPortal holds each source: its own record, else where the run put
+    it, else whether it is there at all."""
+    if stored is not None:
+        return held_in(stored)
+    if placed is None and known is None and exists is None:
+        return None
+
+    def held(obj_id: str) -> Placement | None:
+        if placed is not None and obj_id in placed:
+            return placed[obj_id]
+        if (known is not None and known.get(obj_id) == obj_id) or (
+            exists is not None and exists(obj_id)
+        ):
+            return UNKNOWN_PLACEMENT
+        return None
+
+    return held
+
+
 def process_circular(
     record: dict[str, Any],
     *,
@@ -251,7 +279,9 @@ def process_circular(
     with no position of its own still reaches a source placed earlier.
     `stored(obj_id)` returns SkyPortal's record of a source, or None when it
     has none; `exists` is derived from it when not given. `placed` is the
-    run's memory of where it put each source (see remember_positions).
+    run's memory of where it put each source (see remember_positions). Where
+    a source sits also folds a candidate found on the event's source into it
+    when no gathered circular places the event (see aggregate_event's `held`).
 
     A source is moved only onto a strictly better position that agrees with
     the one it has (see gate_position_moves): where it sits and how well comes
@@ -274,6 +304,7 @@ def process_circular(
         instrument_map=instrument_map or {},
         default_instrument_id=default_instrument_id,
         group_ids=group_ids,
+        held=_held(stored, placed, known_ids, exists),
     )
     actions = resolve_aliases(actions, known=known_ids, exists=exists)
     actions = mark_existing_targets(actions, known=known_ids, exists=exists)

@@ -300,6 +300,11 @@ class SkyPortalActions:
     # e.g. ("GRB261221A", "EP261221a"). The consumer posts to whichever already
     # exists so that one event never ends up as two sources.
     source_aliases: tuple[str, ...] = ()
+    # (name, candidate id): another name of a candidate written as that id, for
+    # a transient two circulars list under different names at one position
+    # (GCN 42677's ZTF25aceekwp, GCN 42722's AT 2025adhu). The consumer writes
+    # the candidate under the name SkyPortal already holds it by.
+    candidate_aliases: tuple[tuple[str, str], ...] = ()
     # (candidate id, z, z_err): a redshift measured for a counterpart candidate
     # belongs to that candidate, not to the trigger it may or may not be.
     candidate_redshifts: tuple[tuple[str, float, float | None], ...] = ()

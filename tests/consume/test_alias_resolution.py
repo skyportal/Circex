@@ -208,6 +208,47 @@ def test_candidates_and_write_targets_are_remembered_as_themselves() -> None:
     assert known == {"AT2026alij": "AT2026alij", "GRB261201A": "GRB261201A"}
 
 
+def _renamed(cid: str, other: str) -> SkyPortalActions:
+    """A candidate the aggregate found on another name's position (GCN 42722's AT
+    2025adhu on GCN 42677's ZTF25aceekwp)."""
+    return replace(
+        _candidate(cid), source_aliases=("S251112cm",), candidate_aliases=((other, cid),)
+    )
+
+
+def test_a_candidate_the_run_posted_under_another_name_is_written_there() -> None:
+    known = {"ZTF25aceekwp": "ZTF25aceekwp"}
+    actions = resolve_aliases(_renamed("AT2025adhu", "ZTF25aceekwp"), known=known)
+    assert actions.candidate_sources == ()
+    assert [p.obj_id for p in actions.photometry] == ["ZTF25aceekwp"]
+    assert actions.candidate_redshifts == (("ZTF25aceekwp", 0.31, None),)
+    actions = mark_existing_targets(actions, known=known)
+    remember_aliases(known, actions)
+    assert known["AT2025adhu"] == "ZTF25aceekwp"
+
+
+def test_after_a_restart_skyportal_says_which_name_a_candidate_has() -> None:
+    actions = resolve_aliases(
+        _renamed("AT2025adhu", "ZTF25aceekwp"), exists={"ZTF25aceekwp"}.__contains__
+    )
+    assert [p.obj_id for p in actions.photometry] == ["ZTF25aceekwp"]
+    assert actions.candidate_sources == ()
+
+
+def test_a_new_candidate_is_created_under_its_tns_name_and_remembers_the_other() -> None:
+    known: dict[str, str] = {}
+    actions = resolve_aliases(_renamed("AT2025adhu", "ZTF25aceekwp"), exists=lambda _: False)
+    assert [c.id for c in actions.candidate_sources] == ["AT2025adhu"]
+    remember_aliases(known, actions)
+    assert known == {"AT2025adhu": "AT2025adhu", "ZTF25aceekwp": "AT2025adhu"}
+
+
+def test_a_candidate_skyportal_holds_under_its_own_name_keeps_it() -> None:
+    exists = {"AT2025adhu", "ZTF25aceekwp"}.__contains__
+    original = _renamed("AT2025adhu", "ZTF25aceekwp")
+    assert resolve_aliases(original, exists=exists).candidate_sources == original.candidate_sources
+
+
 # ---- what the consumer posts ------------------------------------------------
 
 

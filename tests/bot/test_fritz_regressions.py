@@ -1540,6 +1540,320 @@ def test_with_no_event_source_anywhere_the_counterparts_rows_wait() -> None:
     assert poster.plans == []
 
 
+def _stored_at(**placed: tuple[float, float, float]) -> Any:
+    """SkyPortal's record of each source, as GET /sources/{id} returns it."""
+    records = {
+        obj_id: {"ra": ra, "dec": dec, "ra_err": err, "dec_err": err}
+        for obj_id, (ra, dec, err) in placed.items()
+    }
+    return records.get
+
+
+GRB260310A_VLA = _rec(
+    44045,
+    "GRB 260310A",
+    "GRB 260310A / AT 2026fgk: radio detection with the VLA",
+    "At 10:22:44 UT on 2026 March 14 (T_mid = 4.26 days\npost-burst) the Karl G. Jansky VLA "
+    "observed the field of\nGRB 260310A / AT 2026fgk (Fermi GBM team, GCN 43951,\n43975) in "
+    "three\nbands, with central frequencies of 6, 10 and 15 GHz.\n\n"
+    "From a preliminary analysis, an unresolved radio source\n(Rhodes et al., GCN 44005) is "
+    "clearly detected at all\nfrequencies at a position:\n\n"
+    "RA: 14:37:16.1424 +- 0.001\nDec: +71:50:30.328 +- 0.01\n\n"
+    "consistent with the X-ray and\noptical (Martin-Carrillo et al.,\nGCN 43979) position of "
+    "the transient.",
+)
+
+
+def _grb260310a_vla_post(stored: Any) -> list[tuple[str, str, dict[str, Any]]]:
+    poster = _Recorder()
+    records = {44045: GRB260310A_VLA, **GRB260310A}
+    process_circular(
+        GRB260310A_VLA,
+        extractor=_StatedError(),
+        poster=poster,
+        fetch=records.get,
+        group_ids=[1],
+        default_instrument_id=4,
+        stored=stored,
+    )
+    return [(r["method"], r["path"], r["payload"]) for p in poster.plans for r in p]
+
+
+def test_after_a_restart_a_counterpart_on_the_events_source_is_not_created_beside_it() -> None:
+    """K12: GCN 44045's gather places AT2026fgk but only the GBM box for the burst.
+    After a restart, with no memory of the earlier fold, AT2026fgk became a second
+    source 1.65 arcsec from GRB260310A; SkyPortal's record of GRB260310A shows it
+    is the same transient."""
+    assert _source_ids(_grb260310a_vla_post(_stored_at())) == ["AT2026fgk"]
+    plan = _grb260310a_vla_post(_stored_at(GRB260310A=(219.3158, 71.8417, 10 / 3600)))
+    assert _source_ids(plan) == []
+    assert _photometry_ids(plan) == {"GRB260310A"}
+
+
+def test_a_counterpart_skyportal_holds_a_source_for_is_still_written_to_it() -> None:
+    held = (219.3158, 71.8417, 10 / 3600)
+    plan = _grb260310a_vla_post(_stored_at(GRB260310A=held, AT2026fgk=held))
+    assert _source_ids(plan) == ["AT2026fgk"]
+    assert _photometry_ids(plan) == {"AT2026fgk"}
+
+
+# ---- one transient, two sources ---------------------------------------------
+
+GRB251022A = {
+    42386: _rec(
+        42386,
+        "GRB 251022A",
+        "GRB 251022A: GOTO optical counterpart detection",
+        "We report on observations with the Gravitational-wave Optical Transient Observer (GOTO) "
+        "in response to GRB 251022A (Fermi GBM team, GCN 42380; Di Lalla et al. GCN 42384). "
+        "Targeted observations were performed beginning at 2025-10-23 00:58:21 UT, (+2.4h post "
+        "trigger).\n\n"
+        "We detect a new optical source, GOTO25iym, with coordinates:\n"
+        "RA,DEC (J2000) = 65.497023, -18.9195 | 04:21:59.29, -18:55:10.19\n\n"
+        "The source was initially detected with AB magnitude L = 18.21 ± 0.03 mag (+2.4h), "
+        "before fading to L = 18.82 ± 0.06 mag (+4.67h).\n\n"
+        "Despite the mild inconsistency with the Fermi/LAT position, the power-law decay seen "
+        "across three epochs strongly suggest that GOTO25iym is the afterglow of GRB 251022A.",
+    ),
+    42417: _rec(
+        42417,
+        "GRB 251022A",
+        "GRB 251022A: Swift-XRT detection of GOTO25iym",
+        "Swift-XRT has performed follow-up observations of the\nFermi/LAT-detected burst GRB "
+        "251022A in a series of observations tiled\non the sky.\n\n"
+        "Source 4 is 2.6 arcsec from the reported optical transient GOTO25iym\n(O'Neill et al., "
+        "GCN Circ. 42386) and thus is likely the counterpart to\nthat transient and the GRB "
+        "afterglow, though we cannot at present\nconfirm fading in X-rays. The details of this "
+        "source are:\n\n"
+        "Source 4:\n  RA (J2000.0):  65.4968  =  04h 21m 59.23s\n"
+        "  Dec (J2000.0): -18.9188  =  -18d 55' 07.8\"\n"
+        "  Error: 4.8 arcsec (radius, 90% conf.)\n"
+        "  Count-rate: 0.0110 [+0.0026, -0.0025] ct s^-1\n"
+        "  Flux: (2.96 [+0.71, -0.67])e-13 erg cm^-2 s^-1 (observed, 0.3-10 keV)",
+    ),
+}
+
+
+def test_an_xrt_source_near_the_afterglow_is_not_a_second_source() -> None:
+    """GCN 42417 gave GOTO25iym the coordinates of XRT Source 4 (4.8 arcsec), 2.6
+    arcsec from where GCN 42386 had placed GRB 251022A on GOTO25iym itself: one
+    transient, two sources."""
+    actions = aggregate_event(
+        [GRB251022A[42417], GRB251022A[42386]], RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source is not None and actions.source.id == "GRB251022A"
+    assert (actions.source.ra, actions.source.dec) == (65.497023, -18.9195)
+    assert actions.candidate_sources == ()
+    assert "GOTO25iym" in actions.source_aliases
+
+
+def test_an_x_ray_source_block_is_the_bursts_position_not_the_candidates() -> None:
+    actions = aggregate_event([GRB251022A[42417]], RegexExtractor(), default_instrument_id=4)
+    assert actions.source is not None and actions.source.id == "GRB251022A"
+    assert (actions.source.ra, actions.source.dec) == (65.4968, -18.9188)
+    assert actions.candidate_sources == ()
+
+
+EP251023A = {
+    42387: _rec(
+        42387,
+        None,
+        "EP/WXT 01709247295: GOTO optical afterglow candidate.",
+        "We report on optical observations with the Gravitational-wave Optical Transient "
+        "Observer (GOTO) in response to Einstein Probe alert 01709247295.\n"
+        "Serendipitous imaging covered the position at 2025-10-23 05:25:22 (+2.9h post "
+        "trigger).\n\n"
+        "A new optical source, GOTO25ixt, is identified within the WXT 90% localisation region "
+        "with coordinates:\n\n"
+        "RA,DEC (J2000) =127.134217, 20.86431 | 08:28:32.21, +20:51:51.51\n\n"
+        "The source was initially detected with magnitude L = 18.57 ± 0.06 AB mag (+2.9h).",
+    ),
+    42388: _rec(
+        42388,
+        "EP251023a",
+        "EP251023a: Einstein Probe detection of an X-ray transient",
+        "We report on the detection of an X-ray transient by the Wide-field X-ray Telescope "
+        "(WXT) on board the Einstein Probe (EP) mission, designated EP251023a. The transient "
+        "triggered EP-WXT (ID: 01709247295) at 2025-10-23T02:31:09 (UTC).\n\n"
+        "We performed a Target-of-Opportunity observation with the Follow-up X-ray Telescope on "
+        "board EP. An uncatalogued X-ray source was detected within the WXT error circle at R.A. "
+        "= 127.1368 deg, Dec. = 20.8634 deg (J2000), with a positional uncertainty of 20 arcsec "
+        "in radius (90% confidence level, including both statistical and systematic "
+        "uncertainties). The source is spatially consistent with the counterpart reported in "
+        "optical bands (Wortley et al. GCN 42387).",
+    ),
+    42398: _rec(
+        42398,
+        "EP251023a",
+        "EP251023a: Keck/LRIS spectroscopic redshift z=2.232",
+        "We observed the optical afterglow (Wortley et al., GCN 42387) of the X-ray transient "
+        "EP251023a (Wu et al., GCN 42388) using the Low-Resolution Imaging Spectrometer on the "
+        "Keck-I telescope at a mean time of 13:26UT on 2025 October 23.\n\n"
+        "The highest redshift absorber has many absorption lines present at a common redshift "
+        "of z=2.232+/-0.001.",
+    ),
+}
+
+
+def test_the_afterglow_a_circular_cites_places_the_event() -> None:
+    """GCN 42398's 'optical afterglow (Wortley et al., GCN 42387)' is GOTO25ixt, 9.3
+    arcsec from the 20-arcsec EP-FXT position; GCN 42387 names no trigger and was left
+    out, so EP251023a took the X-ray position beside its own afterglow."""
+    actions = aggregate_event(
+        [EP251023A[42398], EP251023A[42387], EP251023A[42388]],
+        RegexExtractor(),
+        default_instrument_id=4,
+    )
+    assert not any("left out" in c for c in actions.comments)
+    assert actions.source is not None and actions.source.id == "EP251023a"
+    assert (actions.source.ra, actions.source.dec) == (127.134217, 20.86431)
+    assert actions.candidate_sources == ()
+    assert "GOTO25ixt" in actions.source_aliases
+    assert actions.redshift is not None and actions.redshift[0] == 2.232
+
+
+def test_the_cited_afterglow_and_its_event_stay_one_source_in_the_stream() -> None:
+    """GCN 42387 posts GOTO25ixt before anything names EP251023a; the event then
+    goes on under the id its transient was first posted as."""
+    poster = _Recorder()
+    run(
+        iter([EP251023A[42387], EP251023A[42398]]),
+        extractor=RegexExtractor(),
+        poster=poster,
+        fetch=EP251023A.get,
+        group_ids=[1],
+        default_instrument_id=4,
+    )
+    plan = [(r["method"], r["path"], r["payload"]) for p in poster.plans for r in p]
+    assert set(_source_ids(plan)) == {"GOTO25ixt"}
+    assert ("PATCH", "/sources/GOTO25ixt") in {(m, path) for m, path, _ in plan}
+
+
+EP260518A = _rec(
+    44690,
+    "EP260518a",
+    "EP260518a: Einstein Probe detection of an sub-threshold X-ray transient with counterpart "
+    "AT 2026ndp",
+    "We report the detection of a sub-threshold X-ray transient, EP260518a, associated with "
+    "the optical transient AT 2026ndp.\n\n"
+    "EP260518a was detected by the Wide-field X-ray Telescope (WXT) aboard the Einstein Probe "
+    "(EP) mission at R.A. = 299.034 deg, Dec. = -48.618 deg (J2000), with an uncertainty "
+    "radius of 3 arcmin, at 2026-05-18 13:44:21 UTC.\n"
+    "A candidate optical counterpart, AT 2026ndp, was identified through real-time "
+    "cross-matching. The transient was discovered by ATLAS at 2026-05-19 07:44:02.400 UTC, "
+    "approximately 17 hours after the WXT detection, with a c-band magnitude of 18.73 +/- "
+    "0.10.\n\n"
+    "Follow-up observations were performed with the Follow-up X-ray Telescope (FXT) aboard "
+    "EP, starting at 2026-05-21 08:23:08 UTC. An uncatalogued X-ray source was detected "
+    "within the WXT error region at R.A. = 299.0407 deg, Dec. = -48.6362 deg (J2000), with "
+    "an uncertainty of 10 arcsec. The FXT position is offset by 4.7 arcsec from the optical "
+    "counterpart.",
+)
+
+
+def test_the_x_ray_transients_fxt_position_is_its_own_not_its_counterparts() -> None:
+    """GCN 44690 gave its EP-FXT position to AT 2026ndp, whose circular it was about
+    by its subject, and EP260518a got no source."""
+    actions = aggregate_event([EP260518A], RegexExtractor(), default_instrument_id=4)
+    assert actions.source is not None and actions.source.id == "EP260518a"
+    assert (actions.source.ra, actions.source.dec) == (299.0407, -48.6362)
+    assert actions.source.position_error == pytest.approx(10 / 3600)
+    assert actions.candidate_sources == ()
+    assert {p.obj_id for p in actions.photometry} == {"EP260518a"}
+    assert "AT2026ndp" in actions.source_aliases
+
+
+def test_an_x_ray_source_in_a_neutrinos_field_is_not_the_neutrino() -> None:
+    """GCN 44042's EP-FXT source sits on the quasar AT2026fpm: neither the
+    neutrino's position nor the optical candidate's own."""
+    record = _rec(
+        44042,
+        "IceCube-260315A",
+        "IceCube-260315A/AT2026fpm: EP-FXT follow-up observation",
+        "The Follow-up X-ray Telescope (FXT) on board the Einstein Probe (EP) performed a "
+        "follow-up observation of AT2026fpm (Segura et al., GCN 44023) at UTC "
+        "2026-03-16T23:31:53 (T0+45.21h) (The IceCube Collaboration, GCN 44017). An X-ray "
+        "source was detected at R.A. = 176.1586 deg, DEC = -2.6035 deg (J2000) with an "
+        "uncertainty of 10 arcsec in radius (90% C.L. statistical and systematic) and the flux "
+        "of 1.1×10^(-13) erg/s/cm^2 in 0.5-10 keV band. The X-ray position is consistent with "
+        "the optical transient AT2026fpm, which is spatially consistent with a QSO at z=1.389.",
+    )
+    actions = aggregate_event([record], RegexExtractor(), default_instrument_id=4)
+    assert actions.source is None
+    assert actions.candidate_sources == ()
+
+
+S251112CM = {
+    42677: _rec(
+        42677,
+        "LIGO/Virgo/KAGRA S251112cm",
+        "LIGO/Virgo/KAGRA S251112cm: Candidates from the Zwicky Transient Facility",
+        "We observed the localization region of the LVK sub-solar mass candidate S251112cm (GCN "
+        "42650) with the Palomar 48-inch telescope, equipped with the 47 square degree ZTF "
+        "camera (Bellm et al. 2019, Graham et al. 2019). We started observations in the g- and "
+        "r-band beginning at 2025-11-12 09:21 UTC, approximately 18 hours after merger.\n\n"
+        "We list the 8 candidates found in the table below: \n\n"
+        "| ZTF Name      | RA (deg)   | DEC (deg) | MJD      | Filt | Mag   | MagErr | Redshift"
+        "                | Note                                     |\n"
+        "| ------------- | ---------- | --------- | -------- | ---- | ----- | ------ | ---------"
+        "------------------------------ | ---------------------------------------- |\n"
+        "| ZTF25aceekwp  | 181.804049 | 55.653636 | 60992.44 | g    | 21.23 | 0.20   | photo-z>"
+        "0.24 (LS)                       | FAR |\n"
+        "| ZTF25aceelgz  | 190.811137 | 57.328886 | 60992.47 | g    | 21.15 | 0.13   | spec-z=0"
+        ".476 (SDSS)                     | AGN-like; w1-w2=0.97 |\n",
+    ),
+    42722: _rec(
+        42722,
+        "LIGO/Virgo/KAGRA S251112cm",
+        "LIGO/Virgo/KAGRA S251112cm: WFST follow-up observations and preliminary results",
+        "We also checked the aforementioned candidates reported through TNS and GCN Circulars "
+        "(GCN 42658, GCN 42666, GCN 42677, GCN 42691, GCN 42707). Ten public sources were "
+        "detected in our difference images. Difference photometric results are listed as "
+        "follows:\n"
+        "| AT Name    | MJD       | RA       | Dec      | Filter | Mag        |\n"
+        "|------------|-----------|----------|----------|--------|------------|\n"
+        "| AT2025adjd | 60992.96  | 190.8110 | 56.8036  | r      | 21.31 ± 0.04 |\n"
+        "| AT2025adhu | 60992.83  | 181.8041 | 55.6536  | g      | 21.4 ± 0.1  |\n",
+    ),
+}
+
+
+def _s251112cm_sources(**kwargs: Any) -> tuple[list[str], set[tuple[str, float]]]:
+    """The sources a stream of S251112cm's circulars creates, and the points it posts."""
+    poster = _Recorder()
+    run(
+        iter([S251112CM[cid] for cid in kwargs.pop("ids", (42677, 42722))]),
+        extractor=RegexExtractor(),
+        poster=poster,
+        fetch=S251112CM.get,
+        group_ids=[1],
+        default_instrument_id=4,
+        **kwargs,
+    )
+    plan = [(r["method"], r["path"], r["payload"]) for p in poster.plans for r in p]
+    points = {(p["obj_id"], p["mag"]) for m, path, p in plan if path == "/photometry"}
+    created = [p["id"] for m, path, p in plan if (m, path) == ("POST", "/sources") and "ra" in p]
+    return created, points
+
+
+def test_a_candidate_two_tables_list_under_two_names_is_one_source() -> None:
+    """GCN 42677 lists ZTF25aceekwp; GCN 42722, citing it, lists the same transient
+    as AT 2025adhu 0.17 arcsec away, and a second source was made for it."""
+    sources, points = _s251112cm_sources()
+    assert sources == ["ZTF25aceekwp", "ZTF25aceelgz", "AT2025adjd"]
+    assert ("ZTF25aceekwp", 21.4) in points
+
+
+def test_after_a_restart_the_tns_name_is_written_to_the_survey_names_source() -> None:
+    stored = _stored_at(
+        ZTF25aceekwp=(181.804049, 55.653636, 1 / 3600),
+        ZTF25aceelgz=(190.811137, 57.328886, 1 / 3600),
+    )
+    sources, points = _s251112cm_sources(ids=(42722,), stored=stored)
+    assert "AT2025adhu" not in sources
+    assert ("ZTF25aceekwp", 21.4) in points
+
+
 # ---- GRB 260223A: DDOTI's only detection, posted without a time ------------
 
 GRB260223A_DDOTI = _rec(

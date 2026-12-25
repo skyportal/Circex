@@ -731,7 +731,12 @@ def event(
     import json as _json
 
     from circex.bot import aggregate_event, gather_by_xref, resolve_aliases
-    from circex.bot.aggregate import gate_position_moves, locate_sources, mark_existing_targets
+    from circex.bot.aggregate import (
+        gate_position_moves,
+        held_in,
+        locate_sources,
+        mark_existing_targets,
+    )
     from circex.bot.poster import SkyPortalPoster, render_plan
     from circex.fetch.gcn_poller import fetch_circular
 
@@ -777,6 +782,11 @@ def event(
     gids = [int(g) for g in group_ids.split(",") if g.strip()]
     cache = cache_db if extractor != "regex" else None
 
+    import functools
+
+    # Live, SkyPortal's own record of each source: a candidate found on the
+    # source the event already has is folded into it.
+    stored = functools.cache(_skyportal_stored(url, token)) if live and token and url else None
     actions = aggregate_event(
         records,
         _build_extractor(extractor, cache),
@@ -785,16 +795,14 @@ def event(
         default_instrument_id=default_instrument_id,
         group_ids=gids,
         event_name=event_name or None,
+        held=held_in(stored) if stored is not None else None,
     )
     # Live, write to whichever of the event's ids SkyPortal already has, so one
     # event never becomes two sources. An explicit --event-name is the caller's
     # choice and is left alone. A source SkyPortal already has also takes
     # points and a redshift when no gathered circular gives it a position, and
     # moves only as the consumer would move it (see gate_position_moves).
-    if live and token and url:
-        import functools
-
-        stored = functools.cache(_skyportal_stored(url, token))
+    if stored is not None:
 
         def exists(obj_id: str) -> bool:
             return stored(obj_id) is not None
