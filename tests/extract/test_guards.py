@@ -213,6 +213,64 @@ def test_a_circular_without_an_unrelated_source_keeps_every_magnitude() -> None:
     assert len(apply_text_guards(extraction, body).photometry) == 1
 
 
+# GCN 46087: Xinglong's own clear-band limit beside the limits NOT and SVOM/VT
+# reported, which any extractor may read as rows of this circular.
+GCN_46087 = (
+    "The representative 5-sigma point-source limiting magnitude measured from blank-sky "
+    "apertures on the observed stack is 20.13 mag in the clear band.\n\n"
+    "NOT reported 5-sigma limits of r > 23.9 and z > 21.5 mag (Zhu et al., GCN 45882), and "
+    "SVOM/VT reported 3-sigma limits of VT_B > 23.4 and VT_R > 23.1 mag (Ma et al., GCN 45884)."
+)
+
+
+def test_46087_limits_quoted_from_other_circulars_are_dropped() -> None:
+    extraction = _llm(
+        46087,
+        photometry=[
+            {"filter": "clear", "limiting_mag": 20.13},
+            {"filter": "r", "limiting_mag": 23.9},
+            {"filter": "z", "limiting_mag": 21.5},
+            {"filter": "VT_B", "limiting_mag": 23.4},
+            {"filter": "VT_R", "limiting_mag": 23.1},
+        ],
+    )
+    with capture_logs() as logs:
+        guarded = apply_text_guards(extraction, GCN_46087)
+    assert [(r.filter, r.limiting_mag) for r in guarded.photometry] == [("clear", 20.13)]
+    assert {log["reason"] for log in logs} == {
+        "magnitude stated only as quoted from another circular"
+    }
+
+
+def test_42751_the_archival_host_magnitude_is_dropped() -> None:
+    body = (
+        "In the NOT image, we measure an AB magnitude of r = 20.52+/-0.04. At this location, a "
+        "source can be marginally seen in the deeper Legacy Source images, with an AB magnitude "
+        "of r = 24.18 +/- 0.26."
+    )
+    extraction = _llm(
+        42751, photometry=[{"filter": "r", "mag": 20.52}, {"filter": "r", "mag": 24.18}]
+    )
+    assert [r.mag for r in apply_text_guards(extraction, body).photometry] == [20.52]
+
+
+def test_41061_a_predicted_flux_density_is_dropped() -> None:
+    body = (
+        "Extrapolating the decay, the expected 350 GHz flux density at the time of our JCMT "
+        "observations would be ~4 mJy. We do not detect the source."
+    )
+    extraction = _llm(
+        41061, photometry=[ATCA_95GHZ | {"flux_density": 4.0, "flux_density_unit": "mJy"}]
+    )
+    assert apply_text_guards(extraction, body).photometry == []
+
+
+def test_a_quoted_value_the_circular_also_measures_stays() -> None:
+    body = GCN_46087 + "\nIn our own stack we also reach r > 23.9 at the FXT position."
+    extraction = _llm(46087, photometry=[{"filter": "r", "limiting_mag": 23.9}])
+    assert len(apply_text_guards(extraction, body).photometry) == 1
+
+
 # ---- redshift measure ----
 
 GCN_46404_HOST = (

@@ -278,6 +278,89 @@ def test_reference_star_photometry_excluded() -> None:
     assert sorted(p.mag for p in rows if p.mag is not None) == [20.1]
 
 
+def test_46410_stars_calibrated_against_leave_the_transients_magnitude() -> None:
+    """The reference stars of a calibration carry no magnitude in that sentence."""
+    text = (
+        "Using the Kinder pipeline, with image subtraction performed using archival images "
+        "from the DESI Legacy Imaging Surveys as templates and photometric calibration "
+        "against SkyMapper reference stars, we measure an AB magnitude of r = 20.14 +/- 0.16."
+    )
+    assert [(p.filter, p.mag) for p in parse_single_mags(text)] == [("r", 20.14)]
+
+
+def test_9610_one_named_reference_star_keeps_its_magnitude_out() -> None:
+    text = (
+        "The photometry is based on reference star USNO-B1.0 1144-0210607 (J2000) 14 09 58.32 "
+        "+24 27 35.6), assuming R=16.46."
+    )
+    assert parse_single_mags(text) == []
+
+
+def test_43615_the_i_of_ie_is_not_the_i_band() -> None:
+    """Only the H limit the abbreviation leads up to is a row."""
+    text = (
+        "No new sources are detected inside the EP-FXT error circle in the subtraction, down "
+        "to the limit of the least deep image, i.e. upper limiting AB magnitude of H > 23.3 "
+        "(calibrated using nearby stars from the 2MASS catalog)."
+    )
+    assert [(p.filter, p.limiting_mag) for p in parse_single_mags(text)] == [("H", 23.3)]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # GCN 39639: a colour, not an r-band limit.
+        "AT2025dws is red (g−r>0.4 mag) and is coincident with a faint source.",
+        # GCN 42004.
+        "according to the g- and r-band dropouts with g-r > 0.68 mag and r-i ~ 1.45 mag.",
+    ],
+)
+def test_a_colour_index_is_no_magnitude(text: str) -> None:
+    assert parse_single_mags(text) == []
+
+
+def test_44653_r_subscript_c_is_cousins_r_not_clear() -> None:
+    rows = parse_single_mags(
+        "In single images the detection limit gradually improved from R_C > 17.1 in the "
+        "first frame."
+    )
+    assert [(p.filter, p.limiting_mag, p.bandpass) for p in rows] == [("R", 17.1, "bessellr")]
+
+
+def test_44530_a_spaced_plus_minus_still_gives_the_error() -> None:
+    """Without its error the detection was skipped and the galaxy's values posted instead."""
+    rows = parse_single_mags(
+        "The preliminary unsubtracted magnitudes derived for that source are:\n\n"
+        "r = 21.32 + /- 0.03,\n\nz = 20.23 + /- 0.03.\n"
+    )
+    assert [(p.filter, p.mag, p.mag_error) for p in rows] == [
+        ("r", 21.32, 0.03),
+        ("z", 20.23, 0.03),
+    ]
+
+
+def test_46087_cited_limits_give_way_to_the_circulars_own() -> None:
+    text = (
+        "We obtained three 300-s exposures in the clear C band, for a total exposure time of "
+        "900 s.\n\nThe representative 5-sigma point-source limiting magnitude measured from "
+        "blank-sky apertures on the observed stack is 20.13 mag in the clear band.\n\n"
+        "NOT reported 5-sigma limits of r > 23.9 and z > 21.5 mag (Zhu et al., GCN 45882), and "
+        "SVOM/VT reported 3-sigma limits of VT_B > 23.4 and VT_R > 23.1 mag (Ma et al., GCN "
+        "45884)."
+    )
+    assert [(p.bandpass, p.limiting_mag) for p in parse_single_mags(text)] == [("ps1::open", 20.13)]
+
+
+def test_42751_the_archival_host_magnitude_is_not_the_transients() -> None:
+    text = (
+        "In the NOT image, we measure an AB magnitude of r = 20.52+/-0.04, calibrated against "
+        "the Pan-STARRS catalog and not corrected for Galactic extinction. At this location, "
+        "a source can be marginally seen in the deeper Legacy Source images, with an AB "
+        "magnitude of r = 24.18 +/- 0.26."
+    )
+    assert [p.mag for p in parse_single_mags(text)] == [20.52]
+
+
 # ---- pipe-delimited (markdown) tables ----
 
 

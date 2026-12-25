@@ -48,7 +48,7 @@ from circex.extract.regex.regex_events import (
 )
 from circex.extract.regex.retraction import is_retraction
 from circex.extract.regex.telescope import parse_telescope_with_span
-from circex.extract.regex.xray import parse_xray_with_spans
+from circex.extract.regex.xray import parse_xray_with_spans, resolve_xray_epochs
 from circex.extract.timing import (
     resolve_inline_dates,
     resolve_inline_offsets,
@@ -353,6 +353,10 @@ class RegexExtractor(Extractor):
             timed_per_object=per_object | per_row,
             published=circular.published_at,
         )
+        if resolve_xray_epochs(extraction, body):
+            extraction.extraction_meta.notes.append(
+                "X-ray rows timed from the exposure stated before each"
+            )
         resolve_inline_offsets(extraction, circular.body, circular.trigger_time)
         resolve_relative_epochs(extraction, circular.trigger_time)
         resolve_stated_window(extraction, circular.body)

@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Final
 
+from circex.extract.regex.attribution import foreign_value_spans
 from circex.extract.regex.context import unrelated_spans
 from circex.extract.timing import (
     epoch_from_absolute,
@@ -83,7 +84,7 @@ _FILTER_TOKEN = (
     r"|" + "|".join(_SVOM_VT) + r""
     r"|" + "|".join(_UVOT) + r""
     r"|" + "|".join(_UNFILTERED) + r""
-    r"|[UBVRI]c|[ugriz][p" + _PRIMES + r"]|[UBVRIJHKYLgrizyuCWocwq]s?)"
+    r"|[UBVRI]c|[UBVRI]_[cC]|[ugriz][p" + _PRIMES + r"]|[UBVRIJHKYLgrizyuCWocwq]s?)"
 )
 
 # "5-sigma upper limit: J = 19.07" states a limit in the syntax of a detection.
@@ -125,17 +126,22 @@ _BAND_PROSE_RE = re.compile(
     (?:of|is|was|=|:)\s*
     (?:about\s+|approximately\s+|around\s+|~\s*)*
     (?P<mag>\d{{1,2}}\.\d{{1,3}})
-    (?:\s*(?:±|\+/[-−]|\+[-−])\s*(?P<err>\d+\.\d+))?
+    (?:\s*(?:±|\+\s*/\s*[-−]|\+[-−])\s*(?P<err>\d+\.\d+))?
     """,
     re.VERBOSE | re.IGNORECASE,
 )
 
 # "with a limiting mag of ~20.5": the anchor names the unit itself, so unlike
 # _BARE_LIMIT_RE there is no trailing "mag" to demand -- an X-ray limit in
-# counts/s is never introduced as a limiting magnitude.
+# counts/s is never introduced as a limiting magnitude. How the limit was
+# measured may come between: "The representative 5-sigma point-source limiting
+# magnitude measured from blank-sky apertures on the observed stack is 20.13
+# mag in the clear band" (GCN 46087).
 _LIMITING_MAG_RE = re.compile(
     r"(?:(?P<sigma>\d+(?:\.\d+)?)\s*[-–\s]?\s*sigma\s+)?"
     r"limiting\s+mag(?:nitude)?s?\b"
+    r"(?:\s+(?:measured|derived|estimated|determined|obtained|reached)\s+(?:from|in|on|with|using)"
+    r"\b[^.;:,=<>()\d]{0,80}?(?=\s(?:is|was)\b))?"
     r"\s*(?:of|is|was|are|were|[:=~])\s*"
     r"(?:a\s+|about\s+|approximately\s+|around\s+|~\s*)*"
     r"(?P<limit>\d{1,2}\.\d{1,3})"
@@ -157,7 +163,8 @@ _DETECTION_RE = re.compile(
     (?P<filter>{_FILTER_TOKEN})            # filter
     \s*[=~]\s*
     (?P<mag>\d{{1,2}}\.\d{{1,3}})              # magnitude
-    (?:\s*(?:±|\+/[-−]|\+[-−]|[+\-])\s*(?P<err>\d+\.\d+))?  # error: ±, +/-, +-
+    # error: ±, +/-, +-, or "+ /-" as GCN 44530 spaces it
+    (?:\s*(?:±|\+\s*/\s*[-−]|\+[-−]|[+\-])\s*(?P<err>\d+\.\d+))?
     """,
     re.VERBOSE,
 )
@@ -206,7 +213,7 @@ _SPACED_DETECTION_RE = re.compile(
     (?P<filter>{_FILTER_TOKEN})
     \s+
     (?P<mag>\d{{1,2}}\.\d{{1,3}})
-    \s*(?:±|\+/-|\+/−)\s*
+    \s*(?:±|\+\s*/\s*[-−])\s*
     (?P<err>\d+\.\d+)
     """,
     re.VERBOSE,
@@ -219,6 +226,9 @@ def normalize_filter(token: str) -> str:
     if _HST_TOKEN_RE.fullmatch(token):
         return token.upper()
     if len(token) == 2 and token[0] in "UBVRI" and token[1] == "c":
+        return token[0]
+    # "R_C > 17.1" (GCN 44653) is Cousins R too, not R beside a clear "C".
+    if len(token) == 3 and token[0] in "UBVRI" and token[1] == "_" and token[2] in "cC":
         return token[0]
     if len(token) == 2 and token[0] in "ugriz" and token[1] in "p" + _PRIMES:
         return token[0]
@@ -441,6 +451,10 @@ def _plausible_mag(filter_name: str, mag: float) -> bool:
 _CONTAMINANT_RE = re.compile(
     r"red\s+galaxy|host\s+galaxy|nearby\s+galaxy|underlying\s+galaxy"
     r"|background\s+galaxy|foreground\s+galaxy"
+    # "the flux density of the galaxy core is ~4.4 mJy" (GCN 7193); "an
+    # unrelated source 12" Northwest of the afterglow position with flux
+    # density of ~0.19 mJy" (GCN 21356).
+    r"|galaxy\s+(?:core|nucleus)|\bunrelated\s+(?:[\w-]+\s+)?(?:source|object|star|galaxy)"
     r"|reference\s+star|comparison\s+star|calibration\s+star|field\s+star|nearby\s+star",
     re.IGNORECASE,
 )
@@ -469,6 +483,18 @@ def _url_ranges(text: str) -> list[tuple[int, int]]:
     return [(m.start(), m.end()) for m in _URL_RE.finditer(text)]
 
 
+# The stars a circular calibrates against carry no magnitude of their own in
+# its sentence: "photometric calibration against SkyMapper reference stars, we
+# measure an AB magnitude of r = 20.14" (GCN 46410) is the transient's. One
+# named star does: "the reference star USNO-B1.0 1144-0210607 ..., assuming
+# R=16.46" (GCN 9610).
+_CALIBRATES_WITH_RE: Final = re.compile(
+    r"(?:calibrat\w*|relative|against|using|based\s+on|with\s+respect)\s+(?:to\s+)?"
+    r"(?:(?:the|a|an|nearby|several|\d+)\s+)*(?:[\w-]+\s+){0,2}\Z",
+    re.IGNORECASE,
+)
+
+
 def _contaminant_ranges(text: str) -> list[tuple[int, int]]:
     """Char ranges of clauses about non-transient objects (galaxy / reference star).
 
@@ -479,6 +505,9 @@ def _contaminant_ranges(text: str) -> list[tuple[int, int]]:
     """
     ranges: list[tuple[int, int]] = []
     for m in _CONTAMINANT_RE.finditer(text):
+        plural_star = m.group(0).lower().endswith("star") and text[m.end() : m.end() + 1] == "s"
+        if plural_star and _CALIBRATES_WITH_RE.search(text, max(0, m.start() - 60), m.start()):
+            continue
         end_match = re.search(r"\.(?:\s|$)", text[m.start() :])
         end = m.start() + end_match.end() if end_match else len(text)
         ranges.append((m.start(), end))
@@ -513,6 +542,30 @@ def _context_filter(text: str, pos: int, window: int = 400) -> str | None:
     return None
 
 
+# "i.e. upper limiting AB magnitude of H > 23.3" (GCN 43615): the "i" of an
+# abbreviation is no filter, though nothing but a full stop follows it.
+_ABBREVIATION_AFTER_RE: Final = re.compile(r"\.[A-Za-z]\.")
+_ABBREVIATION_BEFORE_RE: Final = re.compile(r"(?<![A-Za-z])[A-Za-z]\.\Z")
+# "g-r > 0.4 mag", "(r-i=0.76)": a colour index pairs two bands, and its value
+# is a difference of magnitudes, not one.
+_COLOUR_BEFORE_RE: Final = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{1,2}\s?[-\u2212\u2013]\s?\Z")
+_COLOUR_AFTER_RE: Final = re.compile(r"\s?[-\u2212\u2013]\s?[A-Za-z]{1,2}(?![A-Za-z])")
+
+
+def _not_a_band(text: str, match: re.Match[str]) -> bool:
+    """Whether the filter token of `match` is a letter of an abbreviation or colour."""
+    start, end = match.start("filter"), match.end("filter")
+    before = text[max(0, start - 6) : start]
+    if _ABBREVIATION_AFTER_RE.match(text, end) or _ABBREVIATION_BEFORE_RE.search(before):
+        return True
+    return bool(_COLOUR_BEFORE_RE.search(before) or _COLOUR_AFTER_RE.match(text, end))
+
+
+def _foreign_ranges(text: str) -> list[tuple[int, int]]:
+    """Where the values the circular quotes, finds in archives or predicts are written."""
+    return [(start, end) for start, end, _ in foreign_value_spans(text)]
+
+
 def parse_single_mags(text: str) -> list[PhotometryExt]:
     """Extract single-row magnitude mentions ('r = 18.42 ± 0.05', 'R > 22.5')."""
     return [p for p, _ in parse_single_mags_with_spans(text)]
@@ -524,6 +577,9 @@ def parse_single_mags_with_spans(text: str) -> list[tuple[PhotometryExt, Span]]:
     consumed: list[tuple[int, int]] = []  # char ranges already claimed
     # non-transient (galaxy / ref-star) clauses, and error-box radii
     excluded = _contaminant_ranges(text) + _errorbox_ranges(text) + _url_ranges(text)
+    # Values another circular, an archive or a prediction supplied: the match
+    # starts at its filter, but the value is what the range covers.
+    foreign = _foreign_ranges(text)
 
     for match in _DETECTION_RE.finditer(text):
         raw = match.group("filter")
@@ -532,7 +588,9 @@ def parse_single_mags_with_spans(text: str) -> list[tuple[PhotometryExt, Span]]:
         filter_name = raw if raw in _KNOWN_FILTERS else normalize_filter(raw)
         if filter_name not in _KNOWN_FILTERS:
             continue
-        if _in_ranges(match.start(), excluded):
+        if _in_ranges(match.start(), excluded) or _in_ranges(match.start("mag"), foreign):
+            continue
+        if _not_a_band(text, match):
             continue
         mag = float(match.group("mag"))
         if not _plausible_mag(filter_name, mag):
@@ -564,7 +622,9 @@ def parse_single_mags_with_spans(text: str) -> list[tuple[PhotometryExt, Span]]:
     for match in _SPACED_DETECTION_RE.finditer(text):
         if any(s < match.end() and match.start() < e for s, e in consumed):
             continue
-        if _in_ranges(match.start(), excluded):
+        if _in_ranges(match.start(), excluded) or _in_ranges(match.start("mag"), foreign):
+            continue
+        if _not_a_band(text, match):
             continue
         base = normalize_filter(match.group("filter"))
         if base not in _KNOWN_FILTERS:
@@ -589,7 +649,9 @@ def parse_single_mags_with_spans(text: str) -> list[tuple[PhotometryExt, Span]]:
     for match in _BAND_PROSE_RE.finditer(text):
         if any(s < match.end() and match.start() < e for s, e in consumed):
             continue
-        if _in_ranges(match.start(), excluded):
+        if _in_ranges(match.start(), excluded) or _in_ranges(match.start("mag"), foreign):
+            continue
+        if _not_a_band(text, match):
             continue
         raw = match.group("filter")
         filter_name = raw if raw in _KNOWN_FILTERS else normalize_filter(raw)
@@ -632,9 +694,14 @@ def parse_single_mags_with_spans(text: str) -> list[tuple[PhotometryExt, Span]]:
         filter_name = raw if raw in _KNOWN_FILTERS else normalize_filter(raw)
         if filter_name not in _KNOWN_FILTERS:
             continue
-        if _in_ranges(match.start(), excluded):
+        if _in_ranges(match.start(), excluded) or _in_ranges(match.start("limit"), foreign):
+            continue
+        if _not_a_band(text, match):
             continue
         limit = float(match.group("limit"))
+        # "g-r>0.4 mag" (GCN 39639) bounds a colour; no magnitude limit is that bright.
+        if not _plausible_mag(filter_name, limit):
+            continue
         sigma = float(match.group("sigma")) if match.group("sigma") else None
         rows.append(
             (
@@ -653,6 +720,8 @@ def parse_single_mags_with_spans(text: str) -> list[tuple[PhotometryExt, Span]]:
     claimed = [(span.start, span.end) for _, span in rows]
     for match in _LIMITING_MAG_RE.finditer(text):
         if _in_ranges(match.start(), excluded) or _in_ranges(match.start(), claimed):
+            continue
+        if _in_ranges(match.start("limit"), foreign):
             continue
         filter_name = _context_filter(text, match.start())
         if filter_name is None:
@@ -679,6 +748,8 @@ def parse_single_mags_with_spans(text: str) -> list[tuple[PhotometryExt, Span]]:
     for match in _BARE_LIMIT_RE.finditer(text):
         if _in_ranges(match.start(), excluded) or _in_ranges(match.start(), claimed):
             continue
+        if _in_ranges(match.start("limit"), foreign):
+            continue
         filter_name = _context_filter(text, match.start())
         if filter_name is None:
             continue
@@ -702,6 +773,12 @@ def parse_single_mags_with_spans(text: str) -> list[tuple[PhotometryExt, Span]]:
 
     for match in _SPACED_UPPER_LIMIT_RE.finditer(text):
         if _in_ranges(match.start(), excluded) or _in_ranges(match.start(), claimed):
+            continue
+        # A limit another pattern has already read keeps the filter written
+        # beside it, not one picked up further back.
+        if _in_ranges(match.start("limit"), claimed) or _in_ranges(match.start("limit"), foreign):
+            continue
+        if _not_a_band(text, match):
             continue
         raw = match.group("filter")
         filter_name = raw if raw in _KNOWN_FILTERS else normalize_filter(raw)

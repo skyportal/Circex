@@ -14,6 +14,12 @@ and the redshift the text cannot support, takes the redshift the subject line
 announces, and names the measure of a redshift from the words around it. It is
 pure and idempotent, so it is safe to run on any extraction, however many
 times.
+
+A value the circular writes but did not measure is no row of its own either: the
+limits GCN 46087 quotes from NOT and SVOM/VT "(Zhu et al., GCN 45882)", the
+Legacy Survey magnitude of the archival source under GCN 42751's candidate,
+or the flux density GCN 41061 says "would be ~4 mJy" (see
+`circex.extract.regex.attribution`).
 """
 
 from __future__ import annotations
@@ -23,6 +29,12 @@ from typing import Final
 
 import structlog
 
+from circex.extract.regex.attribution import (
+    ForeignKind,
+    ForeignSpan,
+    foreign_kind_at,
+    foreign_value_spans,
+)
 from circex.extract.regex.context import in_spans, unrelated_spans
 from circex.extract.regex.redshift import (
     disclaimed_at,
@@ -109,7 +121,31 @@ def _stated_as_photon_or_energy_flux(body: str, end: int) -> bool:
     return jansky is None or photon.start() < jansky.start()
 
 
-def _radio_drop_reason(row: PhotometryExt, body: str) -> str | None:
+_FOREIGN_REASONS: Final[dict[ForeignKind, str]] = {
+    "quoted": "quoted from another circular",
+    "archival": "an archival, catalogued or host value",
+    "predicted": "a prediction",
+}
+
+
+def _foreign_reason(
+    noun: str, mentions: list[re.Match[str]], foreign: list[ForeignSpan]
+) -> str | None:
+    """Why a value written only where it is not the circular's measurement is dropped.
+
+    A value the body never writes may have been converted; the text cannot
+    speak against it, so it stays.
+    """
+    if not mentions:
+        return None
+    kinds = [foreign_kind_at(m.start(), foreign) for m in mentions]
+    if not all(kinds):
+        return None
+    first = next(kind for kind in kinds if kind is not None)
+    return f"{noun} stated only as {_FOREIGN_REASONS[first]}"
+
+
+def _radio_drop_reason(row: PhotometryExt, body: str, foreign: list[ForeignSpan]) -> str | None:
     if not _FLUX_DENSITY_UNIT_RE.search(body):
         return "radio row from a circular that states no flux density"
     value = row.flux_density if row.flux_density is not None else row.limiting_flux_density
@@ -118,30 +154,39 @@ def _radio_drop_reason(row: PhotometryExt, body: str) -> str | None:
     mentions = _mentions(body, value)
     if mentions and all(_stated_as_photon_or_energy_flux(body, m.end()) for m in mentions):
         return "radio value stated only as a photon or energy flux"
-    return None
+    return _foreign_reason("radio value", mentions, foreign)
 
 
 def _optical_drop_reason(
-    row: PhotometryExt, body: str, unrelated: list[tuple[int, int]]
+    row: PhotometryExt,
+    body: str,
+    unrelated: list[tuple[int, int]],
+    foreign: list[ForeignSpan],
 ) -> str | None:
-    if not unrelated:
-        return None
     value = row.mag if row.mag is not None else row.limiting_mag
     if value is None:
         return None
-    # A value the body never writes may have been converted; the text cannot
-    # speak against it, so it stays.
     mentions = _mentions(body, value)
-    if mentions and all(in_spans(m.start(), unrelated) for m in mentions):
+    if not mentions:
+        return None
+    if unrelated and all(in_spans(m.start(), unrelated) for m in mentions):
         return "magnitude stated only for a source the circular calls unrelated"
-    return None
+    # A value split between the two, unrelated in one place and quoted in the
+    # other, is the circular's in neither.
+    elsewhere = [m for m in mentions if not in_spans(m.start(), unrelated)]
+    return _foreign_reason("magnitude", elsewhere, foreign)
 
 
-def _drop_reason(row: PhotometryExt, body: str, unrelated: list[tuple[int, int]]) -> str | None:
-    if _is_radio(row) and (reason := _radio_drop_reason(row, body)) is not None:
+def _drop_reason(
+    row: PhotometryExt,
+    body: str,
+    unrelated: list[tuple[int, int]],
+    foreign: list[ForeignSpan],
+) -> str | None:
+    if _is_radio(row) and (reason := _radio_drop_reason(row, body, foreign)) is not None:
         return reason
     if _is_optical(row):
-        return _optical_drop_reason(row, body, unrelated)
+        return _optical_drop_reason(row, body, unrelated, foreign)
     return None
 
 
@@ -203,6 +248,8 @@ def apply_text_guards(
     Drops a radio row from a circular with no flux-density unit, or whose value
     the circular writes only as a photon or energy flux; drops a magnitude the
     circular writes only inside a passage about a source it calls unrelated;
+    drops a magnitude or flux density it writes only as another circular's, an
+    archival or catalogued object's, or a prediction;
     takes the redshift the subject announces, where the body states it, over
     any other; drops a redshift the circular states only for a field galaxy,
     an object it doubts or an association it rules out; and names a redshift's
@@ -211,10 +258,11 @@ def apply_text_guards(
     """
     out = extraction.model_copy(deep=True)
     unrelated = unrelated_spans(body)
+    foreign = foreign_value_spans(body)
 
     kept: list[int] = []
     for index, row in enumerate(out.photometry):
-        reason = _drop_reason(row, body, unrelated)
+        reason = _drop_reason(row, body, unrelated, foreign)
         if reason is None:
             kept.append(index)
             continue

@@ -301,8 +301,13 @@ _MJD_MENTION_RE = re.compile(r"\bMJD\s*[=:~]?\s*(?P<mjd>\d{5}\.\d+)", re.IGNOREC
 
 # Gamma-ray, X-ray, neutrino and gravitational-wave facilities: what a circular
 # means by "detected by" when the detection is the trigger rather than an exposure.
+# "Wide-field X-ray Telescope" is WXT spelled out: "detected by the Wide-field
+# X-ray Telescope (WXT) onboard the Einstein Probe (EP) mission at
+# 2026-10-15T13:15:36 UTC" (GCN 45969) dates the trigger, and the EP-FXT
+# fluxes that circular reports began 15 hours later.
 _TRIGGER_FACILITY = (
-    r"(?:Swift|BAT|Fermi|GBM|LAT|SVOM|ECLAIRs|GRM|EP|Einstein\s+Probe|WXT|INTEGRAL|IBIS"
+    r"(?:Swift|BAT|Fermi|GBM|LAT|SVOM|ECLAIRs|GRM|EP|Einstein\s+Probe|WXT"
+    r"|Wide[-\s]field\s+X-?ray\s+Telescope|INTEGRAL|IBIS"
     r"|Konus(?:-Wind)?|MAXI|AGILE|GECAM|Insight-HXMT|HXMT|IPN|CALET|AstroSat|CZTI|IceCube"
     r"|LIGO|Virgo|KAGRA|LVK)"
 )

@@ -294,7 +294,7 @@ def test_a_multi_candidate_report_lends_nothing_to_the_event() -> None:
         "We find two transients.\n\n"
         "AT2026aaa (RA,Dec = 10.0, -5.0) was detected at L=19.5.\n\n"
         "AT2026bbb (RA,Dec = 12.0, -6.0) was detected at L=19.8.\n\n"
-        "A host galaxy has B=18.0."
+        "A third source has B=18.0."
     )
     first, second, third = body.index("L=19.5"), body.index("L=19.8"), body.index("B=18.0")
     stub = _Stub(

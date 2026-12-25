@@ -650,6 +650,14 @@ def test_the_search_moves_past_the_trigger_to_the_exposure() -> None:
             "2026-01-01 21:05 UT.",
             "2026-01-01T21:05:00Z",
         ),
+        # GCN 45969: WXT spelled out is the trigger, and the FXT time the exposure.
+        (
+            "The X-ray transient EP261015a was detected by the Wide-field X-ray Telescope (WXT) "
+            "onboard the Einstein Probe (EP) mission at 2026-10-15T13:15:36 UTC (Li et al., GCN "
+            "45956). Follow-up observations with the Follow-up X-ray Telescope (FXT) onboard EP "
+            "began at 2026-10-16T04:31:12 UTC, approximately 15.26 hours after the WXT trigger.",
+            "2026-10-16T04:31:12Z",
+        ),
     ],
 )
 def test_trigger_times_are_stepped_over(text: str, expected: str) -> None:
@@ -1757,7 +1765,8 @@ def test_the_circulars_time_is_not_given_to_a_row_whose_sibling_states_it() -> N
     )
     got = _times(body, "EP250821a")
     assert got[20.9] == "2025-08-22T03:41:00Z"
-    assert got[21.79] is None
+    # The host's archival magnitude is no row at all now, let alone a timed one.
+    assert got.get(21.79) is None
 
 
 def test_a_negative_offset_written_beside_a_pre_trigger_time_implies_t0() -> None:
