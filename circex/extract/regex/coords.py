@@ -29,8 +29,12 @@ from circex.schema import Span
 # it the match stops after the degrees and the value is silently truncated.
 _BAD = "\ufffd"
 _DEG = rf"[d°:{_BAD}]+"
-_MIN = rf"[m':{_BAD}]+"
-_SEC = rf"[s\"{_BAD}]*"
+# Arcminutes and arcseconds also come as primes or curly quotes: "Dec(J2000) =
+# -22° 26′ 41.8″" (Swift-XRT, GCN 39437), "Dec. = +32° 28’ 20”" (SVOM, GCN
+# 41131). Without them the match stops after the degrees, and the source lands
+# up to a degree off.
+_MIN = rf"[m':′’ʹ{_BAD}]+"
+_SEC = rf"[s\"″”ʺ{_BAD}]*"
 
 # Sexagesimal written with spaces and no unit letters: "RA (J2000) = 11 09 29.61".
 # It must precede the bare-degree fallback, which would otherwise match the hours
@@ -118,11 +122,14 @@ def _parse_one_ra(token: str) -> str:
     return token  # decimal degrees
 
 
+_PRIMES = str.maketrans({"′": "'", "’": "'", "ʹ": "'", "″": '"', "”": '"', "ʺ": '"'})
+
+
 def _parse_one_dec(token: str) -> str:
     spaced = _SPACED_RE.match(token.strip())
     if spaced is not None:
         return "{}d{}m{}s".format(*spaced.groups())
-    token = _restore_units(token.replace(" ", ""), "dms")
+    token = _restore_units(token.replace(" ", "").translate(_PRIMES), "dms")
     # Replace ASCII colons with explicit DMS letters if it's sexagesimal; SkyCoord
     # accepts colons only with explicit unit hints.
     return token
