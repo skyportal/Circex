@@ -307,6 +307,12 @@ class SkyPortalActions:
     # these actions create no source for them: a follow-up redshift needs no
     # position, and its source was placed by an earlier circular.
     existing_targets: tuple[str, ...] = ()
+    # Candidates with no position here that the circulars tie to the event as
+    # its counterpart (named with it in a subject, or called its afterglow),
+    # when there is no event source here to fold them into. Their points and
+    # redshift stay under their own ids; the consumer writes them to the
+    # event's source if SkyPortal has it and has no source of theirs.
+    event_counterparts: tuple[str, ...] = ()
     # The extractions these actions were built from. Callers that need fields with
     # no place in the SkyPortal write bundle (event designations, classification)
     # would otherwise have to run the extractor a second time.

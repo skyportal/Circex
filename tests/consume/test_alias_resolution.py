@@ -157,6 +157,50 @@ def test_skyportal_is_asked_only_about_ids_nothing_here_creates() -> None:
     assert asked == []
 
 
+def _counterpart(cid: str) -> SkyPortalActions:
+    """A positionless counterpart the aggregate tied to an event with no source here."""
+    return SkyPortalActions(
+        source=None,
+        photometry=[_point(cid), _point("GRB260310A")],
+        redshift=None,
+        comments=[],
+        skipped_rows=0,
+        source_aliases=("GRB260310A",),
+        candidate_redshifts=((cid, 0.153, None),),
+        event_counterparts=(cid,),
+    )
+
+
+def test_a_counterpart_with_no_source_is_written_to_the_events() -> None:
+    marked = mark_existing_targets(_counterpart("AT2026fgk"), exists={"GRB260310A"}.__contains__)
+    assert [p.obj_id for p in marked.photometry] == ["GRB260310A", "GRB260310A"]
+    assert marked.redshift == (0.153, None)
+    assert marked.candidate_redshifts == ()
+    assert marked.existing_targets == ("GRB260310A",)
+
+
+def test_the_run_posting_the_event_is_enough() -> None:
+    marked = mark_existing_targets(_counterpart("AT2026fgk"), known={"GRB260310A": "GRB260310A"})
+    assert {p.obj_id for p in marked.photometry} == {"GRB260310A"}
+
+
+def test_a_counterpart_with_a_source_of_its_own_is_left_alone() -> None:
+    exists = {"GRB260310A", "AT2026fgk"}.__contains__
+    marked = mark_existing_targets(_counterpart("AT2026fgk"), exists=exists)
+    assert [p.obj_id for p in marked.photometry] == ["AT2026fgk", "GRB260310A"]
+    assert marked.candidate_redshifts == (("AT2026fgk", 0.153, None),)
+    posted_as_itself = {"AT2026fgk": "AT2026fgk", "GRB260310A": "GRB260310A"}
+    marked = mark_existing_targets(_counterpart("AT2026fgk"), known=posted_as_itself)
+    assert [p.obj_id for p in marked.photometry] == ["AT2026fgk", "GRB260310A"]
+
+
+def test_with_no_event_source_a_counterpart_is_not_moved() -> None:
+    original = _counterpart("AT2026fgk")
+    marked = mark_existing_targets(original, exists=lambda obj_id: False)
+    assert marked.photometry == original.photometry
+    assert marked.existing_targets == ()
+
+
 def test_candidates_and_write_targets_are_remembered_as_themselves() -> None:
     known: dict[str, str] = {}
     actions = replace(_candidate("AT2026alij"), existing_targets=("GRB261201A",))

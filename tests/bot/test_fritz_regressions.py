@@ -1011,3 +1011,181 @@ def test_a_trigger_inside_a_gw_sky_map_is_not_the_gw_candidate(order: tuple[int,
         if req["path"] == "/photometry"
     }
     assert 39198 not in circulars
+
+
+# ---- GRB 250818B: rows keyed to the afterglow's survey name ------------------
+
+GRB250818B = {
+    41405: _rec(
+        41405,
+        "GRB 250818B",
+        "GRB 250818B: SVOM detection of a short burst",
+        "At 2025-08-18T03:29:09 UTC (T0), SVOM/ECLAIRs triggered and located the gamma-ray burst "
+        "GRB 250818B (SVOM burst-id sb25081801).\n\n"
+        "The localization of the best alert is R.A., Dec. 46.0666, -3.1784 degrees:\n"
+        "R.A. (J2000) = 3h04m15.99s\nDec. (J2000) = -3d10m42.10s\n"
+        " with a 90% confidence level (C.L.) radius of 7.44 arcmin (including systematic error "
+        "of 2 arcmin added in quadrature).",
+    ),
+    41406: _rec(
+        41406,
+        "GRB 250818B",
+        "GRB 250818B: GOTO optical counterpart candidate",
+        "We report on observations with the Gravitational-wave Optical Transient Observer (GOTO; "
+        "Steeghs et al. 2022, Dyer et al. 2024) in response to SVOM/ECLAIRs GRB 250818B "
+        "(sb25081801, Wang et al. GCN 41405). Targeted observations were performed at 2025-08-18 "
+        "from 04:01:34 UT to 05:09:40 UT (from +0.54 to 1.67 h post-trigger, respectively).\n\n"
+        "We identify GOTO25fzq/AT 2025ukm as a new candidate optical counterpart within the "
+        "SVOM/ECLAIRs 90% localisation region. The source shows a clear decay and is a strong "
+        "candidate optical counterpart to GRB 250818B.\n\n"
+        "Name       | RA(J2000)   | Dec(J2000)   |  T-T0 (h) |  Filter | Mag (AB) \n"
+        "GOTO25fzq  | 03:04:13.52 | -03:07:30.82 |    0.54   |  L      | 18.71 ± 0.14\n"
+        "                                        |    1.67   |  L      | 19.49 ± 0.18\n",
+    ),
+    41426: _rec(
+        41426,
+        "GRB 250818B",
+        "GRB 250818B: NOT optical observations",
+        "We observed the optical counterpart (Kumar et al., GCN 41406; Yao et al., GCN 41409; "
+        "Zheng et al., GCN 41417; Fong et al., GCN 41419) of the short SVOM GRB 250818B (Wang et "
+        "al., GCN 41405) using the Nordic Optical Telescope (NOT) equipped with the ALFOSC "
+        "camera.\n\n"
+        "The optical afterglow is clearly detected in our images. Its coordinates, calibrated "
+        "against the Gaia catalog, are:\n\n"
+        'RA(J2000) = 03:04:13.483\nDec(J2000) = -03:07:30.74\n\nwith an error of 0.1".\n\n'
+        "At a mean epoch 2025 Aug 19.128 UT (23.60 hr after the trigger), we measure r = 21.15 "
+        "+- 0.04 (AB), calibrated against nearby Pan-STARRS objects, and not corrected for "
+        "Galactic extinction.",
+    ),
+}
+
+# The seed: its subject and its first sentence name the afterglow GOTO25fzq,
+# whose only position (GOTO's table) the extractor does not read.
+GRB250818B_SEED = _rec(
+    41431,
+    "GRB 250818B",
+    "GRB 250818B: optical afterglow detection with Lesedi (GOTO25fzq)",
+    "We observed the optical afterglow GOTO25fzq (Kumar et al. GCN 41406) associated with GRB "
+    "250818B (Wang et al., GCN 41405), also reported by Bendtsen et al. (GCN 41426). The "
+    "observations are conducted using the 1-m Lesedi telescope at the South African "
+    "Astronomical Observatory (SAAO), Sutherland, South Africa, between 2025-08-19 00:51:24 UT "
+    "and 2025-08-19 04:05:00 UT (between 21.37 and 24.60 hours post-trigger) in g’, r’, i’, and "
+    "z’ bands.\n\n"
+    "OT was clearly detected in the stacked g’- and r’-band images. Preliminary aperture "
+    "photometry yields the following magnitudes in the g’ and r’ bands:\n\n"
+    "DATE-OBS (Start_time)     T-T0 (hrs)      Filter       Exp (s)          Magnitude (AB)\n"
+    "-------------------------------------------------------------------------------------\n"
+    "2025-08-19 00:51:24 UT      21.37           g’         6x450s           21.39 ± 0.09\n"
+    "2025-08-19 01:36:43 UT      22.13           r’         6x400s           21.58 ± 0.47\n",
+)
+
+
+def test_the_afterglows_rows_go_to_the_event_not_to_a_name_with_no_source() -> None:
+    """GCN 41431's g' and r' points went to GOTO25fzq, which no circular gives a
+    position the extractor reads, so nothing was created for them."""
+    actions = aggregate_event(
+        [GRB250818B_SEED, *GRB250818B.values()], RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source is not None and actions.source.id == "GRB250818B"
+    assert actions.candidate_sources == ()
+    mags = {(p.obj_id, p.altdata["circex_circular_id"], p.mag) for p in actions.photometry}
+    assert {("GRB250818B", 41431, 21.39), ("GRB250818B", 41431, 21.58)} <= mags
+    # GOTO's own discovery point goes with them.
+    assert ("GRB250818B", 41406, 18.71) in mags
+    assert "GOTO25fzq" in actions.source_aliases
+    assert _photometry_ids(_plan(actions)) == {"GRB250818B"}
+
+
+def test_a_candidate_counterpart_alone_stays_a_candidate() -> None:
+    """GOTO's own circular calls GOTO25fzq a candidate; seeded alone, nothing ties
+    its point to the burst."""
+    actions = aggregate_event(
+        [GRB250818B[41406], GRB250818B[41405]], RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source is None
+    assert {p.obj_id for p in actions.photometry} == {"GOTO25fzq"}
+    assert actions.event_counterparts == ()
+    assert "GOTO25fzq" not in actions.source_aliases
+
+
+# ---- GRB 260310A: a counterpart's rows after a restart ------------------------
+
+GRB260310A = {
+    43951: _rec(
+        43951,
+        "GRB 260310A",
+        "GRB 260310A: Fermi GBM Final Real-time Localization",
+        "At 04:57:10 UT on 10 Mar 2026, the Fermi Gamma-ray Burst Monitor (GBM) triggered and "
+        "located GRB 260310A (trigger 794811435.80987 / 260310206).\n\n"
+        "The on-ground calculated location, using the Fermi GBM trigger data, is RA = 213.6, "
+        "Dec = 78.7 (J2000 degrees, equivalent to J2000 14h 14m, 78d 42'), with a statistical "
+        "uncertainty of 4.3 degrees.",
+    ),
+    43979: _rec(
+        43979,
+        "GRB 260310A",
+        "GRB 260310A / AT2026fgk: CAHA 1.23m telescope optical observations",
+        "We observed the optical counterpart candidate (Konno et al., GCN 43974; Lipunov et al. "
+        "GCN 43978, discovered by GOTO; O'Neill et al. 2026, TNS Discovery Report 294132) of GRB "
+        "260310A (Fermi GBM Team, GCN 43951; Salunke et al. 2026, GCN 43958) using the CAHA "
+        "1.23m telescope equipped with the DLR-MkIII CCD camera. A series of 3 x 150s exposures "
+        "were taken in the BVR bands starting at 2026-03-12T22:57:09 (~2.75 days after the Fermi "
+        "trigger).\n\n"
+        "The candidate is well detected in the individual images with a preliminary AB magnitude "
+        "of R = 18.2 +/- 0.1.",
+    ),
+}
+
+GRB260310A_SEED = _rec(
+    44000,
+    "GRB 260310A",
+    "GRB 260310A / AT2026fgk: further CAHA 1.23m telescope optical observations suggest shallow "
+    "decay",
+    "We observed the position of AT2026fgk, the likely counterpart to GRB 260310A (Fermi GBM "
+    "team, GCN 43951; Martin-Carrillo et al., GCN 43979; discovered by GOTO; O'Neill et al. "
+    "2026, TNS Discovery Report 294132) using the CAHA 1.23m telescope equipped with the "
+    "DLR-MkIII CCD camera. A series of 3 x 150s exposures were taken in the BVRI bands starting "
+    "at 2026-03-13T23:59:00 (~3.793 days after the Fermi trigger).\n\n"
+    "The candidate is still well detected in the individual images with a preliminary AB "
+    "magnitude of R = 18.3 +/- 0.1.",
+)
+
+
+def _grb260310a_post(exists: set[str]) -> tuple[Any, _Recorder]:
+    poster = _Recorder()
+    records = {GRB260310A_SEED["circularId"]: GRB260310A_SEED, **GRB260310A}
+    result = process_circular(
+        GRB260310A_SEED,
+        extractor=_StatedError(),
+        poster=poster,
+        fetch=records.get,
+        group_ids=[1],
+        default_instrument_id=4,
+        exists=exists.__contains__,
+    )
+    return result, poster
+
+
+def test_after_a_restart_the_counterparts_rows_reach_the_events_source() -> None:
+    """GCN 44000 gathers no position for GRB 260310A or AT2026fgk. GRB260310A was
+    placed by an earlier circular, but with the run's memory of the earlier fold
+    gone, AT2026fgk's points went nowhere."""
+    result, poster = _grb260310a_post({"GRB260310A"})
+    assert result.status == "posted" and result.obj_id == "GRB260310A"
+    plan = [(r["method"], r["path"], r["payload"]) for r in poster.plans[0]]
+    assert _source_ids(plan) == []
+    points = {(p["obj_id"], p["mag"]) for m, path, p in plan if path == "/photometry"}
+    assert {("GRB260310A", 18.3), ("GRB260310A", 18.2)} <= points
+    assert _photometry_ids(plan) == {"GRB260310A"}
+
+
+def test_a_counterpart_with_a_source_of_its_own_keeps_it() -> None:
+    _, poster = _grb260310a_post({"GRB260310A", "AT2026fgk"})
+    plan = [(r["method"], r["path"], r["payload"]) for r in poster.plans[0]]
+    assert _photometry_ids(plan) == {"AT2026fgk"}
+
+
+def test_with_no_event_source_anywhere_the_counterparts_rows_wait() -> None:
+    result, poster = _grb260310a_post(set())
+    assert result.status == "nothing-postable"
+    assert poster.plans == []

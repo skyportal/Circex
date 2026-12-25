@@ -259,6 +259,14 @@ def find_designations(text: str | None) -> list[str]:
     return out
 
 
+def find_designation_spans(text: str | None) -> list[tuple[int, int, str]]:
+    """(start, end, canonical designation) for every designation in running text, in order."""
+    return [
+        (match.start(), match.end(), canonical_designation(match.group(0)))
+        for match in _FIND_RE.finditer(text or "")
+    ]
+
+
 def designations_of_names(names: Iterable[str]) -> list[str]:
     """Canonical designations for names an extractor or a GCN eventId states.
 

@@ -452,6 +452,123 @@ def test_a_candidate_named_with_the_event_and_no_position_of_its_own_is_the_even
     assert "AT2026ahoa" in actions.source_aliases
 
 
+def _afterglow_named(body: str, subject: str = "GRB 250818B: Lesedi observations") -> Any:
+    """The event placed by one circular; a positionless candidate's row in another."""
+    stub = _Stub(
+        c1={"localization": _loc(46.05618, -3.12521, 0.1 / 3600)},
+        c2={"photometry": [_row(21.39, object_name="GOTO25fzq")]},
+    )
+    return aggregate_event(
+        [
+            _rec(2, subject, "GRB 250818B", body),
+            _rec(1, "GRB 250818B: NOT optical observations", "GRB 250818B"),
+        ],
+        stub,
+        default_instrument_id=1,
+    )
+
+
+def test_a_candidate_the_circulars_call_the_afterglow_is_the_event() -> None:
+    """'We observed the optical afterglow GOTO25fzq' (GCN 41431): its rows went to a
+    candidate with no position, and were lost."""
+    actions = _afterglow_named(
+        "We observed the optical afterglow GOTO25fzq (Kumar et al. GCN 41406) associated "
+        "with GRB 250818B (Wang et al., GCN 41405)."
+    )
+    assert actions.source is not None and actions.source.id == "GRB250818B"
+    assert actions.candidate_sources == ()
+    assert [p.obj_id for p in actions.photometry] == ["GRB250818B"]
+    assert actions.source_aliases == ("GRB250818B", "GOTO25fzq")
+
+
+def test_each_way_of_naming_the_counterpart_ties_it() -> None:
+    for body, subject in [
+        # GCN 41409
+        (
+            "With X-band data availible, the optical counterpart (GOTO25fzq, Kumar et al., "
+            "GCN 41406) at the position consistent with the locations of Swift/XRT, was "
+            "clearly detected in VT_B.",
+            "GRB 250818B: SVOM/VT optical observation",
+        ),
+        # GCN 44000 and GCN 39643
+        ("We observed the position of GOTO25fzq, the likely counterpart to GRB 250818B.", None),
+        ("This supports that GOTO25fzq is the likely optical afterglow of GRB 250818B.", None),
+        # GCN 41431's subject
+        ("", "GRB 250818B: optical afterglow detection with Lesedi (GOTO25fzq)"),
+    ]:
+        actions = _afterglow_named(body, subject) if subject is not None else _afterglow_named(body)
+        assert [p.obj_id for p in actions.photometry] == ["GRB250818B"], (body, subject)
+
+
+def test_a_candidate_counterpart_is_still_a_candidate() -> None:
+    for body, subject in [
+        # GCN 41406
+        (
+            "We identify GOTO25fzq/AT 2025ukm as a new candidate optical counterpart within "
+            "the SVOM/ECLAIRs 90% localisation region.",
+            "GRB 250818B: GOTO optical counterpart candidate",
+        ),
+        # GCN 46422, of a candidate still disputed
+        (
+            "An optical counterpart (GOTO25fzq) was identified by GOTO and observed by others.",
+            "GRB 250818B: Fermi GBM Observation",
+        ),
+        ("We observed GOTO25fzq, a possible counterpart to GRB 250818B.", "GRB 250818B: LT"),
+        ("The X-ray counterpart of GOTO25fzq is detected.", "GRB 250818B: XRT"),
+        # GCN 43641's subject
+        ("", "GRB 250818B: GOTO detection of a potential optical counterpart (GOTO25fzq)"),
+        # GCN 42519: classified, and ruled out
+        ("We conclude that GOTO25fzq is not the optical counterpart to GRB 250818B.", "x: y"),
+    ]:
+        actions = _afterglow_named(body, subject)
+        assert [p.obj_id for p in actions.photometry] == ["GOTO25fzq"], (body, subject)
+        assert "GOTO25fzq" not in actions.source_aliases
+
+
+def test_the_counterpart_of_another_event_is_not_this_events() -> None:
+    actions = _afterglow_named("GOTO25fzq, the optical counterpart of GRB 250101A, was bright.")
+    assert [p.obj_id for p in actions.photometry] == ["GOTO25fzq"]
+
+
+def test_two_objects_each_called_the_counterpart_tie_neither() -> None:
+    stub = _Stub(
+        c1={"localization": _loc(46.05618, -3.12521, 0.1 / 3600)},
+        c2={"photometry": [_row(21.39, object_name="GOTO25fzq")]},
+        c3={"photometry": [_row(21.0, mjd=61381.0, object_name="ZTF25aaaaaaa")]},
+    )
+    actions = aggregate_event(
+        [
+            _rec(2, "GRB 250818B: Lesedi", "GRB 250818B", "the optical afterglow GOTO25fzq"),
+            _rec(3, "GRB 250818B: ZTF", "GRB 250818B", "the optical afterglow ZTF25aaaaaaa"),
+            _rec(1, "GRB 250818B: NOT optical observations", "GRB 250818B"),
+        ],
+        stub,
+        default_instrument_id=1,
+    )
+    assert {p.obj_id for p in actions.photometry} == {"GOTO25fzq", "ZTF25aaaaaaa"}
+
+
+def test_with_no_event_source_here_a_tied_candidate_is_left_to_the_consumer() -> None:
+    """Neither the GRB nor its counterpart has a position here: the rows keep the
+    counterpart's id, and the consumer decides where they go."""
+    stub = _Stub(
+        c1={"localization": _loc(213.6, 78.7, 4.3)},
+        c2={"photometry": [_row(18.3)]},
+    )
+    actions = aggregate_event(
+        [
+            _rec(2, "GRB 260310A / AT2026fgk: further CAHA observations", "GRB 260310A"),
+            _rec(1, "GRB 260310A: Fermi GBM Final Real-time Localization", "GRB 260310A"),
+        ],
+        stub,
+        default_instrument_id=1,
+    )
+    assert actions.source is None
+    assert [p.obj_id for p in actions.photometry] == ["AT2026fgk"]
+    assert actions.event_counterparts == ("AT2026fgk",)
+    assert actions.source_aliases == ("GRB260310A",)
+
+
 def test_a_subject_pair_never_folds_a_candidate_into_an_event_with_no_source() -> None:
     stub = _Stub(c2={"redshift": Redshift(redshift=0.0505, redshift_measure="spectroscopic")})
     actions = aggregate_event(

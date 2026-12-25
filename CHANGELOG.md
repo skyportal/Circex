@@ -30,7 +30,10 @@ posted to, where that object was placed, and when the point was dated.
   candidate its photometry, position and redshift. The poster now creates candidate
   sources, which it never did before. It posts photometry only to a source it
   creates or knows exists. A candidate sitting on the event's own position is
-  folded into the event.
+  folded into the event, and so is one with no position that the circulars call
+  the event's afterglow or optical counterpart ("the optical afterglow
+  GOTO25fzq") or name with it before a subject's colon. When the gather places
+  neither, the consumer writes that counterpart to the event's existing source.
 - **A retraction withdraws what it withdraws.** One that withdraws the trigger
   ("SVOM trigger sb26121801 is not a GRB") leaves no source, candidate or
   photometry for the event. One that withdraws a counterpart ("Retraction of

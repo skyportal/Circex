@@ -39,6 +39,7 @@ from circex.bot.designations import (
     designation_year,
     designations_of_names,
     family,
+    find_designation_spans,
     find_designations,
     is_designation,
     is_gw_superevent,
@@ -600,6 +601,126 @@ def _joined_in_subject(kept: Iterable[_Described], identity: _Identity) -> set[s
             continue
         joined |= identity.objects(d for d in head if kind(d) == "optical")
     return joined
+
+
+# A designation the circulars call the event's afterglow or optical counterpart
+# outright: "the optical afterglow GOTO25fzq" (GCN 41431), "the optical
+# counterpart (GOTO25fzq, Kumar et al., GCN 41406)" (GCN 41409), "AT2026fgk,
+# the likely counterpart to GRB 260310A" (GCN 44000), "GOTO25iym is the
+# afterglow of GRB 251022A" (GCN 42386). Only these words may stand between the
+# article and the noun, so "the candidate optical counterpart", "a possible
+# counterpart", "an optical counterpart (GOTO26ncg/AT2026alij)" (GCN 46422, of a
+# candidate still disputed), "the X-ray counterpart of" and "the optical
+# counterpart candidate" all leave the object a candidate.
+_CP_MODIFIERS = (
+    r"(?:(?:reported|likely|confirmed)\s+)*"
+    r"(?:(?:optical|NIR|near-infrared)(?:\s*(?:/|and)\s*(?:NIR|near-infrared))?\s+)?"
+)
+_CP_NOUN = r"(?:afterglow|counterpart)(?![\w-])(?!\s*candidates?\b)"
+# The words just before the names: "the optical counterpart (", "the optical
+# counterpart, also reported as ", "the afterglow of GRB260610B (" (GCN 44981).
+_CP_BEFORE_NAMES = re.compile(
+    r"\b(?:the|its)\s+"
+    + _CP_MODIFIERS
+    + _CP_NOUN
+    + r"(?:\s+of\s+(?P<of>[^\s(),;]+(?:\s[^\s(),;]+)?))?"
+    + r"(?:\s*,\s*(?:also\s+reported\s+as\s+)?|\s*\(\s*|\s*:\s*|\s+)$",
+    re.IGNORECASE,
+)
+# The words just after them: an apposition ("AT 2025dws, likely optical
+# counterpart of GRB 250309B", GCN 39643) or a copula ("ZTF25accpzjo as the
+# afterglow to GRB 251103A", GCN 42579), never a clause ("AT2026xyz, the
+# afterglow is not detected").
+_CP_AFTER_NAMES = re.compile(
+    r"\)?(?:\s*,\s*(?:(?:the|its)\s+)?|\s+(?:is|as|was|to\s+be)\s+(?:the|its)\s+)"
+    + _CP_MODIFIERS
+    + _CP_NOUN
+    + r"(?!\s+(?:is|was|has|had|were|are)\b)",
+    re.IGNORECASE,
+)
+# A subject glossing the afterglow it reports with its name: "GRB 250818B:
+# optical afterglow detection with Lesedi (GOTO25fzq)" (GCN 41431). A hedge
+# anywhere after the colon leaves it a candidate: "GRB 260208A: GOTO detection
+# of a potential optical counterpart (GOTO26aob)" (GCN 43641).
+_CP_SUBJECT_NOUN = re.compile(r"\b" + _CP_NOUN, re.IGNORECASE)
+_CP_HEDGE = re.compile(
+    r"\b(?:candidates?|possible|potential|tentative|putative|proposed|promising|not)\b",
+    re.IGNORECASE,
+)
+# What joins several names of one object: "ZTF26aapviim/AT2026hir", "ZTF25aaitvjt
+# | AT2025dws", "GOTO25eyp (AT 2025rhc", "AT2026fgk, a.k.a. GOTO26buh". A bare
+# comma does not: "AT 2025bay, AT 2025baz" are two candidates.
+_NAME_JOINER = re.compile(r"\s*(?:[/|]|\(\s*(?:a\.k\.a\.?)?|,?\s*a\.k\.a\.?)\s*")
+# How far after a statement to look for the event it is about.
+_CP_EVENT_REACH = 120
+
+
+def _name_chains(text: str) -> list[tuple[int, int, list[str]]]:
+    """Runs of designations naming one object, as (start, end, names)."""
+    chains: list[tuple[int, int, list[str]]] = []
+    for start, end, name in find_designation_spans(text):
+        if chains and _NAME_JOINER.fullmatch(text[chains[-1][1] : start]):
+            first, _, names = chains.pop()
+            chains.append((first, end, [*names, name]))
+        else:
+            chains.append((start, end, [name]))
+    return chains
+
+
+def _counterpart_statements(item: _Described, identity: _Identity) -> list[list[str]]:
+    """The name lists a kept circular gives for the event's own counterpart."""
+    found: list[list[str]] = []
+
+    def about_this_event(*texts: str) -> bool:
+        events = [d for t in texts for d in find_designations(t) if kind(d) == "event"]
+        return not events or events[0] in identity.aliases
+
+    def scan(text: str) -> None:
+        for start, end, names in _name_chains(text):
+            if any(kind(n) == "event" and n not in identity.aliases for n in names):
+                continue
+            after = text[end : end + _CP_EVENT_REACH].split("\n\n", 1)[0]
+            before = _CP_BEFORE_NAMES.search(text[max(0, start - 80) : start])
+            if before is not None:
+                if about_this_event(before.group("of") or "", after):
+                    found.append(names)
+                continue
+            if (stated := _CP_AFTER_NAMES.match(text, end)) is not None:
+                reach = text[stated.end() : stated.end() + _CP_EVENT_REACH].split("\n\n", 1)[0]
+                if about_this_event(reach):
+                    found.append(names)
+
+    subject = str(item.record.get("subject") or "")
+    scan(subject)
+    scan(item.body)
+    head, colon, tail = subject.partition(":")
+    about_event = bool(set(find_designations(head)) & set(identity.aliases))
+    if colon and about_event and not _CP_HEDGE.search(tail):
+        for start, end, names in _name_chains(tail):
+            glossed = tail[:start].rstrip().endswith("(") and tail[end:].lstrip()[:1] == ")"
+            if glossed and _CP_SUBJECT_NOUN.search(tail[:start]):
+                found.append(names)
+    return found
+
+
+def _named_counterparts(kept: Iterable[_Described], identity: _Identity) -> set[str]:
+    """Counterparts the kept circulars call the event's afterglow or optical counterpart.
+
+    Each statement names one object, its TNS name and survey names alike. When
+    the circulars between them name two objects so, neither is taken: which one
+    is the event's is for its own position to show.
+    """
+    objects: set[str] = set()
+    names: set[str] = set()
+    for item in kept:
+        for chain in _counterpart_statements(item, identity):
+            opticals = [n for n in chain if kind(n) == "optical"]
+            one = identity.one_object(opticals)
+            if one is None:
+                continue
+            objects.add(one)
+            names |= identity.objects(opticals)
+    return names if len(objects) == 1 else set()
 
 
 def _paragraph_object(item: _Described, identity: _Identity, span: Span | None) -> str | None:
@@ -1219,20 +1340,28 @@ def aggregate_event(
 
     # ---- one source per candidate with a position of its own ----
     # A candidate with no position here that a kept circular names with the
-    # event before the colon of its subject ("EP261015a/SN 2026ahoa: ...") is
-    # the counterpart that circular announces for the event: its redshift and
-    # light curve go to the event's source rather than waiting for a position.
-    # Only with an event source to take them; a candidate that has a position
-    # of its own here is its own source, whatever a subject pairs it with.
-    joined = _joined_in_subject(kept, identity) if source is not None else set()
-    subject_folded: set[str] = set()
+    # event before the colon of its subject ("EP261015a/SN 2026ahoa: ...") or
+    # calls the event's afterglow or optical counterpart ("the optical afterglow
+    # GOTO25fzq", GCN 41431) is the event's counterpart: its redshift and light
+    # curve go to the event's source rather than waiting for a position. With
+    # no event source here, the consumer sends them to the one the event
+    # already has, if it has one and they have none of their own. A candidate
+    # that has a position of its own here is its own source, whatever a
+    # circular calls it.
+    tied = _joined_in_subject(kept, identity)
+    if not identity.orphan:
+        tied |= _named_counterparts(kept, identity)
+    tied_folded: set[str] = set()
+    counterparts: list[str] = []
     candidates: list[SourceUpsert] = []
     for cid in candidate_order:
         options = candidate_positions.get(cid)
         if not options:
-            if cid in joined:
-                subject_folded.add(cid)
+            if cid in tied and source is not None:
+                tied_folded.add(cid)
                 continue
+            if cid in tied:
+                counterparts.append(cid)
             comments.append(f"Candidate {cid} not created: no position in the gathered circulars.")
             continue
         best = max(options, key=lambda p: p.key)
@@ -1261,7 +1390,7 @@ def aggregate_event(
             and c.dec is not None
             and _separation_arcsec(source.ra, source.dec, c.ra, c.dec) <= SAME_OBJECT_ARCSEC
         }
-        folded = on_position | subject_folded
+        folded = on_position | tied_folded
         if folded:
             candidates = [c for c in candidates if c.id not in folded]
             photometry = [
@@ -1275,9 +1404,9 @@ def aggregate_event(
                 f"{', '.join(sorted(on_position))} sits on {source.id}'s position; "
                 f"posted as {source.id}."
             )
-        if subject_folded:
+        if tied_folded:
             comments.append(
-                f"{', '.join(sorted(subject_folded))} is named with {source.id} in a subject "
+                f"{', '.join(sorted(tied_folded))} is named as {source.id}'s counterpart "
                 f"and has no position of its own here; posted as {source.id}."
             )
 
@@ -1311,6 +1440,7 @@ def aggregate_event(
         candidate_sources=tuple(candidates),
         source_aliases=aliases,
         candidate_redshifts=candidate_z,
+        event_counterparts=tuple(counterparts),
         extractions=tuple(d.extraction for d in kept),
         retracted_ids=retracted_ids,
     )
@@ -1382,6 +1512,13 @@ def _remap_candidates(actions: SkyPortalActions, known: Mapping[str, str]) -> Sk
     if not remap:
         return actions
     log.info("candidate_alias_resolved", remap=remap)
+    return _write_under(actions, remap, event_id)
+
+
+def _write_under(
+    actions: SkyPortalActions, remap: Mapping[str, str], event_id: str | None
+) -> SkyPortalActions:
+    """The actions with each candidate in `remap` written under the id it maps to."""
     redshift = actions.redshift
     candidate_z: list[tuple[str, float, float | None]] = []
     for cid, z, z_err in actions.candidate_redshifts:
@@ -1417,6 +1554,7 @@ def mark_existing_targets(
     placed by an earlier circular. Each id written to without an upsert here
     becomes a write target when the run posted it already or SkyPortal has it.
     """
+    actions = _route_counterparts(actions, known or {}, exists)
     planned = {s.id for s in (actions.source, *actions.candidate_sources) if s is not None}
     wanted: list[str] = []
     event_id = _event_id_of(actions)
@@ -1434,6 +1572,34 @@ def mark_existing_targets(
     if not existing:
         return actions
     return replace(actions, existing_targets=(*actions.existing_targets, *existing))
+
+
+def _route_counterparts(
+    actions: SkyPortalActions, known: Mapping[str, str], exists: Callable[[str], bool] | None
+) -> SkyPortalActions:
+    """Write the event's positionless counterpart to the source the event already has.
+
+    GCN 44000 ("GRB 260310A / AT2026fgk: further CAHA 1.23m ...") gathers a
+    position for neither; GRB260310A was placed by an earlier circular, but
+    AT2026fgk never got a source, so after a restart, with no memory of the
+    earlier fold, its points went nowhere. A counterpart with a source of its
+    own (GRB 261201A's disputed AT2026alij) keeps it, and so do the other names
+    of that object.
+    """
+    event_id = _event_id_of(actions)
+    if not actions.event_counterparts or event_id is None:
+        return actions
+    posted = set(known.values())
+    planned = {s.id for s in (actions.source, *actions.candidate_sources) if s is not None}
+
+    def has_source(obj_id: str) -> bool:
+        return obj_id in planned or obj_id in posted or (exists is not None and exists(obj_id))
+
+    if any(has_source(c) for c in actions.event_counterparts) or not has_source(event_id):
+        return actions
+    remap = {c: event_id for c in actions.event_counterparts}
+    log.info("counterpart_routed_to_event", remap=remap)
+    return _write_under(actions, remap, event_id)
 
 
 def remember_aliases(known: MutableMapping[str, str], actions: SkyPortalActions) -> None:
