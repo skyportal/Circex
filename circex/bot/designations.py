@@ -191,6 +191,15 @@ def is_survey_name(designation: str) -> bool:
     return family(designation) in _SURVEY_FAMILIES
 
 
+def is_gw_superevent(designation: str) -> bool:
+    """A gravitational-wave candidate ("S250818k") or catalogued event ("GW170817").
+
+    Its localization is a sky map of tens to thousands of square degrees, never
+    a point: whatever coordinates its circulars quote belong to something else.
+    """
+    return family(designation) in {"S", "GW"}
+
+
 def alias_priority(designation: str) -> tuple[int, str]:
     """Sort key putting the alias that should name a source first."""
     name = family(designation)

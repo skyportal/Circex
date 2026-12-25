@@ -22,7 +22,9 @@ import structlog
 
 from circex.bot.designations import (
     canonical_designation,
+    designations_of_names,
     is_designation,
+    is_gw_superevent,
     is_known_designation,
     is_survey_name,
     is_tns,
@@ -111,8 +113,8 @@ def effective_position_error_deg(extraction: CircularExtraction) -> float | None
     return max(stated, coordinate_quantum_deg(loc.ra, loc.dec, span.snippet if span else None))
 
 
-def _obj_id(extraction: CircularExtraction) -> str | None:
-    """SkyPortal source id from the event name. None if unnamed.
+def _obj_name(extraction: CircularExtraction) -> str | None:
+    """The event name the source is keyed on, as the extraction states it.
 
     Prefers an AT/optical designation over a bare GRB/GW trigger when the
     extraction carries a list (the optical name is what SkyPortal keys on).
@@ -122,8 +124,18 @@ def _obj_id(extraction: CircularExtraction) -> str | None:
     name = extraction.event.event_name
     names = [n for n in (name if isinstance(name, list) else [name]) if is_designation(n)]
     optical = [n for n in names if re.match(r"(?i)^(AT|SN)\s?\d", n)]
-    chosen = optical[0] if optical else (names[0] if names else None)
-    return _as_source_id(chosen)
+    return optical[0] if optical else (names[0] if names else None)
+
+
+def _obj_id(extraction: CircularExtraction) -> str | None:
+    """SkyPortal source id from the event name. None if unnamed."""
+    return _as_source_id(_obj_name(extraction))
+
+
+def _names_gw_superevent(name: str | None) -> bool:
+    """Whether a stated event name ("LIGO/Virgo/KAGRA S250818k") is a GW candidate's."""
+    found = designations_of_names([name]) if name else []
+    return bool(found) and all(is_gw_superevent(d) for d in found)
 
 
 def _as_source_id(name: str | None) -> str | None:
@@ -335,6 +347,13 @@ def to_actions(
         comments.append(
             f"Position is an error region ({error_deg:.3f} deg), not a counterpart; "
             f"no source created."
+        )
+    elif obj_id is not None and _names_gw_superevent(_obj_name(extraction)):
+        # Coordinates in a GW circular are a pointing, a field or a candidate,
+        # never the sky map's event itself (see aggregate_event).
+        comments.append(
+            f"{obj_id} is a gravitational-wave candidate, localized by a sky map; "
+            f"no source created at this circular's coordinates."
         )
     elif obj_id is not None and ra is not None and dec is not None:
         # Only a counterpart-grade position may move an existing source; a

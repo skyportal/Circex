@@ -40,6 +40,7 @@ from circex.bot.designations import (
     family,
     find_designations,
     is_designation,
+    is_gw_superevent,
     is_tns,
     kind,
 )
@@ -441,11 +442,20 @@ def _identify(
         # its own is the one its eventId names, which comes first.
         stated = [d for d in _stated_designations(seed.record) if d in seed.events]
         aliases = set(_first_per_family(stated or sorted(seed.events, key=alias_priority)))
+        # A gravitational-wave candidate is never another name of a trigger
+        # found inside its sky map: "EP-WXT trigger 01709131361 / LIGO/Virgo/
+        # KAGRA S250206dm" (GCN 39214) is the flaring star EP250207a, and "S250206dm:
+        # FRB 20250206A ..." (GCN 39247) the burst CHIME placed. The other trigger
+        # is the one a position can belong to, and neither identity grows into
+        # the other.
+        if any(not is_gw_superevent(a) for a in aliases):
+            aliases = {a for a in aliases if not is_gw_superevent(a)}
+        gw_identity = all(is_gw_superevent(a) for a in aliases)
         grown = True
         while grown:
             grown = False
             for item in described:
-                new = item.events - aliases
+                new = {n for n in item.events - aliases if is_gw_superevent(n) == gw_identity}
                 if not (item.events & aliases) or not new:
                     continue
                 # Only another name of this event grows it: never from a
@@ -456,7 +466,7 @@ def _identify(
                     family(a) for a in aliases if family(a) != "other"
                 }:
                     continue
-                aliases |= item.events
+                aliases |= new
                 grown = True
     elif seed.opticals:
         # No trigger: an optical transient in its own right.
@@ -542,8 +552,9 @@ class _Attribution:
 
     # The single candidate the circular is about, or None for the event itself.
     about: str | None
-    # It reports several candidates without being about one of them; whatever
-    # it does not tie to one of them by paragraph belongs to none.
+    # It reports several candidates without being about one of them, or its
+    # event is a GW candidate, which gets no source to hold measurements;
+    # whatever it does not tie to one candidate by paragraph belongs to none.
     multi: bool
 
 
@@ -553,7 +564,10 @@ def _attribute(item: _Described, identity: _Identity) -> _Attribution:
     about = identity.one_object(item.opticals)
     if about is not None and about != identity.event_id:
         return _Attribution(about=about, multi=False)
-    return _Attribution(about=None, multi=len(identity.tns_objects_in(item.body)) >= 2)
+    # "LIGO/Virgo/KAGRA S250818k: GOTO counterpart search and upper limits" gives
+    # its limit on AT 2025ulz in the paragraph naming it (GCN 41468).
+    gw = identity.event_id is not None and is_gw_superevent(identity.event_id)
+    return _Attribution(about=None, multi=gw or len(identity.tns_objects_in(item.body)) >= 2)
 
 
 def _joined_in_subject(kept: Iterable[_Described], identity: _Identity) -> set[str]:
@@ -739,6 +753,7 @@ def aggregate_event(
     identity, kept_indices, dropped_records = _identify(described, event_name)
     kept = [d for d in described if d.index in kept_indices]
     event_id = identity.event_id
+    gw_event = event_id is not None and is_gw_superevent(event_id)
 
     comments: list[str] = []
     if dropped_records:
@@ -828,7 +843,12 @@ def aggregate_event(
 
         prefix = f"{attribution.about}: " if attribution.about is not None else ""
         comments.extend(prefix + c for c in part.comments)
-        if attribution.multi and unattributed:
+        if attribution.multi and unattributed and gw_event:
+            comments.append(
+                f"GCN {item.circular_id} is about the GW candidate {event_id}; {unattributed} "
+                f"photometry row(s) tied to no candidate were not posted."
+            )
+        elif attribution.multi and unattributed:
             comments.append(
                 f"GCN {item.circular_id} reports several candidates; {unattributed} "
                 f"photometry row(s) naming none of them were not posted."
@@ -865,6 +885,15 @@ def aggregate_event(
             "A circular withdraws this counterpart "
             f"({', '.join(f'GCN {c}' for c in retracted)}); no source created and "
             "no photometry posted."
+        )
+    elif gw_event:
+        # Every position a GW circular quotes is something else's: a satellite's
+        # pointing (GCN 41443), a telescope's field, an IceCube track (GCN 39198),
+        # a galaxy, a trigger inside the sky map. Its counterpart candidates
+        # still become sources under their own names.
+        comments.append(
+            f"{event_id} is a gravitational-wave candidate, localized by a sky map; "
+            f"no source created at a circular's coordinates."
         )
     elif event_positions:
         best = max(event_positions, key=lambda p: p.key)

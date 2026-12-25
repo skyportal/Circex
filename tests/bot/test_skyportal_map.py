@@ -359,6 +359,20 @@ def test_an_error_region_localizes_the_event_but_makes_no_source():
     assert any("error region" in c for c in actions.comments)
 
 
+def test_a_gw_candidate_makes_no_source_at_a_circulars_coordinates():
+    """GCN 41443's only coordinates are AstroSat's pointing; a GW candidate's own
+    localization is its sky map."""
+    ex = CircularExtraction(
+        circular_id=41443,
+        event=Event(event_name="LIGO/Virgo/KAGRA S250818k"),
+        localization=Localization(ra=11.7242, dec=42.1934),
+        extraction_meta=_meta(),
+    )
+    actions = to_actions(ex, default_instrument_id=4)
+    assert actions.source is None
+    assert any("gravitational-wave candidate" in c for c in actions.comments)
+
+
 def test_a_counterpart_position_still_makes_a_source():
     ex = CircularExtraction(
         circular_id=1,

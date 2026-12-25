@@ -11,6 +11,7 @@ from circex.bot.designations import (
     designations_of_names,
     find_designations,
     is_designation,
+    is_gw_superevent,
     kind,
 )
 from circex.bot.skyportal_map import _as_source_id
@@ -140,3 +141,12 @@ def test_a_name_needs_letters_and_digits() -> None:
     assert is_designation("ZTF26accxyzq")
     assert is_designation("GRB 261218.48")
     assert is_designation("Source 1")  # a name, if not one in a known family
+
+
+@pytest.mark.parametrize(
+    ("designation", "gw"),
+    [("S250818k", True), ("GW170817", True), ("GRB250814A", False), ("EP250207a", False)]
+    + [("FRB20250206A", False), ("AT2025ulz", False)],
+)
+def test_gw_superevents_are_told_from_other_triggers(designation: str, gw: bool) -> None:
+    assert is_gw_superevent(designation) is gw

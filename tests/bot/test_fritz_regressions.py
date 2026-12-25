@@ -817,3 +817,175 @@ def test_the_ztf_candidates_photometry_is_not_the_neutrinos() -> None:
     plan = _plan(actions)
     assert _photometry_ids(plan) == {"AT2026ahvn"}
     assert "IceCube-261123A" not in _photometry_ids(plan)
+
+
+# ---- GW candidates: localized by a sky map, never by a circular's coordinates --
+
+S250818K = {
+    41414: _rec(
+        41414,
+        "LIGO/Virgo/KAGRA S250818k",
+        "LIGO/Virgo/KAGRA S250818k: Candidates from the Zwicky Transient Facility",
+        "We observed the localization region of the LVK trigger S250818k with the Palomar "
+        "48-inch telescope, equipped with the 47 square degree ZTF camera.\n\n"
+        "We highlight one of these candidates, ZTF25abjmnps/AT2025ulz.\n\n"
+        "+--------------------------------------------------------------------------------+\n"
+        "| ZTF Name     | IAU Name  | RA (deg)    | DEC (deg)   | Filter | Mag   | MagErr |\n"
+        "+--------------------------------------------------------------------------------+\n"
+        "| ZTF25abjmnps | AT2025ulz | 237.9757129 | +30.9023146 | r      | 21.29 | 0.13   |\n"
+        "+--------------------------------------------------------------------------------+\n",
+    ),
+    41443: _rec(
+        41443,
+        "LIGO/Virgo/KAGRA S250818k",
+        "LIGO/Virgo/KAGRA S250818k: AstroSat CZTI non-detection and upper limits",
+        "We have carried a search [1] for X-ray candidates in Astrosat CZTI data in a 100 sec "
+        "window around the trigger time of the event S250818k (UTC 2025-08-18 01:20:06; LVK "
+        "Collaboration, GCN Circ. 41437).\n\n"
+        "CZTI is a coded aperture mask instrument that has considerable effective area for "
+        "about 29% of the entire sky, but is also sensitive to brighter transients from the "
+        "entire sky. At the time of the merger, Astrosat's nominal pointing is RA,DEC = "
+        "00:46:53.8, 42:11:36.4 (11.7242,42.1934), which is ~88 deg away from the maximum "
+        "probability location, which severely reduces the effective area of CZTI.\n\n"
+        "We note that the source AT 2025ulz (Stein et al., GCN Circ. 41414) was occulted behind "
+        "Earth for AstroSat at the time of the merger event.",
+    ),
+    41468: _rec(
+        41468,
+        "LIGO/Virgo/KAGRA S250818k",
+        "LIGO/Virgo/KAGRA S250818k: GOTO counterpart search and upper limits",
+        "We report on observations with the Gravitational-wave Optical Transient Observer "
+        "(GOTO) in response to the LIGO/Virgo/KAGRA low-significance event S250818k (The "
+        "LIGO-Virgo-KAGRA Collaboration, GCN 41437).\n\n"
+        "As part of our strategy for LVK O4 follow-up, targeted observations of the event "
+        "between 2025-08-18 01:22:29 UT (2.4 minutes post-trigger) and 2025-08-21 05:29:32 UT "
+        "(76.2 hours post trigger) with GOTO-North.\n\n"
+        "No significant counterpart sources that can be associated with S250818k have been "
+        "identified. We do not detect emission of the candidate counterpart AT "
+        "2025ulz/ZTF25abjmnps (Stein et al. GCN 41414; Hall et al. GCN 41433; Karambelkar et "
+        "al. GCN 41436; O’Connor et al. GCN 41452) down to a 3-sigma limiting magnitude of L = "
+        "20.3 AB at 2025-08-18 20:53:41 UTC (~19.6 hours post-trigger).\n\n"
+        "Magnitudes were calibrated using ATLAS-REFCAT2 (Tonry et al. 2018) and not corrected "
+        "for Galactic extinction.",
+    ),
+}
+
+
+def test_a_gw_candidate_gets_no_source_at_a_satellites_pointing() -> None:
+    """GCN 41443 created S250818k at AstroSat's pointing, 88 degrees from the sky map's
+    peak; the candidate it mentions is a source under its own name."""
+    actions = aggregate_event(
+        [S250818K[41443], S250818K[41414]], RegexExtractor(), default_instrument_id=4, group_ids=[1]
+    )
+    assert actions.source is None
+    assert any("gravitational-wave candidate" in c for c in actions.comments)
+    assert [(c.id, round(c.ra, 4), round(c.dec, 4)) for c in actions.candidate_sources] == [
+        ("AT2025ulz", 237.9757, 30.9023)
+    ]
+    assert _source_ids(_plan(actions)) == ["AT2025ulz"]
+
+
+def test_a_gw_circulars_limit_goes_to_the_candidate_its_paragraph_names() -> None:
+    """GCN 41468 gives its limit on AT 2025ulz; with no S250818k source to hold it, the
+    paragraph naming the candidate decides."""
+    actions = aggregate_event(
+        [S250818K[41468], S250818K[41414]], RegexExtractor(), default_instrument_id=4, group_ids=[1]
+    )
+    assert actions.source is None
+    limits = [p for p in actions.photometry if p.mag is None]
+    assert [(p.obj_id, p.limiting_mag) for p in limits] == [("AT2025ulz", 20.3)]
+    assert _photometry_ids(_plan(actions)) == {"AT2025ulz"}
+
+
+S250206DM = {
+    39198: _rec(
+        39198,
+        "LIGO/Virgo/KAGRA S250206dm",
+        "LIGO/Virgo/KAGRA S250206dm: DDOTI Upper Limit for the Neutrino IceCube Candidate",
+        "As part of the optical follow-up campaign for LIGO/Virgo/KAGRA S250206dm (LVKC, GCN "
+        "39175), the DDOTI/OAN wide-field imager at the Observatorio Astronómico Nacional on "
+        "Sierra San Pedro Mártir (http://ddoti.astroscu.unam.mx) observed the position RA, Dec "
+        "= 149.16, -17.94, reported by the IceCube Collaboration as a track-like event "
+        "spatially and temporally coincident with the gravitational-wave candidate S250206dm "
+        "(IceCube Collaboration, GCN 39176).\n\n"
+        "DDOTI covered the complete error region reported for this candidate beginning at "
+        "2025-02-07 07:07 UTC (T+9.7 hours after the event). A total exposure of 18 minutes was "
+        "obtained in the w filter, reaching a 10-sigma limiting magnitude of w = 19.4.",
+    ),
+    39214: _rec(
+        39214,
+        "EP250207a",
+        "EP-WXT trigger 01709131361 / LIGO/Virgo/KAGRA S250206dm: FTW optical and NIR observations",
+        "We observed the 90% localization of EP-WXT trigger 01709131361, which lies inside of "
+        "the 70% localization of S250206dm (LIGO Scientific Collaboration, GCN 39184) with the "
+        "Three Channel Imager (3KK) at the Fraunhofer-Telescope Wendelstein (FTW) in the r, i "
+        "and J band simultaneously for 17 x 180 s under suboptimal sky conditions. The "
+        "observations started at 2025-02-07T17:52:05 UT (2.0 h after the EP-WXT trigger and "
+        "20.4 h after the NSBH/BNS merger).\n\n"
+        "We performed difference imaging in the r band with templates from the DESI Legacy "
+        "Surveys and do not identify any variable optical sources to a 3-sigma depth of r>20.9 "
+        "AB mag calibrated to the PS1 catalog.\n\n"
+        "UPDATE: We do see the flaring star mentioned by Levan et al. (GCN 39218) but initially "
+        "rejected it.",
+    ),
+    39218: _rec(
+        39218,
+        "EP250207a",
+        "EP trigger 01709131361 (possible EP250207a): NOT optical observations and flaring star",
+        "We obtained observations of the field of the EP WXT transient (EP250207.660, trigger "
+        "ID: 01709131361) with the Nordic Optical Telescope. Observations in the r-band began "
+        "on 2025 Feb 7.8487 UT (4.5 hr after the EP trigger).\n\n"
+        "Comparison to legacy survey observations does not reveal any plausible extragalactic "
+        "counterparts to the source, consistent with earlier optical observations (Busman et "
+        "al. GCN 39214), although we do note a bright galaxy at (RA=23:47:37.96, "
+        "DEC=27:00:59.7) with a Legacy Survey photometric redshift of z = 0.07 +/- 0.01 (Zhou "
+        "et al. 2021, MNRAS, 501, 3309) within the error box.\n\n"
+        "We also note a bright flare from a high-proper motion M9 dwarf within the error box. "
+        "The source is currently located at\n\nRA(J2000) = 23:47:37.44\nDEC(J2000) = "
+        "27:02:06.9\n\nIt has brightened from an archival magnitude of r = 19.8+/-0.1 "
+        "(Pan-STARRS) to r = 16.9+/-0.1.",
+    ),
+}
+
+
+def _source_writes(poster: _Recorder) -> list[tuple[str, str, float, float]]:
+    return [
+        (
+            req["method"],
+            req["payload"].get("id") or req["path"].split("/")[2],
+            req["payload"]["ra"],
+            req["payload"]["dec"],
+        )
+        for plan in poster.plans
+        for req in plan
+        if "ra" in req["payload"]
+    ]
+
+
+@pytest.mark.parametrize("order", [(39198, 39214, 39218), (39214, 39218, 39198)])
+def test_a_trigger_inside_a_gw_sky_map_is_not_the_gw_candidate(order: tuple[int, ...]) -> None:
+    """In one session S250206dm was created at the IceCube track's position (GCN 39198),
+    then EP250207a, named beside it in GCN 39214's subject, was written under it, moving it
+    550257 arcsec onto a galaxy. The EP transient is the flaring M9 dwarf; the GW candidate
+    has no source, and its circulars write nothing to the EP transient's."""
+    poster = _Recorder()
+    results = run(
+        iter(S250206DM[cid] for cid in order),
+        extractor=RegexExtractor(),
+        poster=poster,
+        fetch=_fetch_from(S250206DM),
+        group_ids=[1],
+        default_instrument_id=4,
+    )
+    by_id = {r.circular_id: r for r in results}
+    assert by_id[39198].status == "nothing-postable"
+    writes = _source_writes(poster)
+    assert {sid for _, sid, _, _ in writes} == {"EP250207a"}
+    assert {(round(ra, 4), round(dec, 4)) for _, _, ra, dec in writes} == {(356.906, 27.0353)}
+    circulars = {
+        req["payload"]["altdata"].get("circex_circular_id")
+        for plan in poster.plans
+        for req in plan
+        if req["path"] == "/photometry"
+    }
+    assert 39198 not in circulars
