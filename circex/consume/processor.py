@@ -24,6 +24,7 @@ from circex.bot.aggregate import (
 from circex.bot.poster import SkyPortalPoster
 from circex.consume.routing import held_lookup, route_actions
 from circex.extract.protocol import Extractor
+from circex.extract.regex.regex_events import extract_gcn_xrefs
 
 
 @dataclass
@@ -78,6 +79,13 @@ class ProcessResult:
 #     circular's row at its epoch, so a sibling stamped with that epoch, which
 #     would not have been posted beside it, is not posted in its place (GCN
 #     42751's archival host r=24.18, stamped with its r=20.52's epoch).
+#   - A detection that repeats, to the quoted error, a detection of a circular
+#     its own circular cites is that point reprinted, whatever epoch it was
+#     given: DESGW's epoch-2 table (GCN 39992) relists the epoch-1 magnitudes
+#     of GCN 39934, "identical to the first epoch observations", and its Final
+#     Epochs (GCN 40455) a third time. Two telescopes or nights agreeing to the
+#     hundredth in magnitude and error, with the later circular citing the
+#     earlier, are far rarer than a table quoted again.
 _DEDUP_MJD_TOL = 0.02
 _DEDUP_MAG_TOL = 0.1
 _CROSS_CIRCULAR_MAG_TOL = 0.01
@@ -97,6 +105,8 @@ class SeenPoint:
     # None when unknown: a point primed with its mjd alone.
     is_limit: bool | None = None
     circular_id: int | None = None
+    # The quoted error of a detection's magnitude, when it has one.
+    magerr: float | None = None
     # Primed from what SkyPortal already holds rather than derived in this
     # session, and whether a row of its circular has been matched to it yet.
     stored: bool = False
@@ -126,12 +136,14 @@ def _seen_point(point: Any) -> SeenPoint:
     altdata = getattr(point, "altdata", None)
     circular = altdata.get("circex_circular_id") if isinstance(altdata, dict) else None
     magsys = getattr(point, "magsys", None)
+    magerr = getattr(point, "magerr", None) if is_limit is False and mag is not None else None
     return SeenPoint(
         mjd=float(point.mjd),
         mag=float(value) if value is not None else None,
         magsys=str(magsys).lower() if magsys else None,
         is_limit=is_limit,
         circular_id=circular if isinstance(circular, int) else None,
+        magerr=float(magerr) if magerr is not None else None,
     )
 
 
@@ -149,6 +161,7 @@ def seen_point_from_skyportal(stored: dict[str, Any]) -> SeenPoint | None:
     value = mag if mag is not None else limit
     altdata = stored.get("altdata")
     circular = altdata.get("circex_circular_id") if isinstance(altdata, dict) else None
+    magerr = stored.get("magerr") if mag is not None else None
     return SeenPoint(
         mjd=float(mjd),
         mag=float(value) if value is not None else None,
@@ -156,6 +169,7 @@ def seen_point_from_skyportal(stored: dict[str, Any]) -> SeenPoint | None:
         is_limit=mag is None,
         circular_id=circular if isinstance(circular, int) else None,
         stored=True,
+        magerr=float(magerr) if magerr is not None else None,
     )
 
 
@@ -225,6 +239,48 @@ def _is_duplicate(seen: SeenPhotometry, point: Any, tol: float = _DEDUP_MJD_TOL)
     known[nearest] = replace(known[nearest], claimed=True)
     known.append(candidate)
     return True
+
+
+def _reprint_key(point: SeenPoint) -> tuple[str, float, float] | None:
+    """What a reprinted detection repeats exactly: its magsys, magnitude and quoted error."""
+    if point.is_limit is not False or point.mag is None or point.magerr is None:
+        return None
+    if point.magsys is None or point.circular_id is None:
+        return None
+    return point.magsys, round(point.mag, 6), round(point.magerr, 6)
+
+
+def _reprints(
+    points: list[Any], seen: SeenPhotometry | None, cites: dict[int, set[int]]
+) -> set[int]:
+    """The indices of points that reprint a detection of a circular their own one cites (see above).
+
+    The cited point may be among `points`, which aggregate the cited circular
+    with the citing one, or in `seen`: posted earlier in the session, or
+    stored on SkyPortal. Either way the answer does not depend on which of
+    them comes first in the batch.
+    """
+    batch = [(point.obj_id, point.filter, _seen_point(point)) for point in points]
+    known = [
+        (obj_id, filter_name, m)
+        for obj_id, filter_name in {(o, f) for o, f, _ in batch}
+        for m in (seen or {}).get((obj_id, filter_name), ())
+    ]
+    by_key: dict[tuple[str, str, tuple[str, float, float]], set[int]] = {}
+    for obj_id, filter_name, m in (*batch, *known):
+        key = _reprint_key(m)
+        if key is not None and m.circular_id is not None:
+            by_key.setdefault((obj_id, filter_name, key), set()).add(m.circular_id)
+    out: set[int] = set()
+    for i, (obj_id, filter_name, mine) in enumerate(batch):
+        key = _reprint_key(mine)
+        if key is None or mine.circular_id is None:
+            continue
+        cited = cites.get(mine.circular_id, set())
+        sources = by_key.get((obj_id, filter_name, key), set())
+        if any(c in cited and c < mine.circular_id for c in sources):
+            out.add(i)
+    return out
 
 
 def _claim_stored_rows(seen: SeenPhotometry, points: Iterable[Any]) -> None:
@@ -360,6 +416,10 @@ def process_circular(
     # remembered as posted either, or a candidate that gains a position in a
     # later circular would have its earlier points skipped as duplicates.
     actions = replace(actions, photometry=[p for p in actions.photometry if p.obj_id in planned])
+    cites = {
+        int(r.get("circularId") or 0): set(extract_gcn_xrefs(str(r.get("body") or "")))
+        for r in records
+    }
 
     if actions.source is not None:
         obj_id = actions.source.id
@@ -368,7 +428,12 @@ def process_circular(
     else:
         obj_id = (*(c.id for c in actions.candidate_sources), *actions.existing_targets)[0]
     skipped = 0
-    if seen is not None:
+    if seen is None:
+        reprinted = _reprints(actions.photometry, None, cites)
+        fresh = [p for i, p in enumerate(actions.photometry) if i not in reprinted]
+        skipped = len(actions.photometry) - len(fresh)
+        actions = replace(actions, photometry=fresh)
+    else:
         # Live idempotency: prime `seen` once per object from SkyPortal's existing
         # photometry so restarts don't re-post; then dedup within the session.
         # Every source this circular writes to is primed, candidates included:
@@ -378,9 +443,14 @@ def process_circular(
                 for oid, filter_name, primed_point in prime(planned_id):
                     _remember(seen, oid, filter_name, primed_point, stored=True)
                 primed.add(planned_id)
+        reprinted = _reprints(actions.photometry, seen, cites)
         _claim_stored_rows(seen, actions.photometry)
         fresh = []
-        for point in actions.photometry:
+        for i, point in enumerate(actions.photometry):
+            if i in reprinted:
+                # Remembered as its own circular's row, like any repeat.
+                _remember(seen, point.obj_id, point.filter, _seen_point(point))
+                continue
             if _is_duplicate(seen, point):
                 continue
             fresh.append(point)

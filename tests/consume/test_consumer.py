@@ -416,3 +416,97 @@ def test_a_stored_collapsed_epoch_takes_its_whole_stack_after_a_restart() -> Non
         row.telescope = "GOTO"
     result = _restart(rows, 46404, [_stored(epoch, 19.71, 46404)], "gotol")
     assert (result.photometry_posted, result.photometry_skipped) == (0, 3)
+
+
+# ---- a later circular reprinting an earlier one's table ----
+
+# GCN 39934 (DESGW epoch 1) and GCN 39992 (epoch 2, "These pointings are
+# identical to the first epoch observations from March 29th, 2025 (GCN
+# 39934)"): epoch 2's table relists AT2025gek's epoch-1 r and i to the
+# hundredth, with their errors, and adds a z of its own.
+_EPOCH_1 = 60763.07152777778  # 2025-03-29T01:43
+_EPOCH_2 = 60764.07361111111  # 2025-03-30T01:46
+
+
+def _measured(filter_name: str, mjd: float, mag: float, err: float):
+    row = _row(filter_name, mjd, mag=mag)
+    row.mag_error = err
+    return row
+
+
+def _desgw(cites: bool) -> tuple[dict[int, object], list[dict[str, object]]]:
+    first = [
+        _measured("r", _EPOCH_1, 20.77, 0.04),
+        _measured("i", _EPOCH_1, 20.62, 0.03),
+        _measured("z", _EPOCH_1, 20.69, 0.10),
+    ]
+    second = [
+        _measured("r", _EPOCH_2, 20.77, 0.04),
+        _measured("i", _EPOCH_2, 20.62, 0.03),
+        _measured("z", _EPOCH_2, 21.11, 0.11),
+    ]
+    body = "These pointings are identical to the first epoch observations (GCN 39934)."
+    records = [_record(39934), _record(39992, body if cites else "")]
+    return {39934: _extraction(39934, first), 39992: _extraction(39992, second)}, records
+
+
+def test_a_cited_circulars_magnitudes_reprinted_later_are_not_posted_again() -> None:
+    extractions, records = _desgw(cites=True)
+    first, second = _run(extractions, records)
+    assert first.photometry_posted == 3
+    # Only epoch 2's own z is new: its r and i are epoch 1's, reprinted.
+    assert (second.photometry_posted, second.photometry_skipped) == (1, 5)
+
+
+def test_a_reprint_is_caught_after_a_restart_whichever_row_comes_first() -> None:
+    # Without session memory the gather holds both circulars, epoch 2's rows
+    # (the seed's) first; the reprints still give way to the cited points.
+    extractions, records = _desgw(cites=True)
+    (result,) = run(
+        iter([records[1]]),
+        extractor=_StubExtractor(extractions),
+        poster=SkyPortalPoster(),
+        fetch={int(r["circularId"]): r for r in records}.get,
+        group_ids=[3],
+        default_instrument_id=7,
+    )
+    assert (result.photometry_posted, result.photometry_skipped) == (4, 2)
+
+
+def test_a_reprint_of_a_point_already_on_skyportal_is_not_posted() -> None:
+    from circex.consume.processor import seen_point_from_skyportal
+
+    extractions, records = _desgw(cites=True)
+    stored = {
+        "sdssr": (20.77, 0.04),
+        "sdssi": (20.62, 0.03),
+        "sdssz": (20.69, 0.10),
+    }
+
+    def prime(obj_id: str):
+        out = []
+        for band, (mag, err) in stored.items():
+            point = seen_point_from_skyportal(
+                {**_stored(_EPOCH_1, mag, 39934), "magerr": err, "filter": band}
+            )
+            assert point is not None
+            out.append((obj_id, band, point))
+        return out
+
+    (result,) = run(
+        iter([records[1]]),
+        extractor=_StubExtractor(extractions),
+        poster=SkyPortalPoster(),
+        fetch={int(r["circularId"]): r for r in records}.get,
+        group_ids=[3],
+        default_instrument_id=7,
+        prime=prime,
+    )
+    assert (result.photometry_posted, result.photometry_skipped) == (1, 5)
+
+
+def test_equal_magnitudes_from_a_circular_not_cited_are_two_points() -> None:
+    # Without the citation nothing says the second circular quotes the first.
+    extractions, records = _desgw(cites=False)
+    first, second = _run(extractions, records)
+    assert (first.photometry_posted, second.photometry_posted) == (3, 3)

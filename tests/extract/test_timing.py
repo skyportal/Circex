@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 
 import pytest
@@ -1781,3 +1782,262 @@ def test_a_negative_offset_written_beside_a_pre_trigger_time_implies_t0() -> Non
     assert t0 == datetime(2025, 5, 21, 22, 21, 41, tzinfo=UTC)
     got = _times(body, "GRB 250521D")
     assert got[19.72] == "2025-05-22T01:33:05.000Z"
+
+
+# ---- an epoch written after one measurement is not the next one's ----
+
+
+def test_a_detection_is_not_dated_to_the_last_upper_limit_before_it() -> None:
+    # GCN 31590, hard-wrapped: "UT." ends the sentence that dates the last
+    # upper limit, so the r=19.04 is not posted three weeks before the
+    # transient was first seen.
+    body = (
+        "ZTF22aaajecp was first detected on 2022-02-11 10:42 UT at r=20.73 +- 0.3\n"
+        "mag. The last ZTF upper limit before the first detection was measured on\n"
+        "2022-01-21 09:54 UT. ZTF22aaajecp increased its luminosity to r=19.04 +-\n"
+        "0.16 mag in 23.2 hours, then it faded by 0.8 mag in the following 48 hours.\n"
+        "The latest detection of ZTF22aaajecp occurred on 2022-02-14 09:40 UT,\n"
+        "r=19.84 +- 0.19 mag.\n"
+    )
+    got = _times(body, "ZTF22aaajecp/AT2022cmc: discovery", created="2022-02-14T20:00:00+00:00")
+    assert got[20.73] == "2022-02-11T10:42:00Z"
+    assert got[19.84] == "2022-02-14T09:40:00Z"
+    assert got[19.04] is None or not got[19.04].startswith("2022-01-21")
+    # The same date in the row's own sentence dates no detection either.
+    one = (
+        "The last ZTF upper limit was measured on 2022-01-21 09:54 UT, and "
+        "ZTF22aaajecp then rose to r=19.04 +- 0.16 mag."
+    )
+    got = _times(one, "ZTF22aaajecp/AT2022cmc: discovery", created="2022-02-14T20:00:00+00:00")
+    assert got[19.04] is None or not got[19.04].startswith("2022-01-21")
+
+
+_GCN_42521 = (
+    "We started observations in the g- and r-band beginning at 2025-10-26 11:02 UTC, "
+    "approximately 21.2 hours after event time.\n\n"
+    "| ZTF Name | IAU Name | RA (deg) | DEC (deg) | Filter | Mag | MagErr |\n"
+    "| ZTF25acammho | AT 2025abwy | 144.8380039 | +15.6961873 | g | 21.13 | 0.21 |\n"
+    "| ZTF25acamsai | AT 2025abtz | 146.0869065 | +14.6023944 | r | 20.75 | 0.12 |\n\n"
+    "ZTF25acammho/AT 2025abwy was inititally detected on 2025-10-03 in r-band, and was "
+    "then redetected in our ToO observations three weeks later. The source appears to be "
+    "hostless, with a current magnitude of 21.13.\n\n"
+    "ZTF25acamsai/AT 2025abtz was first detected on 2025-10-22, and appears coincident "
+    "with a host galaxy of photometric redshift z=0.2.\n"
+)
+
+
+@pytest.mark.parametrize("wording", ["inititally", "initially", "originally"])
+def test_a_candidates_initial_detection_does_not_date_its_too_magnitude(wording: str) -> None:
+    # GCN 42521 (misspelt as written): the g = 21.13 is from the ToO run that
+    # began 2025-10-26 11:02, as its table sibling's r = 20.75 is.
+    body = _GCN_42521.replace("inititally", wording)
+    got = _times(body, "IceCube-251025A: Two Transient Candidates", "2025-10-27T00:00:00+00:00")
+    assert got[21.13] == "2025-10-26T11:02:00Z"
+    assert got[20.75] == "2025-10-26T11:02:00Z"
+
+
+def test_each_bracketed_mjd_is_the_magnitude_before_its_own() -> None:
+    # GCN 33934: each r row used to take the MJD written after the g row before it.
+    body = (
+        "on 2023 June 5 by ZTF at g = 19.22 +/- 0.13 mag (MJD=60100.20252). ZTF also "
+        "obtained a detection ~1.6 hours later at r = 18.96 +/- 0.11 mag (MJD=60100.26712). "
+        "Forced photometry on P48 images revealed non-detections prior to discovery at "
+        "g > 19.91 mag (MJD=60099.45061) and r > 20.14 mag (MJD=60099.40459), indicating a "
+        "fast rise rate of >0.9 mag/day in g and >1.5 mag/day in r. Forced photometry also "
+        "shows two detections later that night at g = 19.84 +/- 0.18 (MJD=60100.44324) and "
+        "r = 19.14 +/- 0.08 (MJD=60100.42868), implying that the transient was red.\n"
+    )
+    got = _mjds(body, "ZTF and GIT Observations of the Candidate Optical Afterglow AT2023jxk")
+    want = {
+        19.22: 60100.20252,
+        18.96: 60100.26712,
+        19.91: 60099.45061,
+        20.14: 60099.40459,
+        19.84: 60100.44324,
+        19.14: 60100.42868,
+    }
+    for value, mjd in want.items():
+        assert got[value] == pytest.approx(mjd, abs=1e-6)
+
+
+def test_a_detection_before_an_already_timed_one_does_not_take_its_mjd() -> None:
+    # GCN 34574: the g row took the r row's MJD, and the r row none at all.
+    body = (
+        "ZTF also obtained detections later that night at r = 18.88 +/- 0.08 mag "
+        "(MJD=60183.33919) and g = 19.27 +/- 0.16 mag (MJD=60183.40719), implying that "
+        "the transient was red and fading quickly.\n"
+    )
+    got = _mjds(body, "AT 2023qxj: ZTF discovery of the likely afterglow of Fermi GRB 230827256")
+    assert got[18.88] == pytest.approx(60183.33919, abs=1e-6)
+    assert got[19.27] == pytest.approx(60183.40719, abs=1e-6)
+
+
+def test_one_magnitude_per_line_takes_the_mjd_on_its_own_line() -> None:
+    # GCN 37926: each row took the line above's MJD, and the first none.
+    body = (
+        "The afterglow is clearly detected on the stacked images, with the following "
+        "magnitudes:\n \n"
+        "r = 21.12 +- 0.08 mag (MJD = 60608.60)\n"
+        "r = 21.17 +- 0.10 mag (MJD = 60608.62)\n"
+    )
+    got = _mjds(body, "GRB 241025A (EP241025a): Optical afterglow observations")
+    assert got[21.12] == pytest.approx(60608.60)
+    assert got[21.17] == pytest.approx(60608.62)
+
+
+@pytest.mark.parametrize(
+    ("subject", "created", "body", "want"),
+    [
+        # The MASTER detection's MJD is MASTER's, not the stacked image's.
+        (
+            "GRB 250501A: test",
+            "2025-05-03T00:00:00+00:00",
+            "We observed the field of GRB 250501A with the 1.5m telescope. Observations "
+            "started at 2025-05-01 20:00:00 UT, about 15 hours after the trigger.\n\n"
+            "The optical afterglow, first detected by MASTER with r = 18.50 at MJD 60796.20, "
+            "is clearly detected in our stacked images with r = 20.10 +/- 0.05.\n",
+            {20.1: "2025-05-01T20:00:00"},
+        ),
+        # "(MJD = ...)" after each band.
+        (
+            "GRB 250501A: test",
+            "2025-05-03T00:00:00+00:00",
+            "We observed the field of GRB 250501A with the 80cm telescope, starting on "
+            "2025-05-01 at 13:05:49 UT. The afterglow is clearly detected on the stacked "
+            "images: we measure r = 20.46 +/- 0.17 mag (MJD = 60796.5457) and i = 20.10 +/- "
+            "0.10 mag (MJD = 60796.6012).\n",
+            {20.46: "2025-05-01T13:05:48", 20.1: "2025-05-01T14:25:43"},
+        ),
+        # GCN 42251: "at mean JD" and "at JD", the second ending its sentence.
+        (
+            "GRB 251013C: ABObservatory optical observations",
+            "2025-10-14T10:53:56+00:00",
+            "The observations began on 2025 october 13 at 20:56:53 UT, approximately 2.38 "
+            "hours after the trigger.\n\n"
+            "From the full photometric sequence, we obtained a mean magnitude of V = 17.244 "
+            "+/- 0.213 at mean JD 2460962.42529 with SNR 14.98 (AB, calibrated with the GAIA "
+            "DR3 on SIMBAD).\n\n"
+            "We also performed time-series photometry and obtained a light curve of the "
+            "optical counterpart during our observing run and the source shows a fading "
+            "trend, reaching V = 17.848 ± 0.509 at JD 2460962.47774.\n",
+            {17.244: "2025-10-13T22:12:25", 17.848: "2025-10-13T23:27:56"},
+        ),
+        # Hard-wrapped prose: each time is on the line after its magnitude.
+        (
+            "GRB 250501A: test",
+            "2025-05-03T00:00:00+00:00",
+            "We observed the field of GRB 250501A (Swift trigger at 2025-05-01\n"
+            "08:00:00 UT) with the 1m telescope. The first images were taken at\n"
+            "2025-05-01 09:00:00 UT and show the afterglow with R = 19.10 +/- 0.05 at\n"
+            "2025-05-01 09:10:00 UT; it faded to R = 19.80 +/- 0.08 at\n"
+            "2025-05-01 11:30:00 UT.\n",
+            {19.1: "2025-05-01T09:10:00", 19.8: "2025-05-01T11:30:00"},
+        ),
+        # "DATE: mag, DATE: mag": each date heads the magnitude after it.
+        (
+            "GRB 250501A: test",
+            "2025-05-04T00:00:00+00:00",
+            "We observed the afterglow of GRB 250501A with the 1m telescope in the r band. "
+            "Our photometry is 2025-05-01 10:00 UT: r = 20.10 +/- 0.05, 2025-05-02 11:00 UT: "
+            "r = 20.50 +/- 0.06, 2025-05-03 12:00 UT: r = 20.90 +/- 0.08.\n",
+            {
+                20.1: "2025-05-01T10:00:00",
+                20.5: "2025-05-02T11:00:00",
+                20.9: "2025-05-03T12:00:00",
+            },
+        ),
+    ],
+)
+def test_an_epoch_after_one_measurement_is_not_the_next_ones(
+    subject: str, created: str, body: str, want: dict[float, str]
+) -> None:
+    got = _times(body, subject, created)
+    for value, iso in want.items():
+        assert got[value] is not None and got[value].startswith(iso), (value, got[value])
+
+
+def test_a_right_ascension_after_a_date_column_is_no_time_of_day() -> None:
+    # A candidate table's "| Disc. date | RA |": the RA cell is not the time.
+    body = (
+        "We report the following optical candidates in the localization of S250501ab "
+        "found in our ZTF observations:\n\n"
+        "| Name         | Disc. date | RA          | Dec          | Filter | Mag   |\n"
+        "| ZTF25aaaaaaa | 2025-05-01 | 12:34:56.78 | +12:34:56.7  | r      | 20.10 |\n"
+        "| ZTF25aaaaaab | 2025-05-02 | 08:12:11.00 | -05:11:22.3  | g      | 20.50 |\n"
+    )
+    got = _times(body, "LIGO/Virgo/KAGRA S250501ab: ZTF candidates", "2025-05-03T00:00:00+00:00")
+    assert got == {20.1: "2025-05-01", 20.5: "2025-05-02"}
+
+
+def test_a_start_ut_column_split_by_blank_lines_and_telescope_lines_still_times_rows() -> None:
+    # GCN 46110: telescope lines under each row; GCN 39425: blank lines between rows.
+    body = (
+        "Date        UT start  t-T0      Exp,    Filter Obj      Err   UL\n"
+        "Obs./Tel.\n"
+        "                     (mid,days) (n*s)                         (3sigma)\n"
+        "2026-10-27  13:27:57  1.37418   36*120  R      21.8 +/- 0.2   22.5\n"
+        "Mondy/AZT-33IK\n"
+        "2026-10-27  17:03:29  1.48441   36*100  Rc     22.0 +/- 0.2   22.6\n"
+        "SAO/Zeiss-1000\n\n\n"
+        "2026-10-28  19:20:41  2.58316   40*100  Rc     22.7 +/- 0.3   22.7\n"
+        "SAO/Zeiss-1000\n"
+    )
+    got = _times(body, "GRB 261026A: Mondy, SAO RAS and Terskol optical observations")
+    assert got[22.0].startswith("2026-10-27T17:03:29")
+    assert got[22.7].startswith("2026-10-28T19:20:41")
+
+
+def test_a_1990s_designation_does_not_disable_each_rows_own_date() -> None:
+    # GCN 260: "GRB990123" read as 2099 put every row more than a day before
+    # its trigger, so B = 24.46 took the circular's Feb 8.6 for its own 9.6.
+    body = (
+        "photometric measurements in B, V and R using the star #18  published by\n"
+        "Nilakshi et al. (GCN 252) give the following results:\n\n"
+        "R = 23.41 (0.1)  on 1999 Feb. 8.6  - 130 mn total integration time\n"
+        "V = 24.05 (0.1)  on 1999 Feb. 8.6  -  50 mn total integration time\n"
+        "B = 24.46 (0.15) on 1999 Feb. 9.6  -  30 mn total integration time\n"
+    )
+    got = _times(body, "GRB990123 observations", created="1999-02-19T13:42:03+00:00")
+    assert got[23.41] == "1999-02-08T14:24:00.000Z"
+    assert got[24.46] == "1999-02-09T14:24:00.000Z"
+
+
+def test_a_designation_takes_the_century_that_puts_it_before_the_circular() -> None:
+    from circex.extract.timing import _designation_day
+    from circex.schema import Event
+
+    extraction = CircularExtraction(
+        circular_id=260,
+        event=Event(event_name="GRB 990123"),
+        extraction_meta=ExtractionMeta(extractor="test"),
+    )
+    want = Time("1999-01-23", scale="utc").mjd
+    assert _designation_day(extraction, datetime(1999, 2, 19, tzinfo=UTC)) == want
+    assert _designation_day(extraction) == want
+    extraction.event = Event(event_name="GRB 250329A")
+    assert _designation_day(extraction) == Time("2025-03-29", scale="utc").mjd
+
+
+def test_row_sentences_are_found_once_per_body() -> None:
+    # Per-row timing used to rescan each row's whole line for its sentence:
+    # 1500 magnitudes on one 54 KB line took seconds. Every period is now
+    # looked at once, however many rows share the line.
+    import circex.extract.timing as timing
+
+    calls = 0
+    pattern = timing._ROW_SENTENCE_END_RE
+
+    class Counting:
+        def match(self, text: str, pos: int = 0) -> re.Match[str] | None:
+            nonlocal calls
+            calls += 1
+            return pattern.match(text, pos)
+
+    body = "We observed GRB 250501A. " + "At 2025-05-01 10:00:00 UT (r = 20.1 " * 300
+    timing._ROW_SENTENCE_END_RE = Counting()  # type: ignore[assignment]
+    try:
+        rows = _rows(body, "GRB 250501A: test", "2025-05-03T00:00:00+00:00")
+    finally:
+        timing._ROW_SENTENCE_END_RE = pattern
+    assert len(rows) == 300
+    assert calls <= body.count(".")
