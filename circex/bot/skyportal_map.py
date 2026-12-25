@@ -27,6 +27,7 @@ from circex.bot.designations import (
     is_designation,
     is_gw_superevent,
     is_known_designation,
+    is_neutrino,
     is_survey_name,
     is_tns,
 )
@@ -136,6 +137,12 @@ def _names_gw_superevent(name: str | None) -> bool:
     """Whether a stated event name ("LIGO/Virgo/KAGRA S250818k") is a GW candidate's."""
     found = designations_of_names([name]) if name else []
     return bool(found) and all(is_gw_superevent(d) for d in found)
+
+
+def _names_neutrino(name: str | None) -> bool:
+    """Whether a stated event name ("IceCube-250506A") is a neutrino alert's."""
+    found = designations_of_names([name]) if name else []
+    return bool(found) and all(is_neutrino(d) for d in found)
 
 
 def _as_source_id(name: str | None) -> str | None:
@@ -319,6 +326,11 @@ class SkyPortalActions:
     # redshift stay under their own ids; the consumer writes them to the
     # event's source if SkyPortal has it and has no source of theirs.
     event_counterparts: tuple[str, ...] = ()
+    # (circular id, candidate id): circulars about the event whose body names
+    # one candidate only, when there is no event source here. The consumer
+    # writes their event points to that candidate when the event has no source
+    # on SkyPortal either and the candidate does.
+    sole_candidates: tuple[tuple[int, str], ...] = ()
     # The extractions these actions were built from. Callers that need fields with
     # no place in the SkyPortal write bundle (event designations, classification)
     # would otherwise have to run the extractor a second time.
@@ -390,6 +402,12 @@ def to_actions(
         # never the sky map's event itself (see aggregate_event).
         comments.append(
             f"{obj_id} is a gravitational-wave candidate, localized by a sky map; "
+            f"no source created at this circular's coordinates."
+        )
+    elif obj_id is not None and _names_neutrino(_obj_name(extraction)):
+        # Nor is a neutrino alert's region a point (see aggregate_event).
+        comments.append(
+            f"{obj_id} is a neutrino alert, localized to a region; "
             f"no source created at this circular's coordinates."
         )
     elif obj_id is not None and ra is not None and dec is not None:

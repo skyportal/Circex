@@ -201,6 +201,38 @@ def test_with_no_event_source_a_counterpart_is_not_moved() -> None:
     assert marked.existing_targets == ()
 
 
+def _sole_candidate() -> SkyPortalActions:
+    """GCN 41655's r' detection of AT 2025wkm, written to EP250827b, which has only a
+    WXT region; GCN 41635's own row is the candidate's already."""
+
+    def point(obj_id: str, circular: int) -> PhotometryPoint:
+        return replace(_point(obj_id), altdata={"circex_circular_id": circular})
+
+    return SkyPortalActions(
+        source=None,
+        photometry=[point("EP250827b", 41655), point("AT2025wkm", 41635), point("EP250827b", 1)],
+        redshift=None,
+        comments=[],
+        skipped_rows=0,
+        source_aliases=("EP250827b",),
+        sole_candidates=((41655, "AT2025wkm"),),
+    )
+
+
+def test_an_event_circulars_points_go_to_its_sole_candidate_skyportal_holds() -> None:
+    marked = mark_existing_targets(_sole_candidate(), exists={"AT2025wkm"}.__contains__)
+    assert [p.obj_id for p in marked.photometry] == ["AT2025wkm", "AT2025wkm", "EP250827b"]
+    assert marked.existing_targets == ("AT2025wkm",)
+
+
+def test_the_sole_candidate_takes_nothing_from_an_event_with_a_source() -> None:
+    original = _sole_candidate()
+    exists = {"AT2025wkm", "EP250827b"}.__contains__
+    assert mark_existing_targets(original, exists=exists).photometry == original.photometry
+    marked = mark_existing_targets(original, exists=lambda obj_id: False)
+    assert marked.photometry == original.photometry
+
+
 def test_candidates_and_write_targets_are_remembered_as_themselves() -> None:
     known: dict[str, str] = {}
     actions = replace(_candidate("AT2026alij"), existing_targets=("GRB261201A",))

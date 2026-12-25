@@ -34,6 +34,17 @@ posted to, where that object was placed, and when the point was dated.
   the event's afterglow or optical counterpart ("the optical afterglow
   GOTO25fzq") or name with it before a subject's colon. When the gather places
   neither, the consumer writes that counterpart to the event's existing source.
+  Coordinates a circular about the event gives for the one candidate a paragraph
+  names are that candidate's too, and so are a candidate table row's, which the
+  event never takes as its own. A redshift whose sentence names a candidate is
+  the candidate's. Rows set out under a paragraph ending in a colon belong to the
+  candidate it names. When neither the event nor anything SkyPortal holds gives
+  the event a source, the consumer writes an event circular's rows to the one
+  candidate it names, if that candidate has one (`SkyPortalActions.sole_candidates`).
+  A candidate a circular declares not the event's counterpart is never folded
+  into it. Neutrino alerts, like GW candidates, get no source of their own, and a
+  circular announcing no candidates, or calling one an AGN or a quasar, gives
+  that candidate no row, position or redshift.
 - **A retraction withdraws what it withdraws.** One that withdraws the trigger
   ("SVOM trigger sb26121801 is not a GRB") leaves no source, candidate or
   photometry for the event. One that withdraws a counterpart ("Retraction of

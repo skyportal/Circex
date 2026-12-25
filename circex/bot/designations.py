@@ -210,6 +210,16 @@ def is_gw_superevent(designation: str) -> bool:
     return family(designation) in {"S", "GW"}
 
 
+def is_neutrino(designation: str) -> bool:
+    """A neutrino alert ("IceCube-250506A", "IceCube-Cascade260115A").
+
+    Its localization is a region a degree or more across, never a point: the
+    coordinates its circulars quote are a catalogued source or a candidate
+    inside it.
+    """
+    return family(designation) == "IceCube"
+
+
 def alias_priority(designation: str) -> tuple[int, str]:
     """Sort key putting the alias that should name a source first."""
     name = family(designation)

@@ -605,6 +605,24 @@ def test_a_row_naming_the_event_by_another_name_is_no_candidate() -> None:
     assert (actions.source.ra, actions.source.dec) == (33.95208, 17.76347)
 
 
+def test_a_candidate_rows_coordinates_are_not_the_events_localization() -> None:
+    """An extractor reading a candidate table may take the row's coordinates as the
+    circular's localization (GCN 40421's ZTF table); they stay the candidate's."""
+    stub = _Stub(
+        c1={
+            "localization": _loc(116.1542766, 35.3663416),
+            "photometry": [_row(19.29, object_name="AT2026xyz", ra=116.1542766, dec=35.3663416)],
+        }
+    )
+    actions = aggregate_event(
+        [_rec(1, "GRB 261201A: candidates from ZTF", "GRB 261201A")], stub, default_instrument_id=1
+    )
+    assert actions.source is None
+    assert [c.id for c in actions.candidate_sources] == ["AT2026xyz"]
+    assert "AT2026xyz" not in actions.source_aliases
+    assert [p.obj_id for p in actions.photometry] == ["AT2026xyz"]
+
+
 def test_two_triggers_of_one_family_in_a_gathered_subject_are_two_events() -> None:
     stub = _Stub(c2={"localization": _loc(100.0, 20.0), "photometry": [_row(19.0)]})
     actions = aggregate_event(

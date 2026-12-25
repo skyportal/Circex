@@ -44,6 +44,7 @@ from circex.bot.designations import (
     find_designations,
     is_designation,
     is_gw_superevent,
+    is_neutrino,
     is_tns,
     kind,
     lacks_letter,
@@ -73,7 +74,7 @@ from circex.extract.regex.redshift import (
 )
 from circex.extract.regex.regex_events import extract_gcn_xrefs, extract_gcn_xrefs_with_positions
 from circex.extract.regex.retraction import RetractionScope, retraction_scope
-from circex.schema import CircularExtraction, Span
+from circex.schema import CircularExtraction, PhotometryExt, Span
 
 log = structlog.get_logger(__name__)
 
@@ -574,14 +575,20 @@ def _optical_aliases(described: Iterable[_Described]) -> dict[str, str]:
     return aliases
 
 
-def _paragraph_at(body: str, offset: int) -> str:
-    """The blank-line-delimited paragraph of `body` containing `offset`."""
+def _paragraph_bounds(body: str, offset: int) -> tuple[int, int]:
+    """Where the blank-line-delimited paragraph of `body` containing `offset` lies."""
     start = 0
     for match in _PARAGRAPH_BREAK.finditer(body):
         if match.start() >= offset:
-            return body[start : match.start()]
+            return start, match.start()
         start = match.end()
-    return body[start:]
+    return start, len(body)
+
+
+def _paragraph_at(body: str, offset: int) -> str:
+    """The blank-line-delimited paragraph of `body` containing `offset`."""
+    start, end = _paragraph_bounds(body, offset)
+    return body[start:end]
 
 
 @dataclass(frozen=True)
@@ -977,12 +984,251 @@ def _named_counterparts(kept: Iterable[_Described], identity: _Identity) -> set[
     return names if len(objects) == 1 else set()
 
 
+# A candidate declared not the event's counterpart, in its own sentence: "We
+# therefore conclude that SN 2025absf is not the optical counterpart to GRB
+# 251026B" (GCN 42519), "GOTO26fqf is thus not related to GRB 260607A" (GCN
+# 44876), "AT2025mgj is not associated with GRB250521C" (GCN 40608). The words
+# after "to", "with" or "of" must name the event.
+_NOT_THE_COUNTERPART = re.compile(
+    r"[^.;\n]{0,100}?\b(?:is|was)\s+"
+    r"(?:(?:thus|therefore|hence|then|also|clearly|(?:most\s+)?likely|probably)\s+){0,2}"
+    r"(?:not\s+(?:the|an?|its)\s+(?:(?:optical|true|real)\s+)?(?:counterpart|afterglow)"
+    r"|unrelated|not\s+(?:physically\s+|causally\s+)?(?:related|associated|connected))"
+    r"\s+(?:to|with|of)\s+(?P<target>[^.;\n]{0,60})",
+    re.IGNORECASE,
+)
+_GENERIC_EVENT = re.compile(
+    r"^(?:the|this)\s+(?:[\w-]+\s+){0,2}?(?:GRB|burst|neutrino|event|trigger|merger)s?\b",
+    re.IGNORECASE,
+)
+
+
+def _declared_unrelated(kept: Iterable[_Described], identity: _Identity) -> set[str]:
+    """Candidates a kept circular declares not the event's counterpart.
+
+    Such a candidate is never folded into the event: not for sitting on its
+    position, nor for being named its counterpart elsewhere. GCN 42519's SN Ia
+    GOTO25jgl/SN 2025absf otherwise lent its redshift to GRB 251026B, whose
+    only fine position GCN 42470 gave for that candidate.
+    """
+    out: set[str] = set()
+    for item in kept:
+        for _, end, names in _name_chains(item.body):
+            stated = _NOT_THE_COUNTERPART.match(item.body, end)
+            if stated is None:
+                continue
+            target = stated.group("target")
+            events = [d for d in find_designations(target) if kind(d) == "event"]
+            if (
+                events[:1]
+                and events[0] in identity.aliases
+                or (not events and _GENERIC_EVENT.match(target))
+            ):
+                one = identity.one_object(n for n in names if kind(n) == "optical")
+                if one is not None:
+                    out.add(one)
+    return out
+
+
+def _introducing_paragraph(body: str, offset: int) -> str | None:
+    """The paragraph before the one holding `offset`, when a colon ends it.
+
+    Such a paragraph introduces the values set out below it: "We detected the
+    optical counterpart candidate AT 2026fpm ... at a preliminary magnitude
+    of:" (GCN 44026), "we identify a new transient, GOTO26acv (AT 2026bjf),
+    ... at coordinates:" (GCN 43514).
+    """
+    previous: tuple[int, int] | None = None
+    start = 0
+    for match in _PARAGRAPH_BREAK.finditer(body):
+        if match.start() >= offset:
+            break
+        previous, start = (start, match.start()), match.end()
+    if previous is None:
+        return None
+    text = body[previous[0] : previous[1]]
+    return text if text.rstrip().endswith(":") else None
+
+
+def _value_paragraphs(body: str, offset: int) -> list[str]:
+    """The paragraph a value was read from, then the one introducing it, if any."""
+    intro = _introducing_paragraph(body, offset)
+    return [_paragraph_at(body, offset), *([intro] if intro is not None else [])]
+
+
 def _paragraph_object(item: _Described, identity: _Identity, span: Span | None) -> str | None:
-    """The one candidate named in the paragraph a value was read from, if exactly one."""
+    """The one candidate named in the paragraph a value was read from, if exactly
+    one, or, naming none, in the paragraph introducing it with a colon."""
     if span is None:
         return None
-    named = identity.tns_objects_in(_paragraph_at(item.body, span.start))
-    return next(iter(named)) if len(named) == 1 else None
+    for paragraph in _value_paragraphs(item.body, span.start):
+        named = identity.tns_objects_in(paragraph)
+        if named:
+            return next(iter(named)) if len(named) == 1 else None
+    return None
+
+
+def _opticals_in(text: str) -> list[str]:
+    return [d for d in find_designations(text) if kind(d) == "optical"]
+
+
+def _candidate_near(
+    item: _Described, identity: _Identity, span: Span | None
+) -> tuple[str | None, bool]:
+    """The one candidate, under any of its names, that a value's paragraph names
+    (or, naming none, the paragraph introducing it), and whether the
+    introducing paragraph named it. Never one of the event's names."""
+    if span is None:
+        return None, False
+    for depth, paragraph in enumerate(_value_paragraphs(item.body, span.start)):
+        opticals = _opticals_in(paragraph)
+        if opticals:
+            one = identity.one_object(opticals)
+            if one is None or identity.named(one) == identity.event_id:
+                return None, False
+            return one, depth > 0
+    return None, False
+
+
+# Where a sentence ends: a stop followed by space, but not the stop of "et al."
+# or "e.g." ("AT2026fgk (Hinds et al. 2026) has z = 0.11").
+_SENTENCE_END = re.compile(
+    r"(?<!\bal)(?<!\be\.g)(?<!\bi\.e)(?<!\bcf)(?<!\bvs)(?<!\bapprox)[.!?][\"')\]]*(?=\s|$)"
+)
+
+
+def _sentence_at(body: str, offset: int) -> str:
+    """The sentence of `body` holding `offset`, within its paragraph."""
+    lo, hi = _paragraph_bounds(body, offset)
+    start = lo
+    for end in _SENTENCE_END.finditer(body, lo, offset):
+        start = end.end()
+    stop = _SENTENCE_END.search(body, offset, hi)
+    return body[start : stop.end() if stop is not None else hi]
+
+
+def _sentence_candidate(item: _Described, identity: _Identity, span: Span | None) -> str | None:
+    """The one candidate the sentence of a value names, if it names one.
+
+    GCN 43975, about GRB 260310A, writes "AT2026fgk has a photometric redshift
+    measurement of z = 0.11": the value is the candidate's whoever the
+    circular is about.
+    """
+    if span is None:
+        return None
+    opticals = _opticals_in(_sentence_at(item.body, span.start))
+    one = identity.one_object(opticals) if opticals else None
+    return one if one is not None and identity.named(one) != identity.event_id else None
+
+
+# A subject saying the circular found no candidate: "IceCube-250506A: No
+# Transient Candidates from the Zwicky Transient Facility" (GCN 40421), "No
+# Candidate Transients", "No candidates with ...". Whatever it lists, it lists
+# as no candidate.
+_NO_CANDIDATES_SUBJECT = re.compile(
+    r"\bno\s+(?:(?:new|transient|optical|counterpart)\s+)*candidates?\b", re.IGNORECASE
+)
+# A source called an active galaxy: its variability, not a transient. "we
+# conclude that ZTF23aabbszx is an AGN" and "a spectrum in DESI, with a
+# redshift of z=0.3860 and clear AGN signatures" (GCN 40421), "ZTF25abanmjp
+# likely arises from AGN variability" (GCN 41055), "Its position is coincident
+# with a quasar listed in MILLIQUAS" (GCN 43079).
+_AGN_VERDICT = re.compile(
+    r"\b(?:is|as|be)\s+(?:(?:most\s+|very\s+|highly\s+)?(?:likely|probably)\s+)?"
+    r"an?\s+(?:known\s+)?(?:AGN|quasar|QSO|blazar)\b"
+    r"|\barises?\s+from\s+AGN\s+variability\b"
+    r"|\bclear\s+AGN\s+signatures?\b"
+    r"|\bcoincident\s+with\s+an?\s+(?:known\s+)?(?:quasar|QSO|AGN)\b"
+    r"|\bclassification\s+as\s+an?\s+AGN\b",
+    re.IGNORECASE,
+)
+
+
+def _disowned(item: _Described, identity: _Identity, rows: Iterable[str]) -> set[str]:
+    """The objects a circular says are no candidate of the event.
+
+    A subject announcing no candidates disowns everything the circular lists
+    (`rows` are the ids its own rows name); otherwise an object the body calls
+    an AGN or a quasar is disowned, named in the verdict's sentence or, when
+    the sentence names none, the only one its paragraph names. Unlike a
+    transient the circular calls unrelated, which keeps a source of its own
+    (see circex/extract/regex/context.py), such an object is no transient at
+    all: GCN 40421's AGN ZTF23aabbszx, first detected in 2023, lent its row,
+    position and DESI redshift to IceCube-250506A. The event's own names are
+    never disowned; withdrawing the event is a retraction's to do.
+    """
+
+    def objects(text: str) -> set[str]:
+        return {identity.named(d) for d in _opticals_in(text)}
+
+    body = item.body
+    out: set[str] = set()
+    if _NO_CANDIDATES_SUBJECT.search(str(item.record.get("subject") or "")):
+        out = objects(body) | {identity.named(r) for r in rows if kind(r) == "optical"}
+    else:
+        for verdict in _AGN_VERDICT.finditer(body):
+            named = objects(_sentence_at(body, verdict.start()))
+            if not named:
+                around = objects(_paragraph_at(body, verdict.start()))
+                named = around if len({o for o in around if is_tns(o)} or around) == 1 else set()
+            out |= named
+    out.discard(identity.event_id or "")
+    return out
+
+
+# The row a point was read from, as its provenance note names it.
+_ROW_NOTE = re.compile(r"photometry\[(\d+)\]")
+
+
+def _row_index(point: PhotometryPoint) -> int | None:
+    note = point.altdata.get("note")
+    match = _ROW_NOTE.match(note) if isinstance(note, str) else None
+    return int(match.group(1)) if match else None
+
+
+def _sole_candidates_row(
+    item: _Described,
+    identity: _Identity,
+    candidate: str,
+    row: PhotometryExt | None,
+    span: Span | None,
+) -> bool:
+    """Whether a row an event circular wrote to the event can be the one candidate
+    its body names: its paragraph (or the paragraph introducing it) names that
+    candidate, or names nothing and the row is a detection. A limit set out
+    under a paragraph naming nothing is the field's depth: GCN 40211 detects SN
+    2025cbj, then finds "No other uncatalogued sources within the observed
+    field to an average 10-sigma limiting AB magnitude of: w > 20.7".
+    """
+    if row is None or span is None:
+        return False
+    for paragraph in _value_paragraphs(item.body, span.start):
+        opticals = _opticals_in(paragraph)
+        if opticals:
+            return identity.one_object(opticals) == candidate
+    return row.mag is not None or row.flux_density is not None
+
+
+def _names_only(
+    item: _Described,
+    identity: _Identity,
+    span: Span | None,
+    objects: Collection[str],
+    *,
+    reach: bool,
+) -> bool:
+    """Whether the text a value was read from names only `objects`: its
+    sentence, or, naming none and with `reach`, its paragraph."""
+    if not objects or span is None:
+        return False
+    texts = [_sentence_at(item.body, span.start)]
+    if reach:
+        texts.append(_paragraph_at(item.body, span.start))
+    for text in texts:
+        named = {identity.named(d) for d in _opticals_in(text)}
+        if named:
+            return named <= set(objects)
+    return False
 
 
 def _paragraph_candidate(item: _Described, identity: _Identity, span: Span | None) -> str | None:
@@ -1150,6 +1396,9 @@ def _position(
 # Two positions this close are one object reported twice: survey and afterglow
 # astrometry of one transient agree to about an arcsecond.
 SAME_OBJECT_ARCSEC = 2.0
+# Two readings of one written position: a table row's coordinates and the
+# localization the extractor took from that same row.
+_SAME_COORDINATES_ARCSEC = 0.5
 
 
 def _separation_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
@@ -1564,6 +1813,7 @@ def aggregate_event(
     kept = _with_tied_field_redshifts([d for d in described if d.index in kept_indices])
     event_id = identity.event_id
     gw_event = event_id is not None and is_gw_superevent(event_id)
+    neutrino_event = event_id is not None and is_neutrino(event_id)
 
     comments: list[str] = []
     if dropped_records:
@@ -1611,6 +1861,13 @@ def aggregate_event(
         if cid != event_id and cid not in candidate_order:
             candidate_order.append(cid)
 
+    # Circulars about the event that name one candidate only, and wrote rows to
+    # the event: see `SkyPortalActions.sole_candidates`.
+    sole_candidates: dict[int, str] = {}
+    # Positions an event-addressed circular gives for the one candidate its
+    # paragraph names.
+    credited: list[tuple[str, _Position]] = []
+
     for item in kept:
         withdrawn = _withdrawn_from(item, retractions, restating, event_id)
         # The retraction decides here what it takes back of its own report.
@@ -1626,6 +1883,13 @@ def aggregate_event(
         loc_owner: str | None = attribution.about
         z_owner: str | None = attribution.about
         unattributed = 0
+        single = (
+            identity.one_object(_opticals_in(item.body))
+            if target is not None and target == event_id and not identity.orphan
+            else None
+        )
+        if single is not None and identity.named(single) == event_id:
+            single = None
         if attribution.multi:
             # Tie what can be tied to one candidate by the paragraph it was
             # read from; the rest belongs to no object in particular. Works on a
@@ -1642,10 +1906,10 @@ def aggregate_event(
             loc_owner = _paragraph_object(item, identity, extraction.provenance.get("localization"))
             z_owner = _paragraph_object(item, identity, extraction.provenance.get("redshift"))
             owned |= {o for o in (loc_owner, z_owner) if o is not None}
-        if attribution.about is not None and not all(
-            withdrawn.takes(f, attribution.about) for f in _FIELDS
-        ):
-            note_candidate(attribution.about)
+        z_span = extraction.provenance.get("redshift")
+        if (z_named := _sentence_candidate(item, identity, z_span)) is not None:
+            z_owner = z_named
+            owned.add(z_named)
 
         part = record_actions(
             view,
@@ -1655,6 +1919,24 @@ def aggregate_event(
             default_instrument_id=default_instrument_id,
             group_ids=group_ids,
         )
+        disowned = _disowned(
+            item,
+            identity,
+            [*(p.obj_id for p in part.photometry), *(c.id for c in part.candidate_sources)],
+        )
+        if single in disowned:
+            single = None
+
+        if (
+            attribution.about is not None
+            and attribution.about not in disowned
+            and not all(withdrawn.takes(f, attribution.about) for f in _FIELDS)
+        ):
+            note_candidate(attribution.about)
+
+        # Whether every row of the circular written to the event can be the
+        # sole candidate's (see `_sole_candidates_row`).
+        sole, wrote_event = single is not None, False
         for point in part.photometry:
             # A row naming the event by another of its names is the event's,
             # not a candidate of its own beside it.
@@ -1663,13 +1945,40 @@ def aggregate_event(
             if withdrawn.takes("photometry", oid):
                 skipped_reasons.append("retraction")
                 continue
+            index = _row_index(point)
+            span = view.provenance.get(f"photometry[{index}]") if index is not None else None
+            if oid in disowned or (
+                oid == target and _names_only(item, identity, span, disowned, reach=False)
+            ):
+                skipped_reasons.append("disowned candidate")
+                continue
             if kind(oid) == "optical":
                 note_candidate(oid)
+            if single is not None and oid == event_id:
+                source_row = view.photometry[index] if index is not None else None
+                sole = sole and _sole_candidates_row(item, identity, single, source_row, span)
+                wrote_event = True
             photometry.append(point if oid == point.obj_id else replace(point, obj_id=oid))
+        if sole and wrote_event and single is not None:
+            sole_candidates[item.circular_id] = single
+        # Where a row naming an object carries the coordinates the circular's
+        # localization gives, they are that object's: GCN 40421's only
+        # coordinates are a ZTF table row's, and they placed IceCube-250506A.
+        loc_row: str | None = None
         for candidate in part.candidate_sources:
             cid = identity.named(candidate.id)
             owned.add(cid)
-            if withdrawn.takes("position", cid):
+            if (
+                loc is not None
+                and loc.ra is not None
+                and loc.dec is not None
+                and candidate.ra is not None
+                and candidate.dec is not None
+                and _separation_arcsec(loc.ra, loc.dec, candidate.ra, candidate.dec)
+                <= _SAME_COORDINATES_ARCSEC
+            ):
+                loc_row = loc_row or cid
+            if withdrawn.takes("position", cid) or cid in disowned:
                 continue
             # A row's own position is where the object it names was measured.
             pos = _position(item, candidate.ra, candidate.dec, None, transient=True)
@@ -1680,6 +1989,8 @@ def aggregate_event(
             note_candidate(cid)
             if pos is not None:
                 candidate_positions.setdefault(cid, []).append(pos)
+        if loc_row is not None:
+            loc_owner = None if loc_row == event_id else loc_row
         skipped_reasons.extend(part.skipped_reasons)
 
         prefix = f"{attribution.about}: " if attribution.about is not None else ""
@@ -1704,7 +2015,12 @@ def aggregate_event(
         if x_ray:
             loc_owner = None
         event_owns = not attribution.multi and (not x_ray or _x_ray_afterglow_of(event_id))
-        if loc is not None and not withdrawn.takes("position", loc_owner or event_id):
+        if (
+            loc is not None
+            and not withdrawn.takes("position", loc_owner or event_id)
+            and loc_owner not in disowned
+            and not _names_only(item, identity, loc_span, disowned, reach=True)
+        ):
             pos = _position(item, loc.ra, loc.dec, error, loc_span, transient=loc_owner is not None)
             if pos is not None and loc_owner is not None:
                 if pos.precise:
@@ -1713,10 +2029,38 @@ def aggregate_event(
             elif pos is not None and event_owns:
                 reported = None if x_ray else _paragraph_candidate(item, identity, loc_span)
                 event_positions.append(replace(pos, names=reported))
+                # Coordinates a paragraph gives for the one candidate it names
+                # are that candidate's too, whatever the circular is about: GCN
+                # 43514 ("GRB 260125A: GOTO candidate optical counterpart")
+                # places GOTO26acv / AT 2026bjf, which GCN 43518 then observes.
+                # Sitting on the event's position, the candidate folds into it
+                # below; anywhere else it is a source of its own. Set out under
+                # the paragraph introducing the candidate ("... lying on the
+                # 20th percentile contour of the GBM localisation map at
+                # coordinates:"), they are its astrometry, whatever region the
+                # introduction says it lies in.
+                near, introduced = (
+                    (None, False) if x_ray else _candidate_near(item, identity, loc_span)
+                )
+                if introduced and error is None:
+                    quantum = coordinate_quantum_deg(
+                        pos.ra, pos.dec, loc_span.snippet if loc_span else None
+                    )
+                    pos = replace(pos, effective=max(_UNSTATED_COUNTERPART_ERROR_DEG, quantum))
+                if near is not None and near not in disowned and pos.refined:
+                    credited.append((near, pos))
 
         if part.redshift is not None and part.redshift[0] in ruled_out:
             log.info(
                 "aggregate_redshift_ruled_out",
+                circular_id=item.circular_id,
+                redshift=part.redshift[0],
+            )
+        elif part.redshift is not None and (
+            z_owner in disowned or _names_only(item, identity, z_span, disowned, reach=True)
+        ):
+            log.info(
+                "aggregate_redshift_disowned",
                 circular_id=item.circular_id,
                 redshift=part.redshift[0],
             )
@@ -1746,6 +2090,18 @@ def aggregate_event(
         # still become sources under their own names.
         comments.append(
             f"{event_id} is a gravitational-wave candidate, localized by a sky map; "
+            f"no source created at a circular's coordinates."
+        )
+    elif neutrino_event:
+        # A neutrino track is localized to a degree or more; the point
+        # positions its circulars quote are catalogued sources and candidates
+        # in that region. In 7,559 circulars from GCN 39000 on, every
+        # IceCube-* source created at one sat on such an object: a 1RXS X-ray
+        # source (GCN 40130), 4FGL J1606.5+2717 (GCN 40242), the AGN
+        # ZTF23aabbszx (GCN 40421), FL16Y J0402.5+2615 (GCN 45310). Its
+        # candidates still become sources under their own names.
+        comments.append(
+            f"{event_id} is a neutrino alert, localized to a region; "
             f"no source created at a circular's coordinates."
         )
     elif event_positions:
@@ -1778,9 +2134,19 @@ def aggregate_event(
     # no event source here, the consumer sends them to the one the event
     # already has, if it has one and they have none of their own. A candidate
     # that has a position of its own here is its own source unless it is found
-    # on the event's (below).
+    # on the event's (below), and none a circular declares unrelated is tied.
     named = set() if identity.orphan else _named_counterparts(kept, identity)
-    tied = _joined_in_subject(kept, identity) | named
+    unrelated = _declared_unrelated(kept, identity)
+    named -= unrelated
+    tied = (_joined_in_subject(kept, identity) | named) - unrelated
+    # A candidate tied to the event joins it already, folded here or routed to
+    # its source by the consumer; a position lent from the event's circular
+    # would only let the gather's astrometric scatter split one object in two:
+    # GCN 46139 puts GRB 261029A 7.5 arcsec from GCN 46073's AT2026ahaw.
+    for cid, pos in credited:
+        if cid not in tied:
+            note_candidate(cid)
+            candidate_positions.setdefault(cid, []).append(pos)
     tied_folded: set[str] = set()
     counterparts: list[str] = []
     candidates: list[SourceUpsert] = []
@@ -1831,7 +2197,7 @@ def aggregate_event(
     if anchor is not None:
         ra, dec, anchor_error = anchor
         for c in candidates:
-            if c.ra is None or c.dec is None:
+            if c.ra is None or c.dec is None or c.id in unrelated:
                 continue
             if source is None and held is not None and held(c.id) is not None:
                 # It has a source of its own already (GRB 261201A's AT2026alij).
@@ -1910,6 +2276,7 @@ def aggregate_event(
         candidate_aliases=tuple(sorted((n, h) for n, h in same.items() if h not in folded)),
         candidate_redshifts=candidate_z,
         event_counterparts=tuple(counterparts),
+        sole_candidates=tuple(sole_candidates.items()) if source is None else (),
         extractions=tuple(d.extraction for d in kept),
         retracted_ids=retracted_ids,
     )
@@ -2059,6 +2426,7 @@ def mark_existing_targets(
     becomes a write target when the run posted it already or SkyPortal has it.
     """
     actions = _route_counterparts(actions, known or {}, exists)
+    actions = _route_to_sole_candidates(actions, known or {}, exists)
     planned = {s.id for s in (actions.source, *actions.candidate_sources) if s is not None}
     wanted: list[str] = []
     event_id = _event_id_of(actions)
@@ -2104,6 +2472,50 @@ def _route_counterparts(
     remap = {c: event_id for c in actions.event_counterparts}
     log.info("counterpart_routed_to_event", remap=remap)
     return _write_under(actions, remap, event_id)
+
+
+def _route_to_sole_candidates(
+    actions: SkyPortalActions, known: Mapping[str, str], exists: Callable[[str], bool] | None
+) -> SkyPortalActions:
+    """Write an event circular's points to the one candidate it names, when only
+    the candidate has a source to hold them.
+
+    GCN 41655 ("EP250827b: Liverpool Telescope observations") clearly detects
+    "a source consistent with AT 2025wkm" at r' = 19.97; EP250827b has only a
+    2.4-arcmin WXT region, so the point waited for a source that never came,
+    while AT2025wkm had one. An event SkyPortal holds keeps its circulars'
+    points: a gather that places the candidate but not the event (GCN 44160,
+    radio rows of GRB 260310A naming AT2026fgk) must not move them off it.
+    """
+    event_id = _event_id_of(actions)
+    if not actions.sole_candidates or event_id is None or actions.source is not None:
+        return actions
+    posted = set(known.values())
+    planned = {c.id for c in actions.candidate_sources}
+
+    def has_source(obj_id: str) -> bool:
+        return obj_id in planned or obj_id in posted or (exists is not None and exists(obj_id))
+
+    if has_source(event_id):
+        return actions
+    route = {cid: known.get(c, c) for cid, c in actions.sole_candidates}
+    route = {cid: c for cid, c in route.items() if c != event_id and has_source(c)}
+    if not route:
+        return actions
+
+    def target(point: PhotometryPoint) -> str | None:
+        circular = point.altdata.get("circex_circular_id")
+        if point.obj_id != event_id or not isinstance(circular, int):
+            return None
+        return route.get(circular)
+
+    log.info("event_points_routed_to_sole_candidate", route=route)
+    return replace(
+        actions,
+        photometry=[
+            replace(p, obj_id=t) if (t := target(p)) is not None else p for p in actions.photometry
+        ],
+    )
 
 
 def remember_aliases(known: MutableMapping[str, str], actions: SkyPortalActions) -> None:

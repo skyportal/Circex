@@ -14,6 +14,7 @@ from circex.bot.designations import (
     find_designations,
     is_designation,
     is_gw_superevent,
+    is_neutrino,
     kind,
     lacks_letter,
     slip,
@@ -197,3 +198,12 @@ def test_an_ep_name_needs_its_letter() -> None:
     assert lacks_letter("EP251102")  # GCN 42544's "EP251102.890", cut short
     assert not lacks_letter("EP251102a")
     assert not lacks_letter("GRB 970228")  # a GRB needed no letter before 2010
+
+
+@pytest.mark.parametrize(
+    ("designation", "neutrino"),
+    [("IceCube-250506A", True), ("IceCube-Cascade260115A", True), ("S250818k", False)]
+    + [("GRB250814A", False), ("AT2023fyh", False)],
+)
+def test_neutrino_alerts_are_told_from_other_triggers(designation: str, neutrino: bool) -> None:
+    assert is_neutrino(designation) is neutrino

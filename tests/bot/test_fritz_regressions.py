@@ -1190,6 +1190,131 @@ def test_the_ztf_candidates_photometry_is_not_the_neutrinos() -> None:
     assert "IceCube-261123A" not in _photometry_ids(plan)
 
 
+_ZTF_TABLE_HEAD = (
+    "+--------------------------------------------------------------------------------+\n"
+    "| ZTF Name     | IAU Name  | RA (deg)    | DEC (deg)   | Filter | Mag   | MagErr |\n"
+    "+--------------------------------------------------------------------------------+\n"
+)
+_ZTF_TABLE_FOOT = (
+    "+--------------------------------------------------------------------------------+\n\n"
+)
+
+ICECUBE_NO_CANDIDATES = {
+    40421: _rec(
+        40421,
+        "IceCube-250506A",
+        "IceCube-250506A: No Transient Candidates from the Zwicky Transient Facility",
+        "We started observations in the g- and r-band beginning at 2025-05-08 04:24 UTC, "
+        "approximately 38.2 hours after event time. We are left with the following "
+        "high-significance candidate, lying within the 90.0% localization of the skymap.\n\n"
+        + _ZTF_TABLE_HEAD
+        + "| ZTF23aabbszx | AT2023fyh | 116.1542766 | +35.3663416 | r      | 19.29 | 0.17   |\n"
+        + _ZTF_TABLE_FOOT
+        + "ZTF23aabbszx is a nuclear source, and was first detected on 2023-01-25. It has a "
+        "spectrum in DESI, with a redshift of z=0.3860 and clear AGN signatures. It similarly "
+        "has AGN-like WISE colours of W1-W2=0.76. Based on this, we conclude that ZTF23aabbszx "
+        "is an AGN.",
+    ),
+    41055: _rec(
+        41055,
+        "IceCube-250708A",
+        "IceCube-250708A: No Candidate Transients from the Zwicky Transient Facility",
+        "We started observations in the g- and r-band beginning at 2025-07-08 05:00 UTC.\n\n"
+        + _ZTF_TABLE_HEAD
+        + "| ZTF25abanmjp |  -------  | 222.4281885 | +26.5431350 | r      | 20.63 | 0.13   |\n"
+        + _ZTF_TABLE_FOOT
+        + "ZTF25abanmjp was first detected on 2025-06-10. It is nuclear, with a WISE-detected "
+        "host (W1-W2=0.58). With these colours, this galaxy is a likely AGN. We conclude that "
+        "ZTF25abanmjp likely arises from AGN variability.",
+    ),
+}
+
+
+def test_a_candidate_a_no_candidates_circular_calls_an_agn_lends_the_neutrino_nothing() -> None:
+    """GCN 40421's only coordinates are the table row of AT2023fyh, an AGN it rules
+    out: they made IceCube-250506A a source there, with the AGN's 2023 row and its
+    DESI redshift. Nor does the AGN become a source of its own."""
+    actions = aggregate_event(
+        [ICECUBE_NO_CANDIDATES[40421]], RegexExtractor(), default_instrument_id=4, group_ids=[1]
+    )
+    assert actions.source is None
+    assert actions.candidate_sources == ()
+    assert actions.photometry == []
+    assert actions.redshift is None and actions.candidate_redshifts == ()
+    assert actions.source_aliases == ("IceCube-250506A",)
+    assert _plan(actions) == []
+
+
+def test_a_candidate_the_body_calls_an_agn_is_dropped_whatever_the_subject() -> None:
+    """GCN 41055's verdict ("likely arises from AGN variability") disowns ZTF25abanmjp
+    on its own; here the subject announcing no candidates is taken away."""
+    for record in (
+        ICECUBE_NO_CANDIDATES[41055],
+        {**ICECUBE_NO_CANDIDATES[41055], "subject": "IceCube-250708A: ZTF observations"},
+    ):
+        actions = aggregate_event([record], RegexExtractor(), default_instrument_id=4)
+        assert actions.candidate_sources == ()
+        assert actions.photometry == []
+
+
+ICECUBE260315A = {
+    44023: _rec(
+        44023,
+        "IceCube-260315A",
+        "IceCube Alert-260315A/AT2026fpm Automatic MASTER optical blue counterpart  candidate",
+        "MASTER OT J114437.99-023613.5/AT 2026fpm discovery\n\n"
+        "MASTER-OAFA auto-detection system [4]\ndiscovered OT source at (RA, Dec) = 11h 44m "
+        "37.99s -02d 36m 13.5s on 2026-03-15.10943 UT very close to center of neutrino "
+        "errorbox (GCN Circular #44017).\n\n"
+        "The OT magnitude in 'CLEAR' filter is 19.2m\n(mlim = 20.0).",
+    ),
+    44026: _rec(
+        44026,
+        "IceCube-260315A",
+        "IceCube-260315A: COLIBRÍ optical observations",
+        "We imaged the field of IceCube 260315A (The IceCube Collaboration, GCN Circ. 44017) "
+        "using the DDRAGO two-channel wide-field imager on the COLIBRÍ telescope. We observed "
+        "from 2026-03-16 06:23:48 to 09:13:24 UTC (from 28 to 30.9 hours after the trigger) and "
+        "obtained 63 minutes of exposure in the g, r filters, and 126 minutes in the z "
+        "filter.\n\n"
+        "We detected the optical counterpart candidate AT 2026fpm reported by Segura et al., GCN "
+        "Circ. 44023, at a preliminary magnitude of:\n\n"
+        "g = 19.94 +/- 0.01\nr = 19.69 +/- 0.01\nz = 19.66 +/- 0.01\n\n"
+        "This would indicate that AT 2026 fpm is a known variable source.",
+    ),
+}
+
+
+def test_a_neutrino_circulars_rows_of_its_one_candidate_reach_the_candidate() -> None:
+    """GCN 44026's g/r/z of AT 2026fpm went to IceCube-260315A, which has only a
+    neutrino region, and were dropped; AT2026fpm has GCN 44023's position."""
+    poster = _Recorder()
+    result = process_circular(
+        ICECUBE260315A[44026],
+        extractor=RegexExtractor(),
+        poster=poster,
+        fetch=ICECUBE260315A.get,
+        group_ids=[1],
+        default_instrument_id=4,
+        exists=set().__contains__,
+    )
+    assert result.status == "posted" and result.obj_id == "AT2026fpm"
+    plan = [(r["method"], r["path"], r["payload"]) for r in poster.plans[0]]
+    assert _source_ids(plan) == ["AT2026fpm"]
+    mags = sorted(p["mag"] for m, path, p in plan if path == "/photometry")
+    assert mags == [19.66, 19.69, 19.94]
+    assert _photometry_ids(plan) == {"AT2026fpm"}
+
+
+def test_a_neutrino_alert_gets_no_source_at_its_candidates_position() -> None:
+    actions = aggregate_event(
+        [ICECUBE260315A[44023], ICECUBE260315A[44026]], RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source is None
+    assert any("neutrino alert" in c for c in actions.comments)
+    assert [c.id for c in actions.candidate_sources] == ["AT2026fpm"]
+
+
 # ---- GW candidates: localized by a sky map, never by a circular's coordinates --
 
 S250818K = {
@@ -1266,6 +1391,35 @@ def test_a_gw_circulars_limit_goes_to_the_candidate_its_paragraph_names() -> Non
     limits = [p for p in actions.photometry if p.mag is None]
     assert [(p.obj_id, p.limiting_mag) for p in limits] == [("AT2025ulz", 20.3)]
     assert _photometry_ids(_plan(actions)) == {"AT2025ulz"}
+
+
+def test_a_gw_circulars_table_goes_to_the_candidate_the_paragraph_before_names() -> None:
+    """GCN 41837 names AT2025ulz in the paragraph ending "reported below:" and sets
+    its r' detection out in a table of its own, which names no one."""
+    record = _rec(
+        41837,
+        "LIGO/Virgo/KAGRA S250818k",
+        "LIGO/Virgo/KAGRA S250818k: HCT optical follow-up",
+        "We observed the optical transient AT2025ulz (Stein et. al, GCN #41414) in the "
+        "localization region of a candidate binary neutron star merger S250818k (LVK, GCN "
+        "#41437) using the 2.0m Himalayan Chandra Telescope (HCT) of the Indian Astronomical "
+        "Observatory (IAO). We obtained single exposure in the SDSS r' filter starting at "
+        "2025-09-11T16:04:33.16 UT (~24.61 days post trigger). Image subtraction was performed "
+        "using a reference frame from CFHT/MegaCam, and the transient was detected in the "
+        "resulting difference image. The derived photometry is reported below:\n\n"
+        "| JD (mid)       | Filter | Exposure (s) | Mag (AB)     | Limiting Mag (AB) |\n"
+        "| -------------- | ------ | ------------ | ------------ | ----------------- |\n"
+        "| 2460930.169828 | r'     | 600          | 20.82 ± 0.11 | 21.9              |\n\n"
+        "The magnitudes are calibrated against PanSTARRS DR1 (Chambers et al., 2016) and not "
+        "corrected for Galactic extinction.",
+    )
+    actions = aggregate_event(
+        [record, S250818K[41414]], RegexExtractor(), default_instrument_id=4, group_ids=[1]
+    )
+    rows = [
+        (p.obj_id, p.mag) for p in actions.photometry if p.altdata["circex_circular_id"] == 41837
+    ]
+    assert rows == [("AT2025ulz", 20.82)]
 
 
 S250206DM = {
@@ -1852,6 +2006,253 @@ def test_after_a_restart_the_tns_name_is_written_to_the_survey_names_source() ->
     sources, points = _s251112cm_sources(ids=(42722,), stored=stored)
     assert "AT2025adhu" not in sources
     assert ("ZTF25aceekwp", 21.4) in points
+
+
+GRB260310A_REDSHIFTS = {
+    43975: _rec(
+        43975,
+        "GRB 260310A",
+        "GRB 260310A: Fermi GBM Observation",
+        "At 04:57:10 UT on 10 Mar 2026, the Fermi Gamma-ray Burst Monitor (GBM) triggered and "
+        "located GRB 260310A.\n\n"
+        "This GRB is reported to have a potential optical counterpart, AT2026fgk, which was "
+        "discovered by GOTO (O'Neill et al. 2026, TNS Discovery Report 294132) and LAST (Konno "
+        "et al. 2026, GCN 43974). AT2026fgk has a photometric redshift measurement of z = 0.11 "
+        "(Hinds et al. 2026, AstroNote 2026-65). The angle from the Fermi LAT boresight is 124 "
+        "degrees.",
+    ),
+    43984: _rec(
+        43984,
+        "GRB 260310A",
+        "GRB 260310A / AT2026fgk: OSIRIS+/GTC spectroscopy confirms redshift z = 0.153",
+        "These features include [O II], [O III], H-beta, H-alpha, [N II] and [SII] at a "
+        "redshift of z = 0.153, confirming, and consolidating, the measurement by Hinds et al. "
+        "(GCN 43977).",
+    ),
+}
+
+
+def test_a_redshift_whose_sentence_names_the_candidate_is_the_candidates() -> None:
+    """GCN 43975, about GRB 260310A, gives AT2026fgk's photometric redshift; it went to
+    the burst and outranked nothing there, so GTC's 0.153, filed under AT2026fgk, never
+    reached it."""
+    alone = aggregate_event([GRB260310A_REDSHIFTS[43975]], RegexExtractor())
+    assert alone.redshift is None
+    assert alone.candidate_redshifts == (("AT2026fgk", 0.11, None),)
+    both = aggregate_event(list(GRB260310A_REDSHIFTS.values()), RegexExtractor())
+    assert both.redshift is None
+    assert both.candidate_redshifts == (("AT2026fgk", 0.153, None),)
+    assert both.event_counterparts == ("AT2026fgk",)
+
+
+def test_the_counterparts_best_redshift_reaches_the_events_source() -> None:
+    """GCN 44124 gathers both; GRB260310A, placed before, got the photometric 0.11."""
+    seed = _rec(
+        44124,
+        "GRB 260310A",
+        "GRB 260310A: OSIRIS+/GTC spectroscopic detection of the associated BL-Ic, SN 2026fgk",
+        "We observed the optical counterpart (AT2026fgk, a.k.a. GOTO26buh, O’Neill et al. "
+        "2026, TNS Discovery Report 294132; Hinds et al., AstroNote 2026-65) of GRB 260310A "
+        "(Hamburg & Meegan, GCN 43975; Salunke et al., GCN 43958) using the Gran Telescopio "
+        "Canarias (GTC) equipped with the OSIRIS+ instrument.\n\n"
+        "The spectrum has evolved from the power-law continuum reported in de Ugarte Postigo et "
+        "al. (GCN 43984) and now shows undulations expected in a SN spectrum.",
+    )
+    poster = _Recorder()
+    process_circular(
+        seed,
+        extractor=RegexExtractor(),
+        poster=poster,
+        fetch={44124: seed, **GRB260310A_REDSHIFTS}.get,
+        group_ids=[1],
+        exists={"GRB260310A"}.__contains__,
+    )
+    patches = [
+        (r["path"], r["payload"]["redshift"])
+        for plan in poster.plans
+        for r in plan
+        if "redshift" in r["payload"]
+    ]
+    assert patches == [("/sources/GRB260310A", 0.153)]
+
+
+# ---- EP250827b: an X-ray flare's only fine position is its candidate's --------
+
+EP250827B = {
+    41635: _rec(
+        41635,
+        "EP250827b",
+        "EP250827b: Contemporaneous detection of EP X-ray flare EP250827b and ZTF transient "
+        "ZTF25abmpngy/AT2025wkm",
+        "We report the contemporaneous detection of the X-ray flare EP250827b associated with "
+        "the optical transient ZTF25abmpngy/AT 2025wkm (RA = 02:26:20.64, Dec = +37:29:59.90)."
+        "\n\n"
+        "EP250827b was first detected by the Wide-field X-ray Telescope (WXT) on board the "
+        "Einstein Probe (EP) mission at RA.= 36.581, DEC.= 37.499, with an uncertainty of 2.4 "
+        "arcmin in radius (90% C.L. statistical and systematic).",
+    ),
+    41655: _rec(
+        41655,
+        "EP250827b",
+        "EP250827b: Liverpool Telescope observations",
+        "We observed the position of EP250827b/AT 2025wkm (Schroeder et al., GCN 41635) with "
+        "the 2m Liverpool Telescope using the IO:O instrument. We obtained a series of exposures "
+        "in the SDSS u’g’r’i’z’ filters starting at 2025-09-02 02:47:47 UT, approximately "
+        "139.5 hours after the X-ray detection.\n\n"
+        "We performed image subtraction on the stacked  g’r’i’z’ images using reference images "
+        "from Pan-STARRS. We clearly detect a source consistent with AT 2025wkm in all our "
+        "subtractions and measure r’ = 19.97 +/- 0.04.",
+    ),
+}
+
+
+def _ep250827b_post(exists: set[str]) -> tuple[Any, _Recorder]:
+    poster = _Recorder()
+    result = process_circular(
+        EP250827B[41655],
+        extractor=RegexExtractor(),
+        poster=poster,
+        fetch=EP250827B.get,
+        group_ids=[1],
+        default_instrument_id=4,
+        exists=exists.__contains__,
+    )
+    return result, poster
+
+
+def test_an_event_circulars_rows_go_to_the_one_candidate_when_only_it_has_a_source() -> None:
+    """GCN 41655 detects "a source consistent with AT 2025wkm"; its r' went to
+    EP250827b, which has only a 2.4-arcmin WXT region, and was never posted."""
+    actions = aggregate_event(
+        [EP250827B[41655], EP250827B[41635]], RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source is None
+    assert [c.id for c in actions.candidate_sources] == ["AT2025wkm"]
+    assert actions.sole_candidates == ((41655, "AT2025wkm"),)
+    result, poster = _ep250827b_post(set())
+    assert result.status == "posted" and result.obj_id == "AT2025wkm"
+    plan = [(r["method"], r["path"], r["payload"]) for r in poster.plans[0]]
+    points = [(p["obj_id"], p["mag"]) for m, path, p in plan if path == "/photometry"]
+    assert points == [("AT2025wkm", 19.97)]
+
+
+def test_an_event_skyportal_holds_keeps_its_circulars_rows() -> None:
+    _, poster = _ep250827b_post({"EP250827b"})
+    plan = [(r["method"], r["path"], r["payload"]) for r in poster.plans[0]]
+    assert _photometry_ids(plan) == {"EP250827b"}
+
+
+def test_a_field_limit_under_an_introduction_naming_no_one_stays_the_events() -> None:
+    """GCN 40211 detects SN 2025cbj, then sets out the depth to which it found "No other
+    uncatalogued sources": a limit on the field, not on the candidate."""
+    record = _rec(
+        40211,
+        "IceCube-250421A",
+        "IceCube-250421A: DDOTI Detection of the LAST Candidate",
+        "We observe the field of the IceCube-250421A (bronze) event with the DDOTI/OAN "
+        "wide-field imager on the night of 2025-04-22 UTC. DDOTI observed from 04:50 UTC to "
+        "11:47 UTC (from T+ 11.74 h to T+ 18.69 h after the trigger).\n\n"
+        "Comparing our observations to the USNO-B1 and PanSTARRS PS1 DR2 catalogues, we detect "
+        "the candidate reported by SN 2025cbj at w=18.53+/0.04, consistent with the "
+        "observations from the Large Array Survey Telescope (Garrappa et al., GCN Circ. "
+        "40208). \n\n"
+        "No other uncatalogued sources within the observed field to an average 10-sigma "
+        "limiting AB magnitude of:\n\n w > 20.7\n\n"
+        "This value is not corrected for the Galactic extinction.",
+    )
+    actions = aggregate_event([record], RegexExtractor(), default_instrument_id=4)
+    assert [(p.obj_id, p.limiting_mag) for p in actions.photometry] == [("IceCube-250421A", 20.7)]
+    assert actions.sole_candidates == ()
+
+
+# ---- GRB 260125A: the candidate's coordinates in a circular about the burst ----
+
+GRB260125A = {
+    43514: _rec(
+        43514,
+        "GRB 260125A",
+        "GRB 260125A: GOTO candidate optical counterpart",
+        "We report on optical observations with the Gravitational-wave Optical Transient "
+        "Observer (GOTO; Steeghs et al. 2022, Dyer et al. 2024) in response to the GRB 260125A "
+        "(Fermi GBM Team, GCN 43510).\n\n"
+        "Within the 90% probability region, we identify a new transient, GOTO26acv (AT "
+        "2026bjf), lying on the 20th percentile contour of the GBM localisation map at "
+        "coordinates:\n\n"
+        "RA = 10:06:16.71, Dec = -06:34:33.55 (J2000), equivalent to RA = 151.56962, Dec = "
+        "-6.57599 degrees.\n\n"
+        "GOTO26acv / AT 2026bjf was discovered with an AB magnitude of L = 20.17 ± 0.16 in an "
+        "epoch taken at 12:29:25 UT, i.e. 4.87h post-trigger.",
+    ),
+    43518: _rec(
+        43518,
+        "GRB 260125A",
+        "GRB 260125A: NOT optical observations on GOTO26acv / AT 2026bjf",
+        "We observed the optical candidate GOTO26acv / AT 2026bjf (Gompertz et al., GCN 43514) "
+        "of the Fermi GRB 260125A (Fermi GBM team, GCN 43510) using the Nordic Optical "
+        "Telescope (NOT) equipped with the ALFOSC camera. Observations were carried out using "
+        "the SDSS griz filters, and started on 2026 Jan 25.995 UT (16.27 hr after the "
+        "Fermi/GBM trigger).\n\n"
+        "Image subtraction against the Legacy survey archival images yields an upper limit r > "
+        "22.75 (AB) at a mean time of 16.47 hr after trigger (5x150 s exposure time).",
+    ),
+}
+
+
+def test_coordinates_given_for_the_one_candidate_named_are_the_candidates_too() -> None:
+    """GCN 43514's coordinates placed GRB 260125A only, so GCN 43518's limit on
+    GOTO26acv / AT 2026bjf found no source for AT2026bjf and was dropped."""
+    actions = aggregate_event(
+        [GRB260125A[43518], GRB260125A[43514]], RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source is not None and actions.source.id == "GRB260125A"
+    assert actions.candidate_sources == ()
+    assert "AT2026bjf" in actions.source_aliases
+    limits = [(p.obj_id, p.limiting_mag) for p in actions.photometry if p.mag is None]
+    assert limits == [("GRB260125A", 22.75)]
+
+
+# ---- GRB 251026B: a candidate classified as an unrelated SN Ia ----------------
+
+GRB251026B = {
+    42470: _rec(
+        42470,
+        "GRB 251026B",
+        "GRB 251026B: Tentative GOTO optical counterpart candidate ",
+        "We report on observations with the Gravitational-wave Optical Transient Observer "
+        "(GOTO; Steeghs et al. 2022, Dyer et al. 2024) in response to the short GRB 251026B "
+        "(Fermi GBM team, GCN 42455).\n\n"
+        "We detect a new optical source, GOTO25jgl/AT2025absf, with coordinates:\nRA,DEC "
+        "(J2000) = 133.2284, -6.25815 | 08:52:54.8, -06:15:29.4 \n\n"
+        "This position lies on the 38% probability contour of the Fermi/GBM localisation. The "
+        "source is coincident with the galaxy LEDA 1034956 with a redshift of z=0.055 (247.26 "
+        "± 17.34 Mpc).",
+    ),
+    42519: _rec(
+        42519,
+        "GRB 251026B",
+        "GRB 251026B: SOAR Classification of GOTO25jgl/SN2025absf as a Type Ia supernova",
+        "We observed the source SN 2025absf reported by Belkin et al. (GCN 42470), a possible "
+        "counterpart to short GRB 251026B (GCN 42455), with the Goodman High Throughput "
+        "Spectrograph (GHTS; Clemens 2004) on the Southern Astrophysical Telescope (SOAR).\n\n"
+        "Using SNID (Blondin et al. 2011) and NGSF (AstroNote 2022-191), we find good template "
+        "matches to a Ia-norm SN at z ~ 0.044. Thus, we classify SN 2025absf as a type Ia "
+        "supernova. We therefore conclude that SN 2025absf is not the optical counterpart to "
+        "GRB 251026B.",
+    ),
+}
+
+
+def test_a_candidate_declared_not_the_counterpart_is_not_folded_into_the_event() -> None:
+    """GCN 42470's coordinates are GOTO25jgl/AT2025absf's, the burst's only fine
+    position; once GCN 42519 finds it a SN Ia unrelated to GRB 251026B, its redshift
+    is its own, not the burst's."""
+    alone = aggregate_event([GRB251026B[42470]], RegexExtractor())
+    assert "AT2025absf" in alone.source_aliases
+    actions = aggregate_event([GRB251026B[42519], GRB251026B[42470]], RegexExtractor())
+    assert "AT2025absf" not in actions.source_aliases
+    assert [c.id for c in actions.candidate_sources] == ["AT2025absf"]
+    assert actions.candidate_redshifts == (("AT2025absf", 0.044, None),)
+    assert actions.redshift != (0.044, None)
 
 
 # ---- GRB 260223A: DDOTI's only detection, posted without a time ------------
