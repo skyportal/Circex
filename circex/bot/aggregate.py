@@ -2320,8 +2320,12 @@ def _resolve_event_id(
         return actions
     remembered = [a for a in aliases if a in known]
     if remembered:
+        # A trigger name the run posted outranks a counterpart's: GCN 42387
+        # posts GOTO25ixt as a candidate before GCN 42388 creates EP251023a,
+        # and once GCN 42398 names GOTO25ixt the burst's afterglow, writing the
+        # event under the survey name would strand the EP source it already has.
         order = {alias: i for i, alias in enumerate(known)}
-        target = known[min(remembered, key=order.__getitem__)]
+        target = known[min(remembered, key=lambda a: (kind(known[a]) == "optical", order[a]))]
     elif len(aliases) >= 2 and exists is not None:
         target = next((a for a in sorted(aliases, key=alias_priority) if exists(a)), aliases[0])
     else:

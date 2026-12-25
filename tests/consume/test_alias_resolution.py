@@ -44,6 +44,15 @@ def test_an_alias_posted_earlier_in_the_run_wins() -> None:
     assert [p.obj_id for p in actions.photometry] == ["EP261221a"]
 
 
+def test_a_trigger_name_the_run_posted_outranks_an_earlier_counterpart_name() -> None:
+    """GCN 42387 posts GOTO25ixt before GCN 42388 creates EP251023a; once GCN
+    42398 calls GOTO25ixt the burst's afterglow, the event stays EP251023a."""
+    known = {"GOTO25ixt": "GOTO25ixt", "EP251023a": "EP251023a"}
+    actions = resolve_aliases(_event(("EP251023a", "GOTO25ixt")), known=known)
+    assert actions.source is not None and actions.source.id == "EP251023a"
+    assert [p.obj_id for p in actions.photometry] == ["EP251023a"]
+
+
 def test_skyportal_is_asked_in_priority_order() -> None:
     asked: list[str] = []
 
