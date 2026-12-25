@@ -307,3 +307,33 @@ def test_the_detection_after_a_pointing_is_the_position() -> None:
     result = parse_coords(text)
     assert result is not None
     assert result == pytest.approx((125.06646, 35.53008), abs=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param(
+            "RA  (J2000) = 14h 38m 34.04s\nDec (J2000) = +29° 13′ 02.7\n",
+            (219.64183, 29.21742),
+            id="40361-primes",
+        ),
+        pytest.param(
+            "R.A. = 19h 58m 36s\nDec. = +32° 28’ 20”",
+            (299.65, 32.47222),
+            id="41131-curly-quotes",
+        ),
+        pytest.param(
+            "RA (J2000): 06h 54m 25.51s\nDec (J2000): -41d 34′ 17.8″",
+            (103.60629, -41.57161),
+            id="39527-primes-after-letters",
+        ),
+    ],
+)
+def test_typographic_minute_and_second_marks_keep_the_declination_whole(
+    text: str, expected: tuple[float, float]
+) -> None:
+    """GCN 40361's declination was read as +29 and moved GRB 250506A 13 arcmin."""
+    result = parse_coords(text)
+    assert result is not None
+    assert result[0] == pytest.approx(expected[0], abs=1e-4)
+    assert result[1] == pytest.approx(expected[1], abs=1e-4)

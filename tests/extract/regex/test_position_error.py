@@ -668,3 +668,33 @@ def test_a_bare_plus_minus_followed_by_a_word_that_is_no_unit(text: str, expecte
     hit = parse_coords_with_span(text)
     assert hit is not None
     assert parse_position_error(text, hit[1]) == pytest.approx(expected)
+
+
+UVOT_40981 = (
+    "The preliminary UVOT position is:\n"
+    "    RA  (J2000) =  01:08:44.62 =  17.19427 (deg.)\n"
+    "    Dec (J2000) = -17:19:26.3  = -17.32398 (deg.)\n"
+    "with an estimated uncertainty of 0.42 arc sec. (radius, 90% confidence).\n"
+)
+UVOT_39085 = (
+    "The preliminary UVOT position is:\n"
+    "    RA  (J2000) =  13:14:42.41 = 198.67670 (deg.)\n"
+    "    Dec (J2000) = +05:01:50.3  =   5.03064 (deg.)\n"
+    "with an estimated uncertainty of 0.43 arc sec. (radius, 90% confidence).\n"
+)
+
+
+def test_a_position_written_two_ways_that_disagree_is_good_to_their_disagreement() -> None:
+    """GCN 40981's sexagesimal RA is 28 arcsec from its own decimal degrees, which
+    agree with the XRT position; read at 0.42 arcsec it moved GRB 250704A off it."""
+    hit = parse_coords_with_span(UVOT_40981)
+    assert hit is not None
+    error = parse_position_error(UVOT_40981, hit[1])
+    assert error is not None
+    assert error / ARCSEC == pytest.approx(28.7, abs=0.2)
+
+
+def test_two_forms_that_agree_to_their_rounding_keep_the_stated_error() -> None:
+    hit = parse_coords_with_span(UVOT_39085)
+    assert hit is not None
+    assert parse_position_error(UVOT_39085, hit[1]) == pytest.approx(0.43 * ARCSEC)

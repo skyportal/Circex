@@ -12,6 +12,7 @@ Always returns decimal degrees in ICRS J2000. None if no pair is found.
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Final
 
@@ -27,14 +28,16 @@ from circex.schema import Span
 # Some circulars reach us with the degree/arcmin/arcsec symbols replaced by
 # U+FFFD. Accepting it as a unit keeps a sexagesimal coordinate whole; without
 # it the match stops after the degrees and the value is silently truncated.
+# The same goes for the typographic minute and second marks, primes or curly
+# quotes: GCN 40361's "+29° 13′ 02.7" was read as Dec +29 and moved GRB
+# 250506A 13 arcmin; "Dec(J2000) = -22° 26′ 41.8″" (Swift-XRT, GCN 39437) and
+# "Dec. = +32° 28’ 20”" (SVOM, GCN 41131) were cut to whole degrees.
 _BAD = "\ufffd"
+_PRIMES = "′’ʹ"
+_SECONDS = "″”ʺ"
 _DEG = rf"[d°:{_BAD}]+"
-# Arcminutes and arcseconds also come as primes or curly quotes: "Dec(J2000) =
-# -22° 26′ 41.8″" (Swift-XRT, GCN 39437), "Dec. = +32° 28’ 20”" (SVOM, GCN
-# 41131). Without them the match stops after the degrees, and the source lands
-# up to a degree off.
-_MIN = rf"[m':′’ʹ{_BAD}]+"
-_SEC = rf"[s\"″”ʺ{_BAD}]*"
+_MIN = rf"[m':{_PRIMES}{_BAD}]+"
+_SEC = rf"[s\"{_SECONDS}{_BAD}]*"
 
 # Sexagesimal written with spaces and no unit letters: "RA (J2000) = 11 09 29.61".
 # It must precede the bare-degree fallback, which would otherwise match the hours
@@ -43,9 +46,9 @@ _RA_SPACED = r"\d{1,2}\s+\d{1,2}\s+\d{1,2}(?:\.\d+)?"
 _DEC_SPACED = r"[+\-]?\d{1,2}\s+\d{1,2}\s+\d{1,2}(?:\.\d+)?"
 
 _RA_INNER = (
-    rf"(?:\d{{1,2}}[h:{_BAD}]+\s*\d{{1,2}}[m':{_BAD}]+\s*\d{{1,2}}(?:\.\d+)?[s\"{_BAD}]*"
+    rf"(?:\d{{1,2}}[h:{_BAD}]+\s*\d{{1,2}}{_MIN}\s*\d{{1,2}}(?:\.\d+)?{_SEC}"
     rf"|{_RA_SPACED}"
-    rf"|\d{{1,2}}[h:{_BAD}]+\s*\d{{1,2}}[m':{_BAD}]+"  # 12h57m, no seconds
+    rf"|\d{{1,2}}[h:{_BAD}]+\s*\d{{1,2}}{_MIN}"  # 12h57m, no seconds
     r"|\d{1,3}\.\d+"  # 191.532 decimal degrees
     r"|\d{1,3})"  # 191 (fallback)
 )
@@ -109,12 +112,16 @@ def _restore_units(token: str, letters: str) -> str:
 _SPACED_RE = re.compile(r"^([-+]?\d{1,3})\s+(\d{1,2})\s+(\d{1,2}(?:\.\d+)?)$")
 
 
+# Astropy reads primes as minutes and seconds but not curly quotes.
+_ASCII_MARKS = str.maketrans({"′": "'", "’": "'", "ʹ": "'", "″": '"', "”": '"', "ʺ": '"'})
+
+
 def _parse_one_ra(token: str) -> str:
     """Normalize an RA token into a string astropy can parse."""
     spaced = _SPACED_RE.match(token.strip())
     if spaced is not None:
         return "{}h{}m{}s".format(*spaced.groups())
-    token = _restore_units(token.replace(" ", ""), "hms")
+    token = _restore_units(token.replace(" ", "").translate(_ASCII_MARKS), "hms")
     if ":" in token:
         return token  # 12:34:56.7
     if "h" in token.lower():
@@ -122,14 +129,13 @@ def _parse_one_ra(token: str) -> str:
     return token  # decimal degrees
 
 
-_PRIMES = str.maketrans({"′": "'", "’": "'", "ʹ": "'", "″": '"', "”": '"', "ʺ": '"'})
 
 
 def _parse_one_dec(token: str) -> str:
     spaced = _SPACED_RE.match(token.strip())
     if spaced is not None:
         return "{}d{}m{}s".format(*spaced.groups())
-    token = _restore_units(token.replace(" ", "").translate(_PRIMES), "dms")
+    token = _restore_units(token.replace(" ", "").translate(_ASCII_MARKS), "dms")
     # Replace ASCII colons with explicit DMS letters if it's sexagesimal; SkyCoord
     # accepts colons only with explicit unit hints.
     return token
@@ -743,6 +749,47 @@ def _error_region_end(text: str, span: Span, own: re.Match[str] | None) -> int:
     return end
 
 
+# A sexagesimal coordinate restated in decimal degrees on its own line, as
+# Swift/UVOT and others write it: "RA (J2000) = 01:08:44.62 = 17.19427 (deg.)",
+# "R.A. (J2000) = 01:46:06.91 (26.5288 deg)".
+_INLINE_DEGREES_RE = re.compile(
+    r"[ \t]*(?:=|\()[ \t]*(?P<value>[+\-−]?\d{1,3}\.\d+)[ \t]*(?:\(?\s*deg|°)",
+    re.IGNORECASE,
+)
+
+
+def _restated_disagreement(text: str, own: re.Match[str]) -> float:
+    """How far apart [deg] a pair's two written forms put it, beyond their rounding.
+
+    Zero when the pair is not restated inline or both forms agree.
+    """
+    ra_token, dec_token = own.group("ra"), own.group("dec")
+    if not _is_sexagesimal(_parse_one_ra(ra_token), _parse_one_dec(dec_token)):
+        return 0.0
+    degrees = _pair_degrees(own)
+    if degrees is None:
+        return 0.0
+    worst = 0.0
+    for axis, group in enumerate(("ra", "dec")):
+        inline = _INLINE_DEGREES_RE.match(text, own.end(group))
+        if inline is None:
+            continue
+        written = inline.group("value").replace("−", "-")
+        ra = group == "ra"
+        tolerance = max(
+            _SAME_POSITION_FLOOR_DEG,
+            _last_digit_deg(own.group(group), ra=ra, sexagesimal=True)
+            + _last_digit_deg(written, ra=ra, sexagesimal=False),
+        )
+        diff = abs(float(written) - degrees[axis])
+        if ra:
+            diff = min(diff, 360.0 - diff)
+        if diff > tolerance:
+            on_sky = diff * math.cos(math.radians(degrees[1])) if ra else diff
+            worst = max(worst, on_sky)
+    return worst
+
+
 def parse_position_error(text: str, span: Span) -> float | None:
     """The uncertainty [deg] a circular states for the coordinate pair at `span`.
 
@@ -753,7 +800,21 @@ def parse_position_error(text: str, span: Span) -> float | None:
     error circle the position lies in, is not its error. Per-coordinate errors
     are folded into one circular radius by taking the largest, which never
     understates the region. None when the circular states no uncertainty.
+
+    A pair written two ways that disagree is good to no better than their
+    disagreement, whatever error it states: GCN 40981 gives "01:08:44.62 =
+    17.19427 (deg.)", 28 arcsec apart, with an uncertainty of 0.42 arcsec.
     """
+    stated = _stated_position_error(text, span)
+    own = _own_pair(text, span)
+    disagreement = _restated_disagreement(text, own) if own is not None else 0.0
+    if disagreement > 0.0:
+        return max(stated or 0.0, disagreement)
+    return stated
+
+
+def _stated_position_error(text: str, span: Span) -> float | None:
+    """The uncertainty [deg] the circular's words state for the pair at `span`."""
     own = _own_pair(text, span)
     end = _error_region_end(text, span, own)
 
