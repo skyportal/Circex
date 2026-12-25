@@ -129,8 +129,6 @@ def _parse_one_ra(token: str) -> str:
     return token  # decimal degrees
 
 
-
-
 def _parse_one_dec(token: str) -> str:
     spaced = _SPACED_RE.match(token.strip())
     if spaced is not None:

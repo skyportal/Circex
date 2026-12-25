@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
@@ -517,7 +518,7 @@ def rekey_actions(actions: SkyPortalActions, new_id: str) -> SkyPortalActions:
     )
 
 
-def remap_ids(ids: tuple[str, ...], remap: dict[str, str]) -> tuple[str, ...]:
+def remap_ids(ids: tuple[str, ...], remap: Mapping[str, str]) -> tuple[str, ...]:
     """`ids` with each remapped id replaced, once each, in order."""
     out: list[str] = []
     for obj_id in ids:
