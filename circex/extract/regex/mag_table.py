@@ -1321,6 +1321,9 @@ def _offsets_precede_the_observations(
     return bool(stated) and max(placed) < min(stated) - _START_SLACK_DAYS
 
 
+_REGION_CENTRE_HEADER_RE = re.compile(r"\bcent(?:er|re)\b", re.IGNORECASE)
+
+
 def parse_pipe_candidate_with_span(text: str) -> tuple[list[str], float, float, Span] | None:
     """Counterpart designation + decimal-degree position from a candidate table.
 
@@ -1340,9 +1343,16 @@ def parse_pipe_candidate_with_span(text: str) -> tuple[list[str], float, float, 
         if "|" not in lines[i]:
             i += 1
             continue
-        roles = _classify_pipe_columns(_pipe_cells(lines[i]))
+        header = _pipe_cells(lines[i])
+        roles = _classify_pipe_columns(header)
         vals = set(roles.values())
-        if not ({"ra", "dec"} <= vals):
+        # "Annulus Center RA" heads where a region is centred, not where an
+        # object is: GCN 42019's IPN annulus has a radius of 113 degrees.
+        centred = any(
+            role in ("ra", "dec") and _REGION_CENTRE_HEADER_RE.search(header[idx])
+            for idx, role in roles.items()
+        )
+        if not ({"ra", "dec"} <= vals) or centred:
             i += 1
             continue
         hits: list[tuple[list[str], float, float, Span]] = []

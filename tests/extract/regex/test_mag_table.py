@@ -435,6 +435,21 @@ def test_pipe_candidate_refuses_multi_row_survey_lists() -> None:
     assert parse_pipe_candidate_with_span(multi) is None
 
 
+def test_pipe_candidate_refuses_a_region_centre() -> None:
+    """GCN 42019: an IPN annulus 113 degrees in radius placed GRB 250926A at its centre."""
+    from circex.extract.regex.mag_table import parse_pipe_candidate_with_span
+
+    annulus = (
+        "| Annulus Center RA (J2000, deg) | Annulus Center Dec (J2000, deg) "
+        "| Annulus Radius (deg) |\n"
+        "| ------------------------------ | ------------------------------- "
+        "| -------------------- |\n"
+        "| 356.91                         | 27.35                           "
+        "| 113 +11/-10          |\n"
+    )
+    assert parse_pipe_candidate_with_span(annulus) is None
+
+
 @pytest.mark.parametrize(
     ("text", "expected_filter", "expected_bandpass"),
     [

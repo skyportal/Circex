@@ -149,7 +149,8 @@ _NOT_TRANSIENT_RE = re.compile(
     r"|\bgalaxy\s+candidate"
     r"|\b(?:reference|comparison|field|standard)\s+stars?"
     r"|\bfield\s+of\s+view|\bFOV\b|\bboresight"
-    r"|\b(?:latitude|longitude)\b",
+    r"|\b(?:latitude|longitude)\b"
+    r"|\bminor\s+planets?\b|\basteroids?\b",
     re.I,
 )
 _IS_TRANSIENT_RE = re.compile(
@@ -159,9 +160,65 @@ _IS_TRANSIENT_RE = re.compile(
 )
 _ANCHOR_WINDOW = 160
 
+# Words directly before a pair that name it as something else's, whatever was
+# said earlier in the sentence:
+#   a pointing   "At the time of the merger, Astrosat's nominal pointing is
+#                 RA,DEC = 00:46:53.8, 42:11:36.4" (GCN 41443), "the Glowbug
+#                 boresight was pointed towards", "I pointed at the coordinates",
+#                 "DDOTI automatically pointed the region centred in"
+#   a field      "Based on the coordinates of the field center (RA=..." (GCN
+#                 39353), "we managed to image the field centered at position"
+#   a galaxy     "we do note a bright galaxy at (RA=..." (GCN 39218), "the bright
+#                 galaxy PSO J348.1125+41.2291, centered at" (GCN 44417)
+#   a catalogued "Source 1: EPF_J180814.9-384246 (1eRASS J180815.0-384254)"
+#   source       (GCN 40300)
+# A field centred on another position ("centred on the XRT position") restates
+# that position, which may well be the transient's, so it is not one of these.
+_FIELD_WORD = r"(?:field|tile|frame|image|mosaic|pointing)s?"
+_LABEL_END = r"\s*(?:[:=(]\s*)?$"
+_LABELLED_OTHER_RE = re.compile(
+    r"(?:\b(?:point(?:ed|ing)|boresight|attitude|optical\s+axis)"
+    r"(?:\s+(?:is|was|were|at|to|towards|in|on|the|a|its|direction|axis|position|region"
+    r"|field|area|cent(?:er|re|ered|red)|coordinates?))*"
+    r"|\b" + _FIELD_WORD + r"\s+cent(?:er|re)s?(?:\s+(?:is|was|at))?"
+    r"|\bcent(?:er|re)\s+of\s+the\s+" + _FIELD_WORD + r"(?:\s+(?:is|was|at))?"
+    r"|\b" + _FIELD_WORD + r"\b[^.;\n]{0,40}?\bcent(?:ered|red)\s+(?:at|on|in)"
+    r"(?:\s+(?:the\s+)?(?:position|coordinates?))?"
+    r"|\((?:1eRASS|eRASS\d?|1RXS|2RXS|4XMM|2SXPS|XMMSL\d|2CXO|CXO|Gaia\s+DR\d|TYC|2MASS|WISEA?)"
+    r"\s*J?[\d.+\-:\s]+\)"
+    r")" + _LABEL_END,
+    re.IGNORECASE,
+)
+# A galaxy, perhaps by name, whose own coordinates these are...
+_GALAXY_LABEL_RE = re.compile(
+    r"\bgalax(?:y|ies)(?:\s+(?-i:[A-Z0-9])[\w.+\-]*){0,3}\s*,?"
+    r"(?:\s*(?:is\s+)?(?:located|cent(?:ered|red)|found|lying)?\s*\b(?:at|on))?" + _LABEL_END,
+    re.IGNORECASE,
+)
+# ...unless it is what the subject is measured from or seen in: "we detect a
+# transient source 9-3 arcmin from the galaxy at RA = ..." (GCN 39258).
+_GALAXY_AS_REFERENCE_RE = re.compile(
+    r"\b(?:from|of|near|to|in|within|inside|around|beside|behind|on)\s+"
+    r"(?:(?:the|a|an|its|this|that|their)\s+)?(?:[\w-]+\s+)?$",
+    re.IGNORECASE,
+)
+_LABEL_REACH = 120
+
+
+def _labelled_as_other(text: str, at: int) -> bool:
+    """Whether the words right before the pair at `at` say whose position it is, and not
+    the transient's."""
+    before = text[max(0, at - _LABEL_REACH) : at]
+    if _LABELLED_OTHER_RE.search(before) is not None:
+        return True
+    galaxy = _GALAXY_LABEL_RE.search(before)
+    return galaxy is not None and not _GALAXY_AS_REFERENCE_RE.search(before, 0, galaxy.start())
+
 
 def _describes_transient(text: str, at: int) -> bool:
     """Whether the nearest preceding anchor marks these coordinates as the transient's."""
+    if _labelled_as_other(text, at):
+        return False
     before = text[max(0, at - _ANCHOR_WINDOW) : at]
     others = _NOT_TRANSIENT_RE.findall(before)
     if not others:
