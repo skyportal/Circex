@@ -199,6 +199,39 @@ _ARCHIVAL_CUE_RE: Final = re.compile(
     ),
     re.IGNORECASE,
 )
+# A catalogue by its name alone, as a value attributed to it names it: "in
+# SDSS-DR12", "compared to SDSS (r = 18.66 +/- 0.02) and PanStarrs (r = 18.65
+# +/- 0.01) surveys" (GCN 40779).
+# Case-sensitive, so that no English word ("pair-wise") passes for one.
+_CATALOGUE: Final = (
+    r"(?-i:(?:\bSDSS|Pan-?(?:STARRS|[Ss]tarrs)1?|\bPS1|(?:DESI\s+)?Legacy\s+(?:Imaging\s+)?"
+    r"[Ss]urveys?|\bLS(?=\s*DR)|DECaLS|DELVE|Sky[Mm]apper|\bHSC|UKIDSS|\bVHS|\bDSS|2MASS"
+    r"|USNO(?:-[AB]\d(?:\.\d)?)?|APASS|\bG(?:aia|AIA)|\bWISE|GALEX)(?:[-\s]?E?DR\s*\d+(?:\.\d+)?)?)\b"
+)
+# "The magnitudes of J222746.80+384743.9 in SDSS-DR12 are g = 21.54 +/- 0.06
+# and r = 20.58 +/- 0.04" (GCN 41112): an object's magnitudes as a catalogue
+# lists them. Not "magnitudes of the afterglow in SDSS filters", a system, nor
+# "the magnitude of afterglow derieved from USNO-b1.0 is R=20.4+/-0.2" (GCN
+# 7550), the transient's own, calibrated against the catalogue.
+_CATALOGUED_OBJECT_RE: Final = re.compile(
+    r"\bmagnitudes?\s+of\s+(?:the\s+)?"
+    r"(?:(?!(?:afterglow|transient|counterpart|OT|candidate|[\w-]+ed)\b)[\w+.:\[\]/-]+\s+){1,3}?"
+    r"(?:in|from)\s+(?:the\s+)?" + _CATALOGUE + r"(?!\s+(?:filters?|bands?|system|photometric))",
+    re.IGNORECASE,
+)
+# The values a catalogue's name carries in a bracket straight after it.
+_CATALOGUE_BRACKET_RE: Final = re.compile(_CATALOGUE + r"\s*\(\s*", re.IGNORECASE)
+_CLOSE_RE: Final = re.compile(r"\s*\)")
+# "..., which can be transformed by Lupton 2005 transformation into R = 20.31
+# +/- 0.11" (GCN 41112): a catalogue's values converted to another band are
+# still the catalogue's.
+_CONVERTED_RE: Final = re.compile(
+    r"\s*,?\s*(?:(?:which|that)\s+(?:(?:can|could|may|might|would)\s+be\s+|(?:is|are|was|were)\s+)?)?"
+    r"(?:transformed|converted|translated|corresponds?|corresponding)\b"
+    r"(?:[^.;\n]|\.(?=\d)|(?<=\bal)\.){0,80}?\b(?:into|to)\s+(?:[\w'’-]+\s+){0,4}?"
+    r"(?=" + _ITEM + ")",
+    re.IGNORECASE,
+)
 # "can be marginally seen in the deeper Legacy Source images", "is listed in
 # Legacy Survey DR11", "Nothing is visible at this location in the Legacy
 # Survey".
@@ -276,7 +309,7 @@ def _archival_run(text: str, values: re.Match[str]) -> tuple[int, int]:
     """The archival run starting with `values`, carried on through what continues it."""
     end = values.end()
     for _ in range(2):
-        joint = _CONTINUATION_RE.match(text, end)
+        joint = _CONTINUATION_RE.match(text, end) or _CONVERTED_RE.match(text, end)
         more = _LIST_RE.match(text, joint.end()) if joint is not None else None
         if more is None:
             break
@@ -352,6 +385,14 @@ def _archival_spans(text: str) -> list[ForeignSpan]:
         if negated and not _DEPTH_RE.search(text, cue.end(), found.start()):
             continue
         spans.append((*_archival_run(text, found), "archival"))
+    for cue in _CATALOGUED_OBJECT_RE.finditer(text):
+        found = _values_after(text, cue.end(), 20, aside=False)
+        if found is not None:
+            spans.append((*_archival_run(text, found), "archival"))
+    for name in _CATALOGUE_BRACKET_RE.finditer(text):
+        found = _LIST_RE.match(text, name.end())
+        if found is not None and _CLOSE_RE.match(text, found.end()):
+            spans.append((found.start(), found.end(), "archival"))
     for values in _LIST_RE.finditer(text):
         if _SURVEY_AFTER_RE.match(text, values.end()):
             spans.append((values.start(), values.end(), "archival"))

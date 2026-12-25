@@ -18,8 +18,10 @@ times.
 A value the circular writes but did not measure is no row of its own either: the
 limits GCN 46087 quotes from NOT and SVOM/VT "(Zhu et al., GCN 45882)", the
 Legacy Survey magnitude of the archival source under GCN 42751's candidate,
-or the flux density GCN 41061 says "would be ~4 mJy" (see
-`circex.extract.regex.attribution`).
+the flux density GCN 41061 says "would be ~4 mJy" (see
+`circex.extract.regex.attribution`), or a magnitude in GCN 46441's table of
+the Legacy Survey galaxies near its transient (see
+`circex.extract.regex.mag_table.catalogue_table_spans`).
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from circex.extract.regex.attribution import (
     foreign_value_spans,
 )
 from circex.extract.regex.context import in_spans, unrelated_spans
+from circex.extract.regex.mag_table import catalogue_table_spans
 from circex.extract.regex.redshift import (
     disclaimed_at,
     headline_reading,
@@ -258,7 +261,11 @@ def apply_text_guards(
     """
     out = extraction.model_copy(deep=True)
     unrelated = unrelated_spans(body)
-    foreign = foreign_value_spans(body)
+    # A table of catalogued objects is the catalogue's values, whoever read it:
+    # GCN 46441's Legacy Survey galaxies beside its TESS transient.
+    foreign: list[ForeignSpan] = foreign_value_spans(body) + [
+        (start, end, "archival") for start, end in catalogue_table_spans(body)
+    ]
 
     kept: list[int] = []
     for index, row in enumerate(out.photometry):

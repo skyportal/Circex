@@ -64,7 +64,16 @@ class ProcessResult:
 #     and GMG's r=19.39 (GCN 46249) 8 min apart, LCO's 1-m r=18.75 (GCN 41913)
 #     and 40-cm r=18.77 (GCN 42009) 6 min apart. SkyPortal converts magsys->AB
 #     on ingest, so a stored point is compared by magnitude only against one
-#     posted in AB; across systems the time decides.
+#     posted in AB; across systems the time decides for one circular's row
+#     and its stored point, or a point whose circular is unknown.
+#   - Two known circulars' points are compared by magnitude only when both are
+#     in AB, and are otherwise distinct. A Vega point comes back from
+#     SkyPortal in AB after a restart, so the session, comparing two Vega
+#     points as written, and a restart, comparing one of them converted, would
+#     disagree whichever way the pair was decided: GCN 42333's R=15.86 (Vega)
+#     beside GCN 42230's R=15.84 (Vega) 7 min later was posted in the session
+#     and dropped by time after a restart, and its R=15.84 a minute earlier
+#     was the reverse once a restart kept them apart.
 #   - A row found to repeat another circular's point is remembered as its own
 #     circular's row at its epoch, so a sibling stamped with that epoch, which
 #     would not have been posted beside it, is not posted in its place (GCN
@@ -177,9 +186,15 @@ def _same_observation(
         return False
     if a.is_limit is not None and b.is_limit is not None and a.is_limit != b.is_limit:
         return False
-    if a.mag is not None and b.mag is not None and a.magsys is not None and a.magsys == b.magsys:
-        # Rounded first, so float noise in 19.41 - 19.39 does not tip it over.
-        return round(abs(a.mag - b.mag), 6) <= mag_tol
+    if a.mag is not None and b.mag is not None and a.magsys is not None and b.magsys is not None:
+        two_circulars = (
+            a.circular_id is not None and b.circular_id is not None and not _same_circular(a, b)
+        )
+        if two_circulars and (a.magsys, b.magsys) != ("ab", "ab"):
+            return False
+        if a.magsys == b.magsys:
+            # Rounded first, so float noise in 19.41 - 19.39 does not tip it over.
+            return round(abs(a.mag - b.mag), 6) <= mag_tol
     return True
 
 

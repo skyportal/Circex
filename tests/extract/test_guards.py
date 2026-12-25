@@ -254,6 +254,47 @@ def test_42751_the_archival_host_magnitude_is_dropped() -> None:
     assert [r.mag for r in apply_text_guards(extraction, body).photometry] == [20.52]
 
 
+def test_41112_an_objects_catalogue_magnitudes_are_dropped() -> None:
+    body = (
+        "The magnitudes of J222746.80+384743.9 in SDSS-DR12 are g = 21.54 +/- 0.06 and r = "
+        "20.58 +/- 0.04, and i = 20.13 +/- 0.04, which can be transformed by Lupton 2005 "
+        "transformation into R = 20.31 +/- 0.11. The preliminary photometry of SDSS "
+        "J222746.80+384743.9 is provided below:\n\n"
+        "Date       UT start      t-T0     Exp.    Filter  OT     Err.      UL     Telescope\n"
+        "2025-07-13 19:59:02    0.14313    67*60     R     19.28  0.14     19.7      AS-32\n"
+    )
+    extraction = _llm(
+        41112,
+        photometry=[
+            {"filter": "g", "mag": 21.54},
+            {"filter": "r", "mag": 20.58},
+            {"filter": "i", "mag": 20.13},
+            {"filter": "R", "mag": 20.31},
+            {"filter": "R", "mag": 19.28},
+        ],
+    )
+    assert [r.mag for r in apply_text_guards(extraction, body).photometry] == [19.28]
+
+
+def test_46441_a_magnitude_read_from_a_table_of_galaxies_is_dropped() -> None:
+    body = (
+        "The optical transient was detected at a peak magnitude of 15.03+/-0.02 AB mag in "
+        "TESS' broadband filter. Additionally, below, we find two nearby extended objects in "
+        "LSDR11:\n\n"
+        '| Separation (") | Type | Mag g        | Mag r        | Mag i        | Mag z        '
+        "| photo_z       | p_cc   \n"
+        "| -------------- | ---- | ------------ | ------------ | ------------ | ------------ "
+        "| ------------- |------------- |\n"
+        "| 3.69           | DEV  | 24.21 ± 0.21 | 23.08 ± 0.12 | 21.95 ± 0.06 | 21.28 ± 0.05 "
+        "| 0.841 ± 0.208 |0.13|\n"
+    )
+    extraction = _llm(
+        46441,
+        photometry=[{"filter": "clear", "mag": 15.03}, {"filter": "g", "mag": 24.21}],
+    )
+    assert [r.mag for r in apply_text_guards(extraction, body).photometry] == [15.03]
+
+
 def test_41061_a_predicted_flux_density_is_dropped() -> None:
     body = (
         "Extrapolating the decay, the expected 350 GHz flux density at the time of our JCMT "

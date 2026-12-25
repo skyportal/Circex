@@ -449,7 +449,9 @@ def _plausible_mag(filter_name: str, mag: float) -> bool:
 # comparison star — can state magnitudes that are not the transient's (e.g. 44834's
 # "a red galaxy with g = 21.69 ..."). Photometry inside such a clause is excluded.
 _CONTAMINANT_RE = re.compile(
-    r"red\s+galaxy|host\s+galaxy|nearby\s+galaxy|underlying\s+galaxy"
+    # Word-bounded: the "Infrared Galaxy Survey" whose stars GCN 37250
+    # calibrates against is no red galaxy.
+    r"\bred\s+galaxy|host\s+galaxy|nearby\s+galaxy|underlying\s+galaxy"
     r"|background\s+galaxy|foreground\s+galaxy"
     # "the flux density of the galaxy core is ~4.4 mJy" (GCN 7193); "an
     # unrelated source 12" Northwest of the afterglow position with flux
@@ -1179,6 +1181,10 @@ def _cell_position(by: dict[str, str]) -> tuple[float, float] | None:
 # The columns that say which object a candidate table's row is.
 _IDENTITY_ROLES = frozenset({"iau_name", "name", "ra", "dec"})
 
+# A name cell saying there is no name: DECam's ATNAME "N/A" for a candidate
+# not yet reported to TNS (GCN 39992).
+_NO_NAME_RE: Final = re.compile(r"n/?a|none|null|nan|tbd|[-–—\s]*", re.IGNORECASE)
+
 
 def _row_identity(
     cells: list[str], roles: dict[int, str]
@@ -1191,15 +1197,19 @@ def _row_identity(
     columns, and either may be blank. The IAU name is the object's; a survey's
     internal name becomes an alias for it, and stands in when there is no IAU
     name yet, which is common for a fresh candidate. A cell of dashes ("--",
-    "–––-") holds no name, and a footnote mark is not part of one
-    ("ZTF25aceekrn*", GCN 42677).
+    "–––-") or one saying "N/A" holds no name -- read as one, GCN 39992's 13
+    candidates without a TNS name shared one light curve -- and a footnote mark
+    is not part of one ("ZTF25aceekrn*", GCN 42677).
     """
 
     def _named(role: str) -> list[str]:
         return [
             cells[idx].strip().rstrip("*†‡").strip()
             for idx in sorted(roles)
-            if roles[idx] == role and idx < len(cells) and re.search(r"\w", cells[idx])
+            if roles[idx] == role
+            and idx < len(cells)
+            and re.search(r"\w", cells[idx])
+            and not _NO_NAME_RE.fullmatch(cells[idx].strip().rstrip("*†‡").strip())
         ]
 
     named = _named("iau_name") + _named("name")
@@ -1576,6 +1586,84 @@ def _table_rows(
         yield j, cells
 
 
+# The columns that time a table's rows.
+_TIME_ROLES = frozenset({"abs_time", "rel_mid", "rel_hours", "rel_offset", "numeric_epoch"})
+# Columns a list of the galaxies around a transient carries and a light curve
+# does not: their photometric redshifts, the chance each is a coincidence, how
+# far each lies, which is the host (GCN 46441's "| Separation (\") | Type |
+# Mag g | ... | photo_z | p_cc |", GCN 27227's "HOST SEP | HOST MAG_i").
+_CATALOGUE_HEADER_RE: Final = re.compile(
+    r"photo[-_\s]?z|z[-_\s]?phot|\bp[-_\s]?cc\b|(?<![a-z])host|galax|separation|\bsep\b"
+    r"|\boffset|dist(?:ance)?\b",
+    re.IGNORECASE,
+)
+
+
+def _photometry_header(
+    line: str,
+) -> tuple[list[str], dict[int, str], dict[int, _BandColumn]] | None:
+    """(cells, column roles, band columns) of a pipe line heading a photometry table, or None.
+
+    It needs a mag or limit column plus at least one more recognized column
+    (filter / time), which keeps a stray prose line with a "|" from heading
+    one. A band column is a magnitude column: Rubin heads its own "g | unc_g"
+    (GCN 42707).
+    """
+    header = _pipe_cells(line)
+    roles = _classify_pipe_columns(header)
+    bands = {} if "filter" in roles.values() else _band_mag_columns(header)
+    if not ({"mag", "limit"} & set(roles.values()) or bands) or len(roles) + len(bands) < 2:
+        return None
+    return header, roles, bands
+
+
+def _catalogue_table(
+    text: str, at: int, header: list[str], roles: dict[int, str], bands: dict[int, _BandColumn]
+) -> bool:
+    """Whether the pipe table headed at offset `at` lists catalogued objects, not measurements.
+
+    A catalogue gives no time of observation, which a light curve always has,
+    and the rows of a survey's band columns name no candidate either: GCN
+    46441's two Legacy Survey galaxies beside its TESS transient, whose g, r, i
+    and z were read as the transient's eight magnitudes and, read first,
+    displaced the circular's own limit. An untimed table is one too when its
+    header carries a catalogue's columns, or when the sentence leading into it
+    is about a galaxy or a star other than the transient, as a magnitude in
+    prose would be.
+    """
+    values = set(roles.values())
+    if values & _TIME_ROLES or any(column.epoch_col is not None for column in bands.values()):
+        return False
+    if bands and not (values & {"iau_name", "name"} or {"ra", "dec"} <= values):
+        return True
+    if any(_CATALOGUE_HEADER_RE.search(cell) for cell in header):
+        return True
+    return _in_ranges(at, _contaminant_ranges(text))
+
+
+def catalogue_table_spans(text: str) -> list[tuple[int, int]]:
+    """Char ranges of the pipe tables in `text` that list catalogued objects (see above).
+
+    The table parser skips them; the text guards drop a row any extractor read
+    only from one.
+    """
+    lines = text.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    found: list[tuple[int, int]] = []
+    i = 0
+    while i < len(lines):
+        read = _photometry_header(lines[i]) if "|" in lines[i] else None
+        if read is None or not _catalogue_table(text, offsets[i], *read):
+            i += 1
+            continue
+        j = max(_table_end(lines, i), i + 1)
+        found.append((offsets[i], offsets[j]))
+        i = j
+    return found
+
+
 def parse_pipe_table_with_spans(
     text: str, trigger_time: datetime | None = None
 ) -> list[tuple[PhotometryExt, Span]]:
@@ -1627,14 +1715,13 @@ def parse_pipe_table_with_spans(
         if "|" not in lines[i]:
             i += 1
             continue
-        header = _pipe_cells(lines[i])
-        roles = _classify_pipe_columns(header)
-        bands = {} if "filter" in roles.values() else _band_mag_columns(header)
-        # Header needs a mag or limit column plus at least one more recognized column
-        # (filter / time) — guards against a stray prose line with a "|". A band
-        # column is a magnitude column: Rubin heads its own "g | unc_g" (GCN 42707).
-        if not ({"mag", "limit"} & set(roles.values()) or bands) or len(roles) + len(bands) < 2:
+        read = _photometry_header(lines[i])
+        if read is None:
             i += 1
+            continue
+        header, roles, bands = read
+        if _catalogue_table(text, offsets[i], header, roles, bands):
+            i = max(_table_end(lines, i), i + 1)
             continue
         rel_unit = next((_header_unit(header[k]) for k, r in roles.items() if r == "rel_mid"), None)
         offset_unit = next(

@@ -1013,6 +1013,169 @@ def test_a_capitalised_band_header_naming_g_or_z_is_sloan():
     assert rows[0].object_aliases == ["2290892"]
 
 
+def test_a_candidate_whose_tns_name_is_n_a_is_named_by_its_survey_id():
+    """GCN 39992: DECam's ATNAME is "N/A" for a candidate not yet on TNS. Read
+    as a name, it put 13 different candidates on one "N/A" light curve."""
+    from circex.extract.regex.mag_table import (
+        parse_pipe_table_with_spans,
+        parse_table_positions_with_spans,
+    )
+
+    body = (
+        "| TYPE | ID | ATNAME | RA | DEC | MAG_R | MAG_R_ERR | MAG_I | MAG_I_ERR | MAG_Z "
+        "| MAG_Z_ERR |\n"
+        "| -------- | ------- | --------- | ---------- | ---------- | ----- | ---- | ----- "
+        "| ---- | ----- | ---- |\n"
+        "| AGN_LIKE | 2291223 | N/A | 146.389563 | 13.131801 | 20.56 | 0.02 | 20.64 | 0.04 "
+        "| 20.52 | 0.05 |\n"
+        "| AGN_LIKE | 2292003 | N/A | 144.007084 | 9.336975 | 21.18 | 0.03 | 21.16 | 0.05 "
+        "| 21.6 | 0.11 |\n"
+        "| SN_LIKE | 2292854 | AT2025ggw | 142.67125 | 6.637349 | N/A  | N/A  | 20.75 | 0.04 "
+        "| 20.72 | 0.06 |\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert [(r.object_name, r.object_aliases, r.filter) for r in rows] == [
+        ("2291223", [], "r"),
+        ("2291223", [], "i"),
+        ("2291223", [], "z"),
+        ("2292003", [], "r"),
+        ("2292003", [], "i"),
+        ("2292003", [], "z"),
+        ("AT2025ggw", ["2292854"], "i"),
+        ("AT2025ggw", ["2292854"], "z"),
+    ]
+    assert [names for names, *_ in parse_table_positions_with_spans(body)] == [
+        ["2291223"],
+        ["2292003"],
+        ["AT2025ggw", "2292854"],
+    ]
+
+
+# GCN 46441, the Legacy Survey galaxies near its TESS transient.
+_GCN_46441_GALAXIES = (
+    "While we cannot rule out a stellar flare, we disfavour it based on the lack of stellar "
+    "source in Legacy Survey DR11 (LSDR11; Dey et al., 2019) within 21 arcseconds (the TESS "
+    "pixel scale) of the transient position.  Additionally, below, we find two nearby "
+    "extended objects in LSDR11:\n\n"
+    '| Separation (") | Type | Mag g        | Mag r        | Mag i        | Mag z        '
+    "| photo_z       | p_cc   \n"
+    "| -------------- | ---- | ------------ | ------------ | ------------ | ------------ "
+    "| ------------- |------------- |\n"
+    "| 3.69           | DEV  | 24.21 ± 0.21 | 23.08 ± 0.12 | 21.95 ± 0.06 | 21.28 ± 0.05 "
+    "| 0.841 ± 0.208 |0.13|\n"
+    "| 4.43           | REX  | 23.38 ± 0.08 | 22.32 ± 0.05 | 21.86 ± 0.04 | 21.74 ± 0.06 "
+    "| 0.501 ± 0.134 |0.10|\n\n"
+    "where p_cc is the probability of chance coincidence of each galaxy with the transient "
+    "(Bloom et al., 2002) and type is LSDR11's morphological classification.\n"
+)
+
+
+def test_a_table_of_catalogued_galaxies_is_not_photometry():
+    """GCN 46441: the two galaxies' g, r, i and z were read as eight magnitudes
+    of the transient, timed at its TESS detection."""
+    from circex.extract.regex.mag_table import catalogue_table_spans, parse_pipe_table_with_spans
+
+    assert parse_pipe_table_with_spans(_GCN_46441_GALAXIES) == []
+    ((start, end),) = catalogue_table_spans(_GCN_46441_GALAXIES)
+    table = _GCN_46441_GALAXIES[start:end]
+    assert table.startswith("| Separation") and "21.74 ± 0.06" in table
+    assert "where p_cc" not in table
+
+
+def test_an_untimed_band_table_naming_no_candidate_is_not_photometry():
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = "| Type | Mag g | Mag r |\n| --- | --- | --- |\n| DEV | 24.21 ± 0.21 | 23.08 ± 0.12 |\n"
+    assert parse_pipe_table_with_spans(body) == []
+
+
+def test_a_galaxy_table_no_longer_displaces_the_circulars_own_limit():
+    """GCN 46441's table in a Swift GRB's circular: read first, the galaxies'
+    magnitudes displaced the limit the circular states in prose."""
+    from circex.extract.protocol import Circular
+    from circex.extract.regex import RegexExtractor
+
+    body = (
+        "We observed the field of the Swift GRB 261026C with the 2m telescope starting at "
+        "2026-10-26 07:28 UTC. The Swift/XRT enhanced position is RA, Dec = 63.81375, -6.47389 "
+        "(J2000) with an uncertainty of 2.5 arcsec (Goad et al., GCN 46400).\n\n"
+        "No new source is detected within the XRT error circle down to r > 22.5 mag. Below, we "
+        "list the two nearby extended objects in the Legacy Survey DR11:\n\n"
+        + _GCN_46441_GALAXIES.split("LSDR11:\n\n", 1)[1]
+    )
+    extraction = RegexExtractor().extract(Circular(circular_id=1, subject="GRB 261026C", body=body))
+    assert [(r.filter, r.mag, r.limiting_mag) for r in extraction.photometry] == [("r", None, 22.5)]
+
+
+def test_a_table_of_candidates_hosts_is_not_their_photometry():
+    """GCN 27227 tabulates each DESGW candidate's host, "HOST SEP | HOST MAG_i",
+    and desgw-200224-i took its host's i = 21.47 at the host's position."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "We took 90 second i band exposures and repeated coverage of the area a second time to "
+        "rule out moving objects. The candidates from our first night of observations are "
+        "tabulated below:\n\n\n"
+        "TNS ID  | DESGW NAME    | RA |   DEC | MAG_i\n\n"
+        "2020dlt | desgw-200224-i | 172.183856 | -7.852997  | 21.47 +/- 0.05\n\n\n"
+        "Candidates with a host galaxy in SDSS or 2MASS have host galaxy properties tabulated "
+        "below:\n\n\n"
+        "TNS ID  | DESGW NAME    | HOST ID | HOST RA   | HOST DEC | HOST SEP (°) |  HOST MAG_i "
+        "| Host Redshift | SOURCE\n\n"
+        "2020dlt | desgw-200224-i | 1237671140940252161 | 172.183362 | -7.853086  | 1.79 | 21.47 "
+        "| 0.188+/- 0.041 | SDSS\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert [(r.object_name, r.mag, r.mag_error, r.ra) for r in rows] == [
+        ("desgw-200224-i", 21.47, 0.05, 172.183856)
+    ]
+
+
+def test_an_untimed_table_in_a_passage_about_a_host_galaxy_is_not_photometry():
+    # As a magnitude in the same passage would be.
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "The host galaxy has the following magnitudes in our stacked images:\n\n"
+        "| Filter | Mag (AB) |\n| ------ | -------- |\n| r | 22.10 +/- 0.05 |\n"
+    )
+    assert parse_pipe_table_with_spans(body) == []
+
+
+def test_a_timed_table_after_host_subtraction_is_still_read():
+    """GCN 26500: the lead-in names the host galaxy, but the table is timed, and
+    it is the transient's light curve after the host was subtracted."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "We obtained a series of 180s exposures in ugri filters finding the following "
+        "magnitudes (AB)\nafter host galaxy subtraction using SDSS images:\n\n"
+        "JD         | mag    | err  | filter\n"
+        "2458836.69 | 19.62  | 0.10 | g\n"
+        "2458836.70 | 19.61  | 0.11 | g\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert [(r.filter, r.mag) for r in rows] == [("g", 19.62), ("g", 19.61)]
+
+
+def test_an_infrared_galaxy_survey_is_no_red_galaxy():
+    """GCN 37250 calibrates against "VISTA Kilo-Degree Infrared Galaxy Survey
+    (VIKING) stars": a "red galaxy" inside "Infrared Galaxy" lost its J limit."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "At the candidate position given by EP/FXT, we detect no uncatalogued sources in "
+        "J-band. Using nearby VISTA Kilo-Degree Infrared Galaxy Survey (VIKING) stars for "
+        "preliminary calibration we derive the following limiting magnitudes, not corrected "
+        "for Galactic extinction:  \n\n\n"
+        "Filter | Mag (Vega)     | Total exposure time (s) \n"
+        "-------|----------------|-------------------------\n"
+        "J      | >21.3          | 1800\n"
+    )
+    (row,) = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert (row.filter, row.mag, row.limiting_mag) == ("J", None, 21.3)
+
+
 def test_a_colour_column_is_no_band_and_an_id_is_an_alias():
     """GCN 39318: DECam GW-MMADS gives "mag_i | mag_i_err | mag_r-mag_i"; the
     colour was read as the magnitude, and the survey's id was dropped."""

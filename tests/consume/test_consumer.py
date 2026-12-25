@@ -367,6 +367,35 @@ def test_a_stored_row_whose_epoch_is_rederived_is_not_reposted() -> None:
     assert (result.photometry_posted, result.photometry_skipped) == (1, 1)
 
 
+def test_two_circulars_vega_points_are_kept_alike_in_a_session_and_after_a_restart() -> None:
+    # GRB 251013C: GCN 42230's R=15.84 (Vega), then GCN 42333's R=15.86 and
+    # R=15.84 (Vega) from another telescope, 6.8 and 1.3 min earlier. After a
+    # restart SkyPortal serves 42230's point back in AB, as R=16.05; the time
+    # alone dropped both of 42333's there, and the session its R=15.84.
+    from circex.schema import PhotometryExt
+
+    def vega(mjd: float, mag: float) -> PhotometryExt:
+        return PhotometryExt(filter="R", mag=mag, mag_error=0.05, mag_system="Vega", obs_mjd=mjd)
+
+    epoch = 60961.82493
+    first = [vega(epoch, 15.84)]
+    second = [vega(epoch - 6.8 / 1440, 15.86), vega(epoch - 1.3 / 1440, 15.84)]
+    session = _run(
+        {42230: _extraction(42230, first), 42333: _extraction(42333, second)},
+        [_record(42230), _record(42333)],
+    )
+    assert [r.photometry_posted for r in session] == [1, 2]
+    restart = _restart(second, 42333, [_stored(epoch, 16.05, 42230)], "bessellr")
+    assert (restart.photometry_posted, restart.photometry_skipped) == (2, 0)
+
+
+def test_two_circulars_ab_points_are_still_compared_after_a_restart() -> None:
+    # A stored AB point is held against a row in AB as it was in the session.
+    rows = [_row("r", _T0 + 5 / 1440, mag=19.52), _row("r", _T0 - 5 / 1440, mag=19.60)]
+    result = _restart(rows, 2, [_stored(_T0, 19.52, 1)], "sdssr")
+    assert (result.photometry_posted, result.photometry_skipped) == (1, 1)
+
+
 def test_a_stored_point_takes_one_row_of_its_circular_whichever_comes_first() -> None:
     # The row 7 min after the stored one comes first; the stored point is
     # still the exact row's, so the sibling is posted.

@@ -157,10 +157,45 @@ def test_the_circulars_own_value_beside_a_citation_stays_its_own(text: str, valu
             "of i > 24.2.",
             "24.2",
         ),
+        # GCN 40779: a catalogue's value in a bracket after its name.
+        (
+            "noted a rebrightening of ~0.3 mag of the SIMBAD object [VV2006] J131446.6+544804 "
+            "compared to SDSS (r = 18.66 +/- 0.02) and PanStarrs (r = 18.65 +/- 0.01) surveys",
+            "18.66",
+        ),
+        (
+            "noted a rebrightening of ~0.3 mag of the SIMBAD object [VV2006] J131446.6+544804 "
+            "compared to SDSS (r = 18.66 +/- 0.02) and PanStarrs (r = 18.65 +/- 0.01) surveys",
+            "18.65",
+        ),
+        # GCN 533: the depth of a survey, in a bracket after its name.
+        (
+            "From comparison with DSS-I, we found no obvious optical GRB\ncounterparts in this "
+            "part of the errorbox down to the limit of DSS\n(R~19.5).",
+            "19.5",
+        ),
     ],
 )
 def test_an_archival_or_catalogued_value_is_archival(text: str, value: str) -> None:
     assert _kind(text, value) == "archival"
+
+
+# GCN 41112, whose own result is a Kitab limit and an AS-32 detection in a table.
+GCN_41112 = (
+    "However, our searches revealed one known, but brightened optical source "
+    "J222746.80+384743.9 from the SDSS-DR12 catalog found within the localization of "
+    "EPF_J222746.7+384738 (90% error radius is 10 arcsec). The magnitudes of "
+    "J222746.80+384743.9 in SDSS-DR12 are g = 21.54 +/- 0.06 and r = 20.58 +/- 0.04, and i = "
+    "20.13 +/- 0.04, which can be transformed by Lupton 2005 transformation into R = 20.31 "
+    "+/- 0.11. The preliminary photometry of SDSS J222746.80+384743.9 is provided below:"
+)
+
+
+@pytest.mark.parametrize("value", ["21.54", "20.58", "20.13", "20.31"])
+def test_41112_an_objects_catalogue_magnitudes_and_their_conversion_are_archival(
+    value: str,
+) -> None:
+    assert _kind(GCN_41112, value) == "archival"
 
 
 def test_39218_what_the_source_brightened_to_is_its_own() -> None:
@@ -202,6 +237,20 @@ def test_39218_what_the_source_brightened_to_is_its_own() -> None:
             "Performing differential photometry relative to the Pan-STARRS catalog magnitudes "
             "results in an afterglow brightness of g~20.7 mag.",
             "20.7",
+        ),
+        # GCN 7550: the afterglow's own magnitude, calibrated against a catalogue.
+        (
+            "We have observated the field of GRB080330\n(Mao et al. GCN 7537)  in R band with "
+            "TNT\nat Xinglong observatory, the magnitude of afterglow \nderieved from "
+            "USNO-b1.0 is R=20.4+/-0.2",
+            "20.4",
+        ),
+        # GCN 40779: what the catalogued object brightened to.
+        (
+            "compared to SDSS (r = 18.66 +/- 0.02) and PanStarrs (r = 18.65 +/- 0.01) surveys. "
+            "We obtained 1 minute of observation in r-band and measured a magnitude of r = "
+            "18.37 +/- 0.07, consistent with the T120 measurements on 2025-06-12.",
+            "18.37",
         ),
     ],
 )
