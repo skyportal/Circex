@@ -27,7 +27,7 @@ import math
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping
+from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
@@ -1256,14 +1256,7 @@ class _Position:
     # The counterpart the circular reports at these coordinates of the event's
     # (see _paragraph_candidate), if it names one.
     names: str | None = None
-
-    @property
-    def key(self) -> tuple[bool, float, int, int]:
-        # The error decides before anything else. Ranking by text cues and
-        # gather order first let a 29-arcsec ECLAIRs or a 10-arcsec EP-FXT
-        # position beat the 0.5-arcsec optical counterpart whenever its circular
-        # happened to be gathered first.
-        return (self.precise, -self.effective, self.score, self.order)
+    quantum: float = 0.0  # the rounding of the written coordinates [deg]
 
     @property
     def refined(self) -> bool:
@@ -1298,9 +1291,14 @@ _REGION_CUES = re.compile(
     r"|\bcent(?:er|re)d?\s+(?:on|at)\b"
     r"|\b(?:WXT|XRT|FXT|MXT|ECLAIRs|BAT|GBM|LAT|GRM|IPN|Fermi|Swift|SVOM|EP)\b[\w/ -]{0,15}?"
     r"\b(?:position|localization|localisation)\b"
+    r"|\b(?:position|localization|localisation)\s+of\s+(?:the\s+)?(?:Swift/|Fermi[/-]|SVOM/)?"
+    r"(?:ECLAIRs|BAT|GBM|LAT|GRM|IPN|GECAM)\b"
     r"|\bEP[FW]_J\d{4}",
     re.IGNORECASE,
 )
+# The gamma-ray instruments among them: a localization of theirs is arcminutes
+# across or more, a region however its coordinates are quoted.
+_GAMMA_RAY_REGION = re.compile(r"\b(?:ECLAIR[sS]|BAT|GBM|LAT|GRM|IPN|GECAM|Fermi)\b")
 # How far before the coordinates to look for what they are the position of.
 _CUE_REACH = 200
 
@@ -1340,27 +1338,152 @@ def _x_ray_position(item: _Described, span: Span | None, error: float | None) ->
     return bool(_X_RAY_CUES.search(before) or _X_RAY_CUES.search(paragraph))
 
 
+# A sentence ends at a full stop before a capital or a bracket, or at a blank
+# line; an initial, "et al." or "Dec." ends none.
+_SENTENCE_END = re.compile(
+    r"(?<!\b[A-Za-z])(?<!\bal)(?<!\bDec)(?<!\bDecl)\.(?=\s+[A-Z(\[])|\n[ \t]*\n"
+)
+# How far back the sentence leading into coordinates is read.
+_SENTENCE_REACH = 400
+# A sentence reporting a find: a verb of finding, and the one object found. An
+# X-ray or radio source is no optical astrometry, and "two uncatalogued
+# sources" (GCN 39700) are not one object.
+_FINDING = re.compile(
+    r"\b(?:detect(?:s|ed)?|identif(?:y|ies|ied)|f(?:i|ou)nds?|found|notice[sd]?"
+    r"|reveal(?:s|ed)?|discover(?:s|ed)?|see|saw|seen)\b",
+    re.IGNORECASE,
+)
+_FOUND_OBJECT = re.compile(
+    r"(?<!X-ray )(?<!X-ray-)(?<!radio )"
+    r"\b(?:source|object|transient|candidate|counterpart|afterglow)\b",
+    re.IGNORECASE,
+)
+# ...and one reporting that nothing new was found: "We do not detect any source
+# within the error box of" (GCN 45589), "No new transients ... except for one
+# source within the localisation region" (GCN 40643), "a brightening,
+# catalogued, and seemingly round source" (GCN 40360, a known QSO). "Not
+# present in the archival Pan-STARRS images" (GCN 39027) describes what was
+# found.
+_FOUND_NOTHING = re.compile(
+    r"\bno(?:\s+[\w-]+){0,3}?\s+(?:source|object|transient|candidate|counterpart|afterglow)s?\b"
+    r"|(?:\b(?:not|never|nor)|n['’]t)\s+(?:[\w-]+\s+){0,2}?"
+    r"(?:detect|identif|f(?:i|ou)nd|see|seen|notice|reveal)"
+    r"|\b(?:nothing|none|catalog(?:u)?ed|known)\b",
+    re.IGNORECASE,
+)
+# ...or one it doubts, or that was there before, before or after the
+# coordinates: GCN 43553's "we tentatively identify a low significance source"
+# (2.6 sigma; GCN 43570 observed GCN 43555's instead, 13 arcsec away), GCN
+# 41000's "bright stellar-like source with the coordinates ... also presented
+# in the archival images".
+_DOUBTED = re.compile(
+    r"\btentative(?:ly)?\b|\blow[\s-]+significance\b|\bmarginal(?:ly)?\b"
+    r"|(?<!not )\b(?:also\s+)?present(?:ed)?\s+in\s+(?:the\s+)?(?:[\w-]+\s+){0,2}?"
+    r"(?:archival|template|reference)\b",
+    re.IGNORECASE,
+)
+# Words placing what was found inside a region: "we clearly detect a source
+# inside the error circle of", "consistent with the FXT 20 arcsec error circle",
+# "at the edge of the EP/WXT error circle", "lying on the 20th percentile
+# contour of the GBM localisation map" (GCN 43514). The region cue follows them.
+_LIES_IN = re.compile(
+    r"\b(?:within|inside|in|at|consistent\s+with|compatible\s+with|coinciden\w*\s+with"
+    r"|(?:at|near|on)\s+the\s+(?:[\w-]+\s+){0,2}?(?:edge|border|rim|contour)\s+of)"
+    r"\s+(?:the\s+|an?\s+)?(?:[\w/.+'’-]+\s+){0,5}$",
+    re.IGNORECASE,
+)
+# Region cues that name a region's centre whatever the sentence finds.
+_CENTRE_CUES = re.compile(r"\bcent(?:er|re)d?\s|\bEP[FW]_J", re.IGNORECASE)
+
+
+def _reports_finding(text: str) -> bool:
+    return _FINDING.search(text) is not None and _FOUND_OBJECT.search(text) is not None
+
+
+def _sentence_around(body: str, span: Span) -> tuple[str, str]:
+    """The sentence holding the coordinates at `span`: what leads into them, and
+    what follows them up to its end."""
+    lead = body[: span.start].rstrip()
+    start = max(0, len(lead) - _SENTENCE_REACH)
+    for brk in _SENTENCE_END.finditer(lead, start):
+        start = brk.end()
+    end = _SENTENCE_END.search(body, span.end, span.end + _SENTENCE_REACH)
+    return lead[start:], body[span.end : end.start() if end else span.end + _SENTENCE_REACH]
+
+
+def _places_what_it_finds(sentence: str, tail: str) -> bool:
+    """Whether a sentence leading into coordinates gives them for an object it finds.
+
+    A region named on the way says where that object lies, not where the
+    coordinates are: "we clearly detect a source inside the error circle of the
+    Swift/XRT X-ray afterglow (Osborne et al., GCN 40950) at coordinates"
+    (GCN 40953), "Consistent with the position of the X-ray source detected by
+    XRT ... and the EP/FXT localization, we notice a source at coordinates"
+    (GCN 40160). Read as a region, the counterpart's arcsecond astrometry lost
+    to the 3-20 arcsec X-ray position. A region's centre stays one ("centered
+    at", an EPF_J source name), and so do coordinates in a bracket opened
+    after the region's name: MASTER's "we found 1 optical transient within
+    Swift error-box (ra=198.683 dec=5.03833 r=0.05)" (GCN 39065) gives the
+    box, and in GCN 40132's "one faint object is detected inside the EP/FXT
+    error circle (at coordinates ...)" it cannot be told which. `tail` is the
+    rest of the sentence, after the coordinates.
+    """
+    if _FOUND_NOTHING.search(sentence) or _DOUBTED.search(sentence) or _DOUBTED.search(tail):
+        return False
+    regions = list(_REGION_CUES.finditer(sentence))
+    last = regions[-1] if regions else None
+    if last is not None and _CENTRE_CUES.match(last.group()):
+        return False
+    after = sentence[last.end() :] if last is not None else sentence
+    if _reports_finding(after):
+        # "Within the SVOM/ECLAIRs error box, we detect a bright uncatalogued
+        # source at" (GCN 39915).
+        return True
+    if last is None:
+        return False
+    before = sentence[: last.start()]
+    return (
+        _reports_finding(before)
+        and _LIES_IN.search(before[-80:]) is not None
+        and after.rfind("(") <= after.rfind(")")
+    )
+
+
 def _reads_as_counterpart(item: _Described, span: Span | None, *, default: bool) -> bool:
     """Whether coordinates quoted with no error are a counterpart's own astrometry.
 
     The words nearest before them decide: "we detect a point-like near-infrared
     source at" places the counterpart, "centered on the EP-WXT position" restates
     an X-ray position, and "an optical transient within the error box (ra=...)"
-    is read as the region, to be safe. With no such words, the subject decides,
-    and then `default`: a candidate's own position is a transient's.
+    is read as the region, to be safe. A region named in a sentence that finds
+    an object and places it there is where that object lies (see
+    _places_what_it_finds). With no such words, the subject decides, and then
+    `default`: a candidate's own position is a transient's.
     """
     if span is not None:
         before = item.body[max(0, span.start - _CUE_REACH) : span.start]
         counterpart = max((m.end() for m in _COUNTERPART_CUES.finditer(before)), default=-1)
         region = max((m.end() for m in _REGION_CUES.finditer(before)), default=-1)
         if region > counterpart:
-            return False
+            return _places_what_it_finds(*_sentence_around(item.body, span))
         if counterpart >= 0:
             return True
     subject = str(item.record.get("subject") or "")
     if _COUNTERPART_CUES.search(subject) and not _REGION_CUES.search(subject):
         return True
     return default
+
+
+def _quotes_gamma_ray_region(item: _Described, span: Span | None) -> bool:
+    """Whether coordinates quoted with no error are a gamma-ray localization's
+    centre: "The Fermi/LAT localization (Depalo et al., GCN Circ. 43844) at RA =
+    42.05, Dec = 8.033" (GCN 43854), "With the localization of ECLAIRs (RA=
+    351.2451 deg, DEC= -80.3291 deg, GCN#44454)" (GCN 44470)."""
+    if span is None:
+        return False
+    before = item.body[max(0, span.start - _CUE_REACH) : span.start]
+    regions = list(_REGION_CUES.finditer(before))
+    return bool(regions) and _GAMMA_RAY_REGION.search(regions[-1].group()) is not None
 
 
 def _position(
@@ -1377,11 +1500,14 @@ def _position(
     `effective` is the stated error, or, with none stated, a stand-in: a
     counterpart's own coordinates count as optical astrometry, anything else
     ranks after every stated source-sized error. Coordinates rounded to a few
-    decimals are trusted no further than their rounding. `transient` says the
-    coordinates belong to a counterpart candidate (a TNS or survey name).
+    decimals are trusted no further than their rounding. A gamma-ray
+    localization quoted by its coordinates alone is a region all the same (see
+    _quotes_gamma_ray_region). `transient` says the coordinates belong to a
+    counterpart candidate (a TNS or survey name).
     """
     if ra is None or dec is None:
         return None
+    quantum = coordinate_quantum_deg(ra, dec, span.snippet if span else None)
     precise = error is None or error <= MAX_SOURCE_POSITION_ERROR_DEG
     if error is not None:
         assumed = error
@@ -1389,8 +1515,18 @@ def _position(
         assumed = _UNSTATED_COUNTERPART_ERROR_DEG
     else:
         assumed = MAX_SOURCE_POSITION_ERROR_DEG
-    effective = max(assumed, coordinate_quantum_deg(ra, dec, span.snippet if span else None))
-    return _Position(precise, effective, _position_score(item.record), -item.index, ra, dec, error)
+        precise = precise and not _quotes_gamma_ray_region(item, span)
+    effective = max(assumed, quantum)
+    return _Position(
+        precise,
+        effective,
+        _position_score(item.record),
+        -item.index,
+        ra,
+        dec,
+        error,
+        quantum=quantum,
+    )
 
 
 # Two positions this close are one object reported twice: survey and afterglow
@@ -1399,6 +1535,9 @@ SAME_OBJECT_ARCSEC = 2.0
 # Two readings of one written position: a table row's coordinates and the
 # localization the extractor took from that same row.
 _SAME_COORDINATES_ARCSEC = 0.5
+# Two written positions closer than this, or than their rounding, are the same
+# coordinates quoted twice [deg].
+_SAME_COORDINATES_DEG = 1.0 / 3600
 
 
 def _separation_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
@@ -1406,6 +1545,36 @@ def _separation_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> floa
     r1, d1, r2, d2 = map(math.radians, (ra1, dec1, ra2, dec2))
     h = math.sin((d2 - d1) / 2) ** 2 + math.cos(d1) * math.cos(d2) * math.sin((r2 - r1) / 2) ** 2
     return math.degrees(2 * math.asin(min(1.0, math.sqrt(h)))) * 3600.0
+
+
+def _with_restated_errors(positions: Sequence[_Position]) -> list[_Position]:
+    """`positions`, giving coordinates quoted with no error, and read as no
+    counterpart's, the region's error another circular states for them.
+
+    A circular quoting a localization by its coordinates alone quotes a
+    region: GCN 42731 gives GRB 251117A's "RA=331.30, Dec = 5.57", which GCN
+    42729 states to 0.72 deg (Fermi-LAT), and GCN 43854 the LAT's "RA = 42.05,
+    Dec = 8.033" (0.5 deg, GCN 43844). With the stand-in error each placed a
+    source on the region's centre. Coordinates agreeing to their rounding are
+    the same ones.
+    """
+    regions = [q for q in positions if q.error is not None and not q.precise]
+    out: list[_Position] = []
+    for p in positions:
+        if p.error is None and p.effective >= MAX_SOURCE_POSITION_ERROR_DEG:
+            same = [
+                q.error
+                for q in regions
+                if q.error is not None
+                and q.order != p.order
+                and _separation_arcsec(p.ra, p.dec, q.ra, q.dec)
+                <= max(_SAME_COORDINATES_DEG, p.quantum + q.quantum) * 3600.0
+            ]
+            if same:
+                error = max(same)
+                p = replace(p, precise=False, effective=max(error, p.quantum), error=error)
+        out.append(p)
+    return out
 
 
 def _witnesses(
@@ -1420,9 +1589,39 @@ def _witnesses(
     )
 
 
+def _within(a: _Position, b: _Position) -> bool:
+    """Whether two positions lie within each other's errors."""
+    return _separation_arcsec(a.ra, a.dec, b.ra, b.dec) <= (a.effective + b.effective) * 3600.0
+
+
+def _best_position(positions: Sequence[_Position]) -> _Position:
+    """The position to give an object: the best by error and then, between
+    equally good ones, the one inside the most other circulars' positions.
+
+    Three optical positions of GRB 250625A came with no error, so with the same
+    1-arcsec stand-in: GCN 40828's, inside the 1.9- and 2.3-arcsec XRT
+    positions of GCN 40825 and 40827, GCN 40843's 4 arcsec off both, and GCN
+    40839's 11 arcsec off. Text cues and gather order picked GCN 40843's. A
+    position whose error is stated still ranks by it alone: an X-ray error,
+    onboard ones above all, can understate it (GCN 39754's fading optical
+    counterpart lies 83 arcsec from GCN 39752's 25-arcsec SVOM/MXT position).
+    """
+    evidence = [p for p in positions if p.precise and p.effective < MAX_SOURCE_POSITION_ERROR_DEG]
+
+    def rank(p: _Position) -> tuple[bool, float, int, int, int]:
+        # The error decides before anything else. Ranking by text cues and
+        # gather order first let a 29-arcsec ECLAIRs or a 10-arcsec EP-FXT
+        # position beat the 0.5-arcsec optical counterpart whenever its circular
+        # happened to be gathered first.
+        inside = sum(q.order != p.order and _within(p, q) for q in evidence)
+        return (p.precise, -p.effective, inside, p.score, p.order)
+
+    return max(positions, key=rank)
+
+
 def _source_at(obj_id: str, positions: list[_Position], group_ids: list[int]) -> SourceUpsert:
     """The source for an object at the best of the positions the circulars give it."""
-    best = max(positions, key=lambda p: p.key)
+    best = _best_position(positions)
     return SourceUpsert(
         id=obj_id,
         ra=best.ra,
@@ -2105,11 +2304,13 @@ def aggregate_event(
             f"no source created at a circular's coordinates."
         )
     elif event_positions:
-        best_event = max(event_positions, key=lambda p: p.key)
-        if best_event.error is not None and not best_event.precise:
+        event_positions = _with_restated_errors(event_positions)
+        best_event = _best_position(event_positions)
+        if not best_event.precise:
             # A region, not a counterpart; it still localizes the event.
+            region = best_event.error if best_event.error is not None else best_event.effective
             comments.append(
-                f"Position is an error region ({best_event.error:.3f} deg), not a counterpart; "
+                f"Position is an error region ({region:.3f} deg), not a counterpart; "
                 f"no source created."
             )
         elif event_id is not None and lacks_letter(event_id):

@@ -133,6 +133,35 @@ EP_46546 = (
             0.1 * ARCSEC,
             id="46255-vla-arcseconds",
         ),
+        pytest.param(
+            "An uncatalogued candidate is detected inside the Swift/BAT error circle at "
+            "ra=248.18018, dec=61.63347 (J2000), corresponding to:\n\nRA (J2000) = 16:32:43.2\n"
+            "Dec (J2000) = +61:38:00.5\nwith an uncertainty of 1.0 arcsec.\n\nThis source is not "
+            "present in the archival Legacy Survey.",
+            1.0 * ARCSEC,  # after the restatement a blank line down
+            id="39884-svom-vt-restated-a-paragraph-down",
+        ),
+        pytest.param(
+            "The localization of the best Alert is RA, Dec = 169.589, 3.346 (J2000). The "
+            "uncertainty on this position is 4.8 arcminutes at 90% C.L. which includes 2 "
+            "arcminutes of systematic uncertainty in quadrature.",
+            4.8 * ARCMIN,
+            id="39041-uncertainty-on-this-position",
+        ),
+        pytest.param(
+            'We also report the following, improved coordinates (0.3" accuracy):\n\n\n'
+            "RA(J2000) = 13:21:05.32\nDec(J2000) = +29:55:43.6\n\n\nA total of 4 spectra by 900 "
+            "s were secured",
+            0.3 * ARCSEC,  # stated in a bracket before the pair
+            id="43008-gtc-accuracy-before",
+        ),
+        pytest.param(
+            "After stacking the data from both modules, we detected an X-ray source with a "
+            'significance of S/N ≈ 5.5 at the position (with an uncertainty of 10"):\n\nRA = '
+            "11:22:52.1\nDec = -06:13:21.7\n\nNo X-ray source is reported at this position",
+            10 * ARCSEC,
+            id="44749-ep-fxt-uncertainty-before",
+        ),
     ],
 )
 def test_reads_the_stated_uncertainty(text: str, expected: float) -> None:

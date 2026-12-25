@@ -367,12 +367,14 @@ _KEYWORD = (
 )
 
 # "with a statistical uncertainty of 15.4 degrees", "radius of 9.81 arcmin",
-# "ERR= 2.42 arcmins", "Err: 5.64 deg".
+# "ERR= 2.42 arcmins", "Err: 5.64 deg", "The uncertainty on this position is
+# 4.8 arcminutes" (GCN 39041).
 _KEYWORD_FIRST_RE = re.compile(
     r"\b"
     + _QUALIFIER
     + _KEYWORD
-    + r"\b\s*(?:(?:of|is|=|:|equals?)\s*)?"
+    + r"\b\s*(?P<own>(?:on|of|for|in)\s+(?:this|its)\s+(?:position|localization|localisation)\s+)?"
+    + r"(?:(?:of|is|=|:|equals?)\s*)?"
     + _ABOUT
     + r"(?P<value>"
     + _NUMBER
@@ -568,6 +570,22 @@ _CONTINUES_POSITION_RE = re.compile(
 )
 
 
+# An error stated in a bracket after the noun that introduces the pair, just
+# before it: "the following, improved coordinates (0.3" accuracy):" (GCN
+# 43008), "an X-ray source ... at the position (with an uncertainty of 10"):"
+# (GCN 44749).
+_LEAD_IN_ERROR_RE = re.compile(
+    r"\b(?:coordinates|position)\s*\(\s*(?:with\s+an?\s+)?(?:"
+    r"(?:(?:positional|astrometric|position)\s+)?(?:uncertainty|accuracy|error)\s*"
+    r"(?:(?:of|is|=|:)\s*)?" + _ABOUT + r"(?P<v1>" + _NUMBER + r")\s*(?P<u1>" + _ANGLE_UNIT + r")"
+    r"|" + _ABOUT + r"(?P<v2>" + _NUMBER + r")\s*(?P<u2>" + _ANGLE_UNIT + r")\s*"
+    r"(?:(?:positional|astrometric)\s+)?(?:uncertainty|accuracy|error)"
+    r")[^()]{0,30}\)[\s:]*$",
+    re.IGNORECASE,
+)
+_LEAD_IN_REACH = 120
+
+
 def _unit_to_degrees(value: float, unit: str) -> float:
     unit = unit.lower().replace(" ", "").replace("-", "")
     if unit.startswith(("arcmin", "amin")) or unit in ("'", "′", "’"):
@@ -738,9 +756,15 @@ def _error_region_end(text: str, span: Span, own: re.Match[str] | None) -> int:
             break
 
     # So does the end of the sentence, unless the next one goes on about the
-    # same position; a full stop inside a restated pair ("R.A.") is no end.
+    # same position; a full stop inside a restated pair ("R.A.") is no end,
+    # and nor is a blank line before one: GCN 39884 gives "ra=248.18018,
+    # dec=61.63347 (J2000), corresponding to:", the sexagesimal form a blank
+    # line down, and only then "with an uncertainty of 1.0 arcsec".
     for brk in _SENTENCE_BREAK_RE.finditer(text, span.end, end):
-        if any(lo <= brk.start() < hi for lo, hi in restated):
+        if any(
+            lo <= brk.start() < hi or (brk.end() <= lo and not text[brk.end() : lo].strip())
+            for lo, hi in restated
+        ):
             continue
         if not _continues_position(text, brk.end()):
             return brk.start()
@@ -794,8 +818,10 @@ def parse_position_error(text: str, span: Span) -> float | None:
     Read from the pair's own text and what follows it, up to the next position
     that is not this one restated, the end of the sentence (unless the next
     one goes on about this position), a second paragraph break, or a few
-    hundred characters. An angle that sizes another region, such as the X-ray
-    error circle the position lies in, is not its error. Per-coordinate errors
+    hundred characters; failing that, from a bracket just before the pair
+    ("improved coordinates (0.3" accuracy):"). An angle that sizes another
+    region, such as the X-ray error circle the position lies in, is not its
+    error. Per-coordinate errors
     are folded into one circular radius by taking the largest, which never
     understates the region. None when the circular states no uncertainty.
 
@@ -826,7 +852,9 @@ def _stated_position_error(text: str, span: Span) -> float | None:
                 r"statistical|total|combined", qualifier
             ):
                 continue  # a systematic term on its own is a component, not the radius
-            if _measures_another_region(text, match.start("value"), span.start):
+            # "The uncertainty on this position is" names its own position.
+            names_own = bool(match.groupdict().get("own"))
+            if not names_own and _measures_another_region(text, match.start("value"), span.start):
                 continue
             # A value-first error says whose it is after its noun: "the 3
             # arcmin uncertainty of the WXT".
@@ -867,7 +895,17 @@ def _stated_position_error(text: str, span: Span) -> float | None:
         if bare is not None:
             errors.append(float(bare.group("value")))
     errors = [e for e in errors if 0.0 < e <= 180.0]
-    return max(errors) if errors else None
+    return max(errors) if errors else _lead_in_error(text, span)
+
+
+def _lead_in_error(text: str, span: Span) -> float | None:
+    """The uncertainty [deg] a bracket just before the pair states for it, or None."""
+    lead = _LEAD_IN_ERROR_RE.search(text, max(0, span.start - _LEAD_IN_REACH), span.start)
+    if lead is None:
+        return None
+    value, unit = lead.group("v1", "u1") if lead.group("v1") else lead.group("v2", "u2")
+    degrees = _unit_to_degrees(float(value), unit)
+    return degrees if 0.0 < degrees <= 180.0 else None
 
 
 # IPN triangulation error box, as the Konus-Wind/IPN circulars write it:

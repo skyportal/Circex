@@ -388,6 +388,208 @@ def test_a_restated_x_ray_field_centre_alone_is_never_refined() -> None:
     assert actions.source.position_error > OPTICAL_GRADE_ERROR_DEG
 
 
+# ---- a region named on the way to the coordinates of a source found in it ----
+
+GRB250704A = {
+    40950: _rec(
+        40950,
+        "GRB 250704A",
+        "GRB 250704A: Swift-XRT afterglow detection",
+        "A bright, fading source is detected inside the\nSVOM/ECLAIRs error region (Cao et al., "
+        "GCN 40934), which we propose as\nthe GRB afterglow. Using 2029 s of PC mode data and 2 "
+        "UVOT images, we\nfind an enhanced XRT position (using the XRT-UVOT alignment and\n"
+        "matching UVOT field sources to the USNO-B1 catalogue): RA, Dec =\n17.19414, -17.32397 "
+        "which is equivalent to:\n\nRA (J2000): 01h 08m 46.59s\nDec(J2000): -17d 19' 26.3\"\n\n"
+        "with an uncertainty of 2.8 arcsec (radius, 90% confidence).\n",
+    ),
+    40953: _rec(
+        40953,
+        "GRB 250704A",
+        "GRB 250704A: VLT/X-shooter afterglow discovery and spectroscopic redshift z = 1.091",
+        "In images taken with the acquisition camera, we clearly detect a source inside the "
+        "error circle of the Swift/XRT X-ray afterglow (Osborne et al., GCN 40950) at "
+        "coordinates (J2000):\n\n\nRA = 01:08:46.69\nDec = -17:19:25.87\n\n\nThe source is well "
+        "detected in the g, r, and z bands, and we measure a magnitude r = 20.48 +- 0.05 AB.\n",
+    ),
+}
+EP250416A = {
+    40154: _rec(
+        40154,
+        "EP250416a",
+        "EP250416a: Einstein Probe detection of an X-ray transient",
+        "A follow-up observation with the Follow-up X-ray Telescope (FXT) was performed "
+        "automatically. Within the WXT error circle, an uncatalogued X-ray source was detected "
+        "at R.A. = 256.4228 deg, DEC = 25.7755 deg (J2000) with an uncertainty of 20 arcsec in "
+        "radius (90% C.L. statistical and systematic).\n",
+    ),
+    40160: _rec(
+        40160,
+        "EP250416a",
+        "EP250416a: Gemini South-GMOS optical counterpart",
+        "We observed the field of the Einstein Probe (EP) transient EP250416a (Zhao et al., GCN "
+        "40154) using the Gemini South-GMOS in imaging mode.\n\nConsistent with the position of "
+        "the X-ray source detected by XRT (target ID 19721, PI J. Kennea; "
+        "https://www.swift.ac.uk/EP/) and the EP/FXT localization, we notice a source at "
+        "coordinates measured from the WCS-calibrated Gemini image:\n\n\nRA = 17:05:40.83\n"
+        "Dec = +25:46:31.5\n\n\nThis source had magnitude r = 22.8 +/- 0.1 (AB).\n",
+    ),
+}
+EP250125A = {
+    39027: _rec(
+        39027,
+        "EP250125a",
+        "EP250125a: Gemini-South optical afterglow discovery and redshift z = 2.89",
+        "A point-like object not present in the archival Pan-STARRS images of the field is "
+        "detected in both filters at coordinates (J2000), well within the 3 arcmin-radius WXT "
+        "error circle:\n\n\nRA = 11:41:27.39\nDec = -21:42:51.5\n\n\nFor this object, we measure "
+        "an AB magnitude r = 21.60 +- 0.03.\n",
+    ),
+    39028: _rec(
+        39028,
+        "EP250125a",
+        "EP250125a: a new X-ray transient detected by Einstein Probe",
+        "An autonomous observation was performed by the Follow-up X-ray Telescope (FXT) about "
+        "two minutes later. An uncatalogued source was detected at R.A. = 175.3639, DEC = "
+        "-21.7138 (J2000) with an uncertainty of about 20 arcsec (radius, 90% C.L. statistical "
+        "and systematic), which is consistent with the optical conterpart reported by Levan et "
+        "al., GCN 39027.\n",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("seed", "db", "optical"),
+    [
+        pytest.param(40953, GRB250704A, (17.194542, -17.323853), id="40953-inside-the-xrt-circle"),
+        pytest.param(40160, EP250416A, (256.420125, 25.775417), id="40160-consistent-with-fxt"),
+        pytest.param(39028, EP250125A, (175.364125, -21.714306), id="39027-well-within-wxt"),
+    ],
+)
+def test_a_source_found_inside_an_x_ray_circle_is_placed_at_its_own_coordinates(
+    seed: int, db: dict[int, dict[str, Any]], optical: tuple[float, float]
+) -> None:
+    """Read as the region's centre, each optical counterpart got the 72-arcsec
+    stand-in and the 2.8-20 arcsec X-ray position won."""
+    actions = _aggregate(seed, db)
+    assert actions.source is not None
+    assert _arcsec(actions.source.ra, actions.source.dec, *optical) < 0.5
+    assert actions.source.refined
+
+
+@pytest.mark.parametrize(
+    ("cid", "subject", "body"),
+    [
+        pytest.param(
+            39065,
+            "Swift GRB 250129A: Global MASTER-Net OT detection",
+            "On our second (60s exposure)  set , obtained 296 sec after tigger time at "
+            "2025-01-29 04:50:05 UT, we  found 1 optical transient within Swift error-box "
+            "(ra=198.683 dec=5.03833 r=0.05) brighter than  18.3.\n",
+            id="39065-the-error-box-in-brackets",
+        ),
+        pytest.param(
+            40132,
+            "EP250227a: Further NOT optical observations",
+            "In our April 5 observation, one faint object is detected inside the EP/FXT error "
+            "circle (at coordinates RA = 13:36:34.67, Dec = -13:49:23.18, magnitude r = 24.52 +- "
+            "0.23 AB). Its probability of a chance association with the X-ray localization is "
+            "large.\n",
+            id="40132-a-bracket-after-the-circle",
+        ),
+        pytest.param(
+            43553,
+            "EP260128a: Liverpool Telescope optical observations and possible counterpart",
+            "In the r’ stack and within the EP/FXT localisation, we tentatively identify a low "
+            "significance source at a position\n\nRA 08:33:18.17 (128.32569 deg)\nDec "
+            "-10:16:19.3 (-10.27202 deg)\n\nThe source is detected to ~2.6-sigma.\n",
+            id="43553-tentative",
+        ),
+        pytest.param(
+            41000,
+            "GRB 250706A: SAO RAS optical observations",
+            "In the XRT error circle (Moss et al., GCN 40988) we detected a bright \nstellar-like "
+            "source with the coordinates R.A. = 18:56:04.3, \nDec. = +32:19:13.5 (J2000.0) also "
+            "presented in the archival images.\n",
+            id="41000-an-archival-star",
+        ),
+        pytest.param(
+            40360,
+            "GRB 250506A: TRT optical observations",
+            "Within the Swift/XRT error circle (https://www.swift.ac.uk/SVOM/SVOM_FIELD00014/), a "
+            "brightening, catalogued, and seemingly round source is detected at coordinates\n\n\n"
+            "R.A. (J2000) = 14:38:34.03\nDec. (J2000) = +29:13:02.10\n",
+            id="40360-a-catalogued-qso",
+        ),
+    ],
+)
+def test_coordinates_a_find_does_not_vouch_for_stay_the_regions(
+    cid: int, subject: str, body: str
+) -> None:
+    actions = aggregate_event([_rec(cid, None, subject, body)], RegexExtractor())
+    assert actions.source is not None
+    assert actions.source.position_error == pytest.approx(MAX_SOURCE_POSITION_ERROR_DEG)
+    assert not actions.source.refined
+
+
+# ---- gamma-ray localizations quoted without their error --------------------
+
+GRB251117A = {
+    42729: _rec(
+        42729,
+        "GRB 251117A",
+        "GRB 251117A: Fermi-LAT detection",
+        "The best LAT on-ground location is found to be:\n\nRA, Dec = 331.30, 5.57 (J2000)\n\n"
+        "with an error radius of 0.72 deg (90 % containment, statistical error only).\n",
+    ),
+    42731: _rec(
+        42731,
+        "GRB 251117A",
+        "GRB 251117A: SVOM/GRM observation of a short burst",
+        "In addition, the position of this burst, as determined by Fermi/LAT (RA=331.30, Dec = "
+        "5.57, GCN #42729), is located at about 39.52 degrees from the SVOM optical axis, which "
+        "is inside the ECLAIRs field of view.\n",
+    ),
+}
+
+
+def test_a_localization_restated_without_its_error_places_no_source() -> None:
+    actions = _aggregate(42731, GRB251117A)
+    assert actions.source is None
+    assert any("error region (0.720 deg)" in c for c in actions.comments)
+
+
+@pytest.mark.parametrize(
+    ("cid", "subject", "body"),
+    [
+        pytest.param(
+            43854,
+            "GRB 260226A: NuSTAR detection of bright prompt emission",
+            "The Fermi/LAT localization (Depalo et al., GCN Circ. 43844) at RA =  42.05, Dec = "
+            "8.033 implies an offset from the NuSTAR boresight of 91-deg.\n",
+            id="43854-the-lat-localization",
+        ),
+        pytest.param(
+            44470,
+            "GRB 260504B: SVOM/GRM spectral analysis",
+            "With the localization of ECLAIRs (RA= 351.2451 deg, DEC= -80.3291 deg, GCN#44454), "
+            "the time-averaged spectrum from T0+0.10 to T0+0.34 s can be fitted by a power law.\n",
+            id="44470-the-localization-of-eclairs",
+        ),
+        pytest.param(
+            39041,
+            "GRB 250127A: SVOM detection of a long burst",
+            "The localization of the best Alert is RA, Dec = 169.589, 3.346 (J2000). The "
+            "uncertainty on this position is 4.8 arcminutes at 90% C.L. which includes 2 "
+            "arcminutes of systematic uncertainty in quadrature.\n",
+            id="39041-the-uncertainty-on-this-position",
+        ),
+    ],
+)
+def test_a_gamma_ray_localization_places_no_source(cid: int, subject: str, body: str) -> None:
+    actions = aggregate_event([_rec(cid, None, subject, body)], RegexExtractor())
+    assert actions.source is None
+
+
 # ---- the consumer's position memory ----------------------------------------
 
 
@@ -909,6 +1111,41 @@ GRB250625A = {
         "R.A (J2000.0)  =  17:26:01.56\n"
         "Dec. (J2000.0) = +22 16 12.3\n",
     ),
+    40827: _rec(
+        40827,
+        "GRB 250625A",
+        "GRB 250625A: Enhanced Swift-XRT position",
+        "we find an astrometrically corrected X-ray\nposition (using the XRT-UVOT alignment and "
+        "matching UVOT field sources\nto the USNO-B1 catalogue): RA, Dec = 261.50887, +22.26729 "
+        "which is equivalent\nto:\n\nRA (J2000): 17h 26m 2.13s\nDec (J2000): +22d 16' 02.3\"\n\n"
+        "with an uncertainty of 2.3 arcsec (radius, 90% confidence).\n",
+    ),
+    40828: _rec(
+        40828,
+        "GRB 250625A",
+        "GRB 250625A: SAO RAS possible optical afterglow",
+        "Withtin the enhanced XRT error circle (Beardmore et al., GCN 40827) \nwe detect single "
+        "object with the coordinates:\n\nR.A. (J2000.0) =  17:26:02.1\nDec. (J2000.0) = "
+        '+22:16:03.6\n +/- 0".3\nand brightness of R = 22.97 +/- 0.17, possible GRB OT.\n',
+    ),
+    40843: _rec(
+        40843,
+        "GRB 250625A",
+        'GRB 250625A: Osservatorio Astronomico "Nastro Verde" optical observations: detection '
+        "of an optical counterpart",
+        "We have detected a faint source at the enhanced position reported by Swift Burst Alert "
+        "Telescope (BAT) at following position\n\n\nRA (J2000.0)   17 26 02.13\nDec (J2000.0) "
+        "+22 16 07.7\n",
+    ),
+    40848: _rec(
+        40848,
+        "GRB 250625A",
+        "GRB 250625A: AbAO and INASAN Kislovodsk Optical Observations",
+        "We observed the field of GRB 250625A (Ferro et al., GCN 40825; Beardmore et al., GCN "
+        "40827) using the 0.7-meter AS-32 telescope of Abastumani Observatory (AbAO). We do not "
+        "detect the optical afterglow reported/followed by (Moskvitin et al., GCN 40828; Ruocco "
+        "et. al, GCN 40843) in the R-band co-add image.\n",
+    ),
 }
 
 
@@ -927,6 +1164,14 @@ def test_a_position_the_gathered_xrt_one_contradicts_does_not_move_the_source() 
     held = sky.objs["GRB250625A"]
     assert _arcsec(held["ra"], held["dec"], 261.50871, 22.26763) < 0.1
     assert _moves(sky.plans) == []
+
+
+def test_of_equally_good_positions_the_one_inside_the_others_wins() -> None:
+    """GCN 40843's position, 4 arcsec off both XRT positions and GCN 40828's
+    afterglow inside them, won on its subject's cue."""
+    actions = _aggregate(40848, GRB250625A)
+    assert actions.source is not None
+    assert _arcsec(actions.source.ra, actions.source.dec, 261.50875, 22.267667) < 0.5
 
 
 GRB250402A = {
