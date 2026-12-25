@@ -32,7 +32,8 @@ consumer); the mapping and poster are trigger-agnostic.
 
 | SkyPortal write | Source field | Notes |
 |---|---|---|
-| `POST /api/sources` `{id, ra, dec}` | `event.event_name` (normalized) → `id`; `localization.ra/dec` | id is the AT/GRB name with spaces removed. No source without a position **and** a name. |
+| `POST /api/sources` `{id, ra, dec, ra_err, dec_err}` | `event.event_name` (normalized) → `id`; `localization.ra/dec`; the position's effective error → `ra_err`/`dec_err` [deg] | id is the AT/GRB name with spaces removed. No source without a position **and** a name. The upsert of a source SkyPortal already holds sends no position (SkyPortal keeps the stored one but would re-index its healpix to the posted one). |
+| `PATCH /api/sources/{id}` `{ra, dec, ra_err, dec_err}` (optional) | a strictly better position of the same object | Moves a source; refused by SkyPortal for objects with candidates/alerts, which is expected. The consumer reads the stored `ra_err` to decide (see `aggregate.gate_position_moves`). |
 | `POST /api/photometry` per row | `obs_mjd`→`mjd`, `bandpass`→`filter`, `mag`→`mag`, `mag_error`→`magerr`, `limiting_mag`→`limiting_mag`, `mag_system`→`magsys` (lowercased), `telescope_canonical`→`instrument_id` (via map) | A row **without `obs_mjd` cannot be posted** (SkyPortal requires a time) — those go to a comment, not silently dropped. `is_detection=False` ⇒ `mag/magerr=null`, `limiting_mag` set. `provenance` for the row → `altdata.note`. |
 | `PATCH /api/sources/{id}` `{redshift, redshift_error}` | `redshift.redshift`, `redshift.redshift_error` | Only when a scalar redshift exists. **Bound redshifts** (`extraction_meta.notes` `redshift_bound:`) are **not** set here — they go to a comment (SkyPortal redshift is scalar). |
 | `POST /api/sources/{id}/comment` `{text}` | `provenance`, `extraction_meta.notes`, untimed rows | Audit trail: each posted value's source span, bound redshifts, and any row we couldn't time. |

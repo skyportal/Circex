@@ -134,15 +134,32 @@ def bandpass_for_frequency(ghz: float) -> str | None:
     return name if max(ghz / centre, centre / ghz) <= _MAX_FREQ_RATIO else None
 
 
+# "consistent with the position of the 10 GHz radio afterglow (Schroeder et
+# al., GCN 40518)" (GCN 40546): a frequency naming the source another circular
+# reported, which the measurement in hand is only compared with. "A limit of
+# ~30 microJy on the 9.8 GHz radio afterglow" (GCN 17361) cites no one and
+# keeps its frequency.
+_CITED_SOURCE_AFTER_RE = re.compile(
+    r"\s*(?:band\s+)?(?:radio\s+|VLA\s+|ATCA\s+|MeerKAT\s+)?(?:afterglow|counterpart|source"
+    r"|detection|transient|emission|position|localization|localisation)s?\b"
+    r"[^.;()]{0,40}?\((?=[^()]*(?:\bGCN|\bet\s+al\b|\bATel\b))",
+    re.IGNORECASE,
+)
+
+
 def _frequencies(text: str) -> list[float]:
     """Every frequency in `text`, in GHz, in order of appearance.
 
     A frequency introduced by a comparison belongs to some other instrument's
-    result being cited, not to the measurement in hand, so it is skipped.
+    result being cited, not to the measurement in hand, so it is skipped. So
+    is one naming the source another circular reported ("the 10 GHz radio
+    afterglow (Schroeder et al., GCN 40518)").
     """
     out: list[float] = []
     for match in _FREQ_RE.finditer(text):
         if _COMPARATIVE_RE.search(text[: match.start()]):
+            continue
+        if _CITED_SOURCE_AFTER_RE.match(text, match.end()):
             continue
         scale = 1.0e-3 if match.group(2).lower() == "mhz" else 1.0
         for token in re.split(r",|\band\b|&|/", match.group(1)):
@@ -186,6 +203,32 @@ def _row(
     return row
 
 
+# "We observed the location of the short-duration GRB 250520A (...) with the
+# MeerKAT radio telescope at 3.1 GHz for a total of 2 hours" (GCN 40546): the
+# one frequency a circular says it observed at.
+_OBSERVED_AT_RE = re.compile(
+    r"\b(?:observ\w*|imag\w*|monitor\w*)\b(?:[^.;()]|\([^()]*\)){0,200}?\b(?:at|centred\s+(?:at|on)"
+    r"|cent(?:er|re)d?\s+(?:at|on)|(?:central|observing)\s+frequency\s+of)\s+(?:a\s+)?",
+    re.IGNORECASE,
+)
+
+
+def _observing_frequency(text: str) -> float | None:
+    """The single frequency the circular says it observed at, in GHz, if it names one.
+
+    A circular naming two ("at 5.5 and 9 GHz"), or observing sentences at
+    different frequencies, names none: which one a value belongs to is then the
+    clause's to say.
+    """
+    found: set[float] = set()
+    for lead in _OBSERVED_AT_RE.finditer(text):
+        run = _FREQ_RE.match(text, lead.end())
+        if run is None:
+            continue
+        found.update(_frequencies(run.group(0)))
+    return found.pop() if len(found) == 1 else None
+
+
 def parse_radio_with_spans(text: str) -> list[tuple[PhotometryExt, Span]]:
     """Radio flux-density rows with Spans into the source text.
 
@@ -195,24 +238,26 @@ def parse_radio_with_spans(text: str) -> list[tuple[PhotometryExt, Span]]:
     the LLM path rather than paired by guesswork.
     """
     excluded = _contaminant_ranges(text)
-    rows = _parse_prose(text, excluded)
+    rows = _parse_prose(text, excluded, _observing_frequency(text))
     claimed = [(sp.start, sp.end) for _, sp in rows]
     rows.extend(_parse_lines(text, excluded, claimed))
     return sorted(rows, key=lambda pair: pair[1].start)
 
 
-def _parse_prose(text: str, excluded: list[tuple[int, int]]) -> list[tuple[PhotometryExt, Span]]:
+def _parse_prose(
+    text: str, excluded: list[tuple[int, int]], observed_at: float | None
+) -> list[tuple[PhotometryExt, Span]]:
     out: list[tuple[PhotometryExt, Span]] = []
     offset = 0
     for clause in _CLAUSE_SPLIT_RE.split(text):
         start = text.index(clause, offset)
         offset = start + len(clause)
-        out.extend(_parse_clause(clause, start, excluded))
+        out.extend(_parse_clause(clause, start, excluded, observed_at))
     return out
 
 
 def _parse_clause(
-    clause: str, base: int, excluded: list[tuple[int, int]]
+    clause: str, base: int, excluded: list[tuple[int, int]], observed_at: float | None
 ) -> list[tuple[PhotometryExt, Span]]:
     anchors = list(_ANCHOR_RE.finditer(clause))
     if not anchors:
@@ -233,6 +278,11 @@ def _parse_clause(
             continue
         unit = normalize_flux_unit(units[0].group(0))
         if unit is None:
+            continue
+        # "the flux density of the galaxy core is ~4.4 mJy" (GCN 7193): the
+        # object the value belongs to is named between the anchor and the unit.
+        value_start, value_end = base + anchor.start(), base + anchor.start() + units[0].end()
+        if any(value_start <= start < value_end for start, _ in excluded):
             continue
 
         anchor_end = anchor.end() - anchor.start()
@@ -256,6 +306,10 @@ def _parse_clause(
             freqs = _frequencies(segment)
             if len(freqs) != len(values):
                 freqs = clause_freqs
+            # A single value whose clause names no frequency of its own was
+            # measured at the one the circular observed at.
+            if not freqs and len(values) == 1 and observed_at is not None:
+                freqs = [observed_at]
             if len(freqs) != len(values):
                 continue
 

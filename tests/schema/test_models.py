@@ -257,3 +257,53 @@ def test_photometry_canonical_round_trips() -> None:
     assert dumped["instrument_canonical"] == "ALFOSC"
     rebuilt = PhotometryExt.model_validate(dumped)
     assert rebuilt.telescope_canonical == "NOT"
+
+
+# ---- date-only epochs ----
+
+
+def test_a_bare_date_is_a_flagged_midday_epoch() -> None:
+    p = PhotometryExt(filter="J", limiting_mag=19.63, obs_time="2026-11-27")
+    assert (p.obs_mjd, p.obs_time, p.obs_mjd_error) == (61371.5, "2026-11-27", 0.5)
+
+
+def test_a_date_restated_as_its_midnight_is_still_date_only() -> None:
+    p = PhotometryExt(filter="J", mag=17.08, obs_mjd=61395.0, obs_time="2026-12-21")
+    assert (p.obs_mjd, p.obs_time, p.obs_mjd_error) == (61395.5, "2026-12-21", 0.5)
+
+
+def test_an_mjd_with_a_fraction_beats_a_bare_date() -> None:
+    p = PhotometryExt(filter="r", mag=20.14, obs_mjd=61379.47, obs_time="2026-12-05")
+    assert p.obs_mjd == 61379.47
+    assert p.obs_time is not None and p.obs_time.startswith("2026-12-05T11:16:48")
+    assert p.obs_mjd_error is None
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"obs_time": "2026-12-16T00:00:00Z"},  # a clock time, even midnight
+        {"obs_mjd": 61390.0},  # an MJD alone is taken as written
+        {"obs_time": "2026 Dec 16.47"},  # a decimal day
+        {"obs_time": "2026-12-16T11:27:00Z", "obs_mjd": 61390.477},
+    ],
+)
+def test_a_stated_time_of_day_is_not_flagged(fields: dict[str, object]) -> None:
+    p = PhotometryExt.model_validate({"filter": "r", "mag": 20.0, **fields})
+    assert p.obs_mjd is not None
+    assert p.obs_mjd_error is None
+
+
+def test_an_explicit_epoch_uncertainty_is_kept() -> None:
+    p = PhotometryExt(filter="r", mag=20.0, obs_time="2026-12-16", obs_mjd_error=0.1)
+    assert p.obs_mjd_error == 0.1
+
+
+def test_a_date_only_epoch_round_trips() -> None:
+    p = PhotometryExt(filter="r", mag=20.0, obs_time="2026-12-16")
+    rebuilt = PhotometryExt.model_validate(p.model_dump(mode="json"))
+    assert (rebuilt.obs_mjd, rebuilt.obs_time, rebuilt.obs_mjd_error) == (
+        61390.5,
+        "2026-12-16",
+        0.5,
+    )

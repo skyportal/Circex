@@ -18,8 +18,13 @@ from circex.extract.regex.classification import (
     parse_xrf_subtype,
 )
 from circex.extract.regex.coords import (
+    POINT_PRECISION_DEG,
+    PRECISE_POSITION_ERROR_DEG,
     parse_coords_with_span,
     parse_ipn_error_box_with_span,
+    parse_later_coords_with_spans,
+    parse_position_error,
+    written_precision,
 )
 from circex.extract.regex.dates import parse_time_offsets_with_spans
 from circex.extract.regex.mag_table import (
@@ -43,13 +48,14 @@ from circex.extract.regex.regex_events import (
 )
 from circex.extract.regex.retraction import is_retraction
 from circex.extract.regex.telescope import parse_telescope_with_span
-from circex.extract.regex.xray import parse_xray_with_spans
+from circex.extract.regex.xray import parse_xray_with_spans, resolve_xray_epochs
 from circex.extract.timing import (
     resolve_inline_dates,
     resolve_inline_offsets,
     resolve_object_epochs,
     resolve_observation_epoch,
     resolve_relative_epochs,
+    resolve_row_epochs,
     resolve_stated_window,
 )
 from circex.schema import (
@@ -86,6 +92,44 @@ def _apply_telescope(
         row.telescope = name
         row.telescope_canonical = canonicalize_telescope(name)
         provenance.setdefault(f"photometry[{index}].telescope", span)
+
+
+def _precise_position(
+    body: str, first: tuple[tuple[float, float], Span]
+) -> tuple[tuple[float, float], Span, float | None]:
+    """The circular's position for the transient, with the error it states.
+
+    The first pair is the circular's position unless it states an error too
+    coarse to place a source and a later pair does better: an Einstein Probe
+    detection gives the WXT centre to 3 arcmin and then the FXT position of
+    the same source to 20 arcsec (GCN 46331). Kept on the WXT circle, every
+    follow-up that gathers only that circular posts nothing. A later pair
+    stating a fine error is preferred; failing one, a later pair stating no
+    error at all but written to arcseconds, which is how an optical follow-up
+    gives the source it found inside the X-ray circle it quoted first (GCN
+    46540). A later pair stating an error as coarse, or written no finer than
+    a gamma-ray centre (GCN 46402), is no better than the first.
+    """
+    (ra_dec, span) = first
+    error = parse_position_error(body, span)
+    if error is None or error <= PRECISE_POSITION_ERROR_DEG:
+        return ra_dec, span, error
+    unstated: tuple[tuple[float, float], Span] | None = None
+    for later_ra_dec, later_span in parse_later_coords_with_spans(body, span.end):
+        later_error = parse_position_error(body, later_span)
+        if later_error is not None and later_error <= PRECISE_POSITION_ERROR_DEG:
+            return later_ra_dec, later_span, later_error
+        precision = written_precision(body, later_span)
+        if (
+            later_error is None
+            and unstated is None
+            and precision is not None
+            and precision <= POINT_PRECISION_DEG
+        ):
+            unstated = (later_ra_dec, later_span)
+    if unstated is not None:
+        return unstated[0], unstated[1], None
+    return ra_dec, span, error
 
 
 def _apply_stated_mag_system(extraction: CircularExtraction, body: str) -> None:
@@ -158,8 +202,10 @@ class RegexExtractor(Extractor):
         localization: Localization | None = None
         coord_hit = parse_coords_with_span(body)
         if coord_hit is not None:
-            (ra, dec), loc_span = coord_hit
-            localization = Localization(ra=ra, dec=dec)
+            # The stated error is what tells an error circle from a counterpart:
+            # without it a GBM position good to 15 degrees reads as a point.
+            (ra, dec), loc_span, loc_error = _precise_position(body, coord_hit)
+            localization = Localization(ra=ra, dec=dec, ra_dec_error=loc_error)
             provenance["localization"] = loc_span
         if localization is None:
             # IPN triangulation error box. A Konus/IPN-localized burst gets its
@@ -213,7 +259,7 @@ class RegexExtractor(Extractor):
 
         # ---- redshift (point) ----
         redshift = None
-        z_hit = parse_redshift_with_span(body)
+        z_hit = parse_redshift_with_span(body, subject)
         if z_hit is not None:
             redshift, z_span = z_hit
             provenance["redshift"] = z_span
@@ -286,16 +332,31 @@ class RegexExtractor(Extractor):
         # relative offset is rounded ("~4.5 days post-burst") and only fills rows
         # still untimed. Both are no-ops when the circular states neither.
         _apply_stated_mag_system(extraction, body)
-        # Per-object first: a candidate's own paragraph times its rows, and only
-        # what that leaves untimed falls back to the circular's single epoch.
+        # A row's own line or sentence first, then a candidate's own paragraph,
+        # and only what those leave untimed falls back to the circular's single
+        # epoch.
+        per_row = resolve_row_epochs(extraction, body, circular.trigger_time, circular.published_at)
+        if per_row:
+            extraction.extraction_meta.notes.append(
+                f"observation epochs of {len(per_row)} photometry row(s) taken from the line "
+                "or sentence stating each"
+            )
         per_object = resolve_object_epochs(extraction, body)
         if per_object:
             extraction.extraction_meta.notes.append(
                 "observation epochs taken per object from the paragraph naming each"
             )
         resolve_observation_epoch(
-            extraction, body, circular.trigger_time, timed_per_object=per_object
+            extraction,
+            body,
+            circular.trigger_time,
+            timed_per_object=per_object | per_row,
+            published=circular.published_at,
         )
+        if resolve_xray_epochs(extraction, body):
+            extraction.extraction_meta.notes.append(
+                "X-ray rows timed from the exposure stated before each"
+            )
         resolve_inline_offsets(extraction, circular.body, circular.trigger_time)
         resolve_relative_epochs(extraction, circular.trigger_time)
         resolve_stated_window(extraction, circular.body)

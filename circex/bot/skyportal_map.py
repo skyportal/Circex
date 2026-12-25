@@ -12,13 +12,25 @@ comment, provenance -> altdata.note.
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
 import structlog
 
+from circex.bot.designations import (
+    canonical_designation,
+    designations_of_names,
+    is_designation,
+    is_gw_superevent,
+    is_known_designation,
+    is_neutrino,
+    is_survey_name,
+    is_tns,
+)
 from circex.extract.regex.mag_table import (
     infer_bandpass,
     infer_mag_system,
@@ -39,6 +51,17 @@ _MAGSYS = {"AB": "ab", "Vega": "vega", "STMag": "ab"}
 # never somewhere to put a source.
 MAX_SOURCE_POSITION_ERROR_DEG = 0.02
 
+# A position at least this good is a counterpart's own astrometry. Optical and
+# near-infrared positions are good to an arcsecond or better; the best X-ray
+# positions (Swift/XRT, EP-FXT, SVOM/MXT) are several arcseconds to an
+# arcminute. A source sitting at a position this good is on its counterpart and
+# is moved only onto a better one of the same object; one placed at a coarser
+# X-ray position sits on no counterpart (see aggregate.gate_position_moves).
+OPTICAL_GRADE_ERROR_DEG = 2.0 / 3600
+
+# A decimal number as written, not part of a sexagesimal "12:34:56.7" value.
+_DECIMAL_NUMBER: Final = re.compile(r"(?<![\d.:])[-+]?(\d+)\.(\d+)(?![\d.:])")
+
 
 def position_error_deg(extraction: CircularExtraction) -> float | None:
     """Stated semi-major uncertainty on the position [deg], if the circular gives one."""
@@ -49,8 +72,50 @@ def position_error_deg(extraction: CircularExtraction) -> float | None:
     return float(error) if isinstance(error, int | float) and error > 0 else None
 
 
-def _obj_id(extraction: CircularExtraction) -> str | None:
-    """SkyPortal source id from the event name. None if unnamed.
+def coordinate_quantum_deg(ra: float, dec: float, snippet: str | None) -> float:
+    """How far a position can be off from the decimals it is written with [deg].
+
+    "RA = 3.97 deg, Dec = -38.83 deg" places a source no better than half a unit
+    of the last decimal, 0.005 deg or 18 arcsec, whatever error is quoted beside
+    it. Only a coordinate written in decimal degrees in `snippet` counts: one
+    converted from sexagesimal carries the precision of its seconds, and
+    without the text there is no telling how many decimals were written.
+    """
+    if not snippet:
+        return 0.0
+
+    def quantum(value: float) -> float | None:
+        for match in _DECIMAL_NUMBER.finditer(snippet):
+            written = float(f"{match.group(1)}.{match.group(2)}")
+            if abs(written - abs(value)) < 1e-9:
+                return 0.5 * 10.0 ** -len(match.group(2))
+        return None
+
+    out = 0.0
+    if (ra_quantum := quantum(ra)) is not None:
+        # A step in right ascension is shorter on the sky away from the equator.
+        out = max(out, ra_quantum * math.cos(math.radians(dec)))
+    if (dec_quantum := quantum(dec)) is not None:
+        out = max(out, dec_quantum)
+    return out
+
+
+def effective_position_error_deg(extraction: CircularExtraction) -> float | None:
+    """The stated error, or the rounding of the written coordinates if that is coarser.
+
+    None when the circular states no error: what an unstated error means
+    depends on what the position is of, which only the aggregate can judge.
+    """
+    loc = extraction.localization
+    stated = position_error_deg(extraction)
+    if loc is None or loc.ra is None or loc.dec is None or stated is None:
+        return None
+    span = extraction.provenance.get("localization")
+    return max(stated, coordinate_quantum_deg(loc.ra, loc.dec, span.snippet if span else None))
+
+
+def _obj_name(extraction: CircularExtraction) -> str | None:
+    """The event name the source is keyed on, as the extraction states it.
 
     Prefers an AT/optical designation over a bare GRB/GW trigger when the
     extraction carries a list (the optical name is what SkyPortal keys on).
@@ -58,17 +123,62 @@ def _obj_id(extraction: CircularExtraction) -> str | None:
     if extraction.event is None or extraction.event.event_name is None:
         return None
     name = extraction.event.event_name
-    names = name if isinstance(name, list) else [name]
+    names = [n for n in (name if isinstance(name, list) else [name]) if is_designation(n)]
     optical = [n for n in names if re.match(r"(?i)^(AT|SN)\s?\d", n)]
-    chosen = optical[0] if optical else (names[0] if names else None)
-    return _as_source_id(chosen)
+    return optical[0] if optical else (names[0] if names else None)
+
+
+def _obj_id(extraction: CircularExtraction) -> str | None:
+    """SkyPortal source id from the event name. None if unnamed."""
+    return _as_source_id(_obj_name(extraction))
+
+
+def _names_gw_superevent(name: str | None) -> bool:
+    """Whether a stated event name ("LIGO/Virgo/KAGRA S250818k") is a GW candidate's."""
+    found = designations_of_names([name]) if name else []
+    return bool(found) and all(is_gw_superevent(d) for d in found)
+
+
+def _names_neutrino(name: str | None) -> bool:
+    """Whether a stated event name ("IceCube-250506A") is a neutrino alert's."""
+    found = designations_of_names([name]) if name else []
+    return bool(found) and all(is_neutrino(d) for d in found)
 
 
 def _as_source_id(name: str | None) -> str | None:
-    """A designation as SkyPortal keys it: "AT 2026abfp" -> "AT2026abfp"."""
-    if not name:
+    """A designation as SkyPortal keys it: "AT 2026abfp" -> "AT2026abfp".
+
+    SkyPortal matches ids case-sensitively, so the spelling is canonical too:
+    "EP261221A" -> "EP261221a", "SN 2026alij" -> "AT2026alij". Otherwise one
+    transient becomes as many objects as there are spellings of its name.
+    """
+    if not name or not is_designation(name):
+        # "-", "N/A", "none": a placeholder for a missing name, not a name.
         return None
-    return re.sub(r"[^A-Za-z0-9_;:+.-]", "", name) or None
+    return canonical_designation(name) or None
+
+
+def _row_obj_id(row: PhotometryExt) -> str | None:
+    """The object a photometry row names, preferring its IAU name to a survey's.
+
+    A candidate table may lead with the survey name ("GOTO26jjg") and give the
+    TNS one as an alias; the TNS name is the one the rest of the event's
+    circulars use, so it is the one the row's measurement belongs under. When
+    the name cell holds a placeholder ("-" for a candidate not yet on TNS), the
+    row's other name is the object's.
+    """
+    own = _as_source_id(row.object_name)
+    if own is not None and not is_survey_name(own):
+        return own
+    aliases = [d for a in row.object_aliases if (d := _as_source_id(a)) is not None]
+    tns = {d for d in aliases if is_tns(d)}
+    if len(tns) == 1:
+        return tns.pop()
+    if own is not None:
+        return own
+    known = [d for d in aliases if is_known_designation(d)]
+    fallback = known or aliases
+    return fallback[0] if fallback else None
 
 
 @dataclass(frozen=True)
@@ -79,13 +189,45 @@ class SourceUpsert:
     ra: float | None
     dec: float | None
     group_ids: list[int] = field(default_factory=list)
+    # Move an existing source here, since an upsert never changes a stored
+    # position. Set for a counterpart's own astrometry, good to within
+    # OPTICAL_GRADE_ERROR_DEG. The consumer sets or clears it by where the
+    # source already sits (see aggregate.gate_position_moves): only a strictly
+    # better position that agrees with the one in place moves it.
+    refined: bool = False
+    # How far off the position may be [deg]: the stated error, or the rounding
+    # of the written coordinates if coarser, or a stand-in for an unstated one.
+    # None when unknown. Sent as SkyPortal's ra_err/dec_err with the position,
+    # so a later run, or one after a restart, knows how good the stored one is.
+    position_error: float | None = None
+    # Whether a circular stated that error, rather than it standing in for one.
+    error_stated: bool = False
+    # SkyPortal already holds the source. Its upsert then sends no position:
+    # SkyPortal keeps the stored one but re-indexes the object's healpix to
+    # whatever ra/dec is posted, so a different one would misfile it. A move
+    # goes by the PATCH `refined` asks for.
+    exists: bool = False
+    # (ra, dec, error [deg]) of each position the other gathered circulars give
+    # for the object, so the consumer can tell whether they side with where it
+    # already sits when this position disagrees with it. Never sent.
+    witnesses: tuple[tuple[float, float, float], ...] = ()
 
-    def to_payload(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"id": self.id}
+    def position_payload(self) -> dict[str, Any]:
+        """The position fields, with the error as SkyPortal's ra_err/dec_err [deg]."""
+        out: dict[str, Any] = {}
         if self.ra is not None:
             out["ra"] = self.ra
         if self.dec is not None:
             out["dec"] = self.dec
+        if self.position_error is not None and out:
+            out["ra_err"] = self.position_error
+            out["dec_err"] = self.position_error
+        return out
+
+    def to_payload(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"id": self.id}
+        if not self.exists:
+            out.update(self.position_payload())
         if self.group_ids:
             out["group_ids"] = self.group_ids
         return out
@@ -161,10 +303,50 @@ class SkyPortalActions:
     # designation and position, so each becomes a source in its own right rather
     # than collapsing onto the event's.
     candidate_sources: tuple[SourceUpsert, ...] = ()
+    # Every id the event goes by (canonical first, then in alias_priority order),
+    # e.g. ("GRB261221A", "EP261221a"). The consumer posts to whichever already
+    # exists so that one event never ends up as two sources.
+    source_aliases: tuple[str, ...] = ()
+    # (name, candidate id): another name of a candidate written as that id, for
+    # a transient two circulars list under different names at one position
+    # (GCN 42677's ZTF25aceekwp, GCN 42722's AT 2025adhu). The consumer writes
+    # the candidate under the name SkyPortal already holds it by.
+    candidate_aliases: tuple[tuple[str, str], ...] = ()
+    # (candidate id, z, z_err): a redshift measured for a counterpart candidate
+    # belongs to that candidate, not to the trigger it may or may not be.
+    candidate_redshifts: tuple[tuple[str, float, float | None], ...] = ()
+    # Ids known to exist on SkyPortal already (posted earlier in the run, or
+    # found there) that photometry and redshifts may be written to although
+    # these actions create no source for them: a follow-up redshift needs no
+    # position, and its source was placed by an earlier circular.
+    existing_targets: tuple[str, ...] = ()
+    # Candidates with no position here that the circulars tie to the event as
+    # its counterpart (named with it in a subject, or called its afterglow),
+    # when there is no event source here to fold them into. Their points and
+    # redshift stay under their own ids; the consumer writes them to the
+    # event's source if SkyPortal has it and has no source of theirs.
+    event_counterparts: tuple[str, ...] = ()
+    # (circular id, candidate id): circulars about the event whose body names
+    # one candidate only, when there is no event source here. The consumer
+    # writes their event points to that candidate when the event has no source
+    # on SkyPortal either and the candidate does.
+    sole_candidates: tuple[tuple[int, str], ...] = ()
     # The extractions these actions were built from. Callers that need fields with
     # no place in the SkyPortal write bundle (event designations, classification)
     # would otherwise have to run the extractor a second time.
     extractions: tuple[CircularExtraction, ...] = ()
+    # Ids whose photometry, posted from earlier circulars, a retraction among
+    # these circulars withdraws: the event's when its trigger or counterpart is
+    # withdrawn, a candidate's when that candidate is. Set whether or not any
+    # source is written here, so a consumer can flag those points.
+    retracted_ids: tuple[str, ...] = ()
+    # Candidates a circular among these declares not the event's counterpart
+    # or disowns (an AGN, a "no candidates" list). The consumer never writes
+    # them, their points or their redshift under the event's id, whatever an
+    # earlier circular folded into the event: GCN 42470 folds GOTO25jgl/
+    # AT2025absf into GRB 251026B, and GCN 42519 finds it a Type Ia supernova
+    # "not the optical counterpart", whose z ~ 0.044 is not the burst's.
+    unrelated_candidates: tuple[str, ...] = ()
 
 
 def _provenance_note(extraction: CircularExtraction, path: str) -> str | None:
@@ -192,57 +374,114 @@ def to_actions(
     photometry endpoint REQUIRES an instrument_id, so a row that resolves to
     neither a mapped nor a default id cannot be posted — it becomes a comment.
     """
-    instrument_map = instrument_map or {}
-    bandpass_instrument_map = bandpass_instrument_map or {}
     group_ids = group_ids or []
-
     obj_id = _obj_id(extraction)
+    part = record_actions(
+        extraction,
+        obj_id,
+        instrument_map=instrument_map,
+        bandpass_instrument_map=bandpass_instrument_map,
+        default_instrument_id=default_instrument_id,
+        group_ids=group_ids,
+    )
     loc = extraction.localization
     ra = loc.ra if loc is not None else None
     dec = loc.dec if loc is not None else None
-
-    photometry: list[PhotometryPoint] = []
-    comments: list[str] = []
-    dropped: list[str] = []
 
     # A NEW SkyPortal source requires ra/dec. A follow-up circular usually has no
     # position (it lives in the discovery circular), so guard against emitting a
     # positionless source-create that SkyPortal would reject with a 400.
     source: SourceUpsert | None = None
+    comments: list[str] = []
     error_deg = position_error_deg(extraction)
     if extraction.retraction:
         comments.append(
             "This circular withdraws the trigger; no source created and no photometry posted."
         )
-        dropped.append("retraction")
     elif error_deg is not None and error_deg > MAX_SOURCE_POSITION_ERROR_DEG:
         # A region, not a counterpart; it still localizes the event.
         comments.append(
             f"Position is an error region ({error_deg:.3f} deg), not a counterpart; "
             f"no source created."
         )
+    elif obj_id is not None and _names_gw_superevent(_obj_name(extraction)):
+        # Coordinates in a GW circular are a pointing, a field or a candidate,
+        # never the sky map's event itself (see aggregate_event).
+        comments.append(
+            f"{obj_id} is a gravitational-wave candidate, localized by a sky map; "
+            f"no source created at this circular's coordinates."
+        )
+    elif obj_id is not None and _names_neutrino(_obj_name(extraction)):
+        # Nor is a neutrino alert's region a point (see aggregate_event).
+        comments.append(
+            f"{obj_id} is a neutrino alert, localized to a region; "
+            f"no source created at this circular's coordinates."
+        )
     elif obj_id is not None and ra is not None and dec is not None:
-        source = SourceUpsert(id=obj_id, ra=ra, dec=dec, group_ids=group_ids)
+        # Only a counterpart-grade position may move an existing source; a
+        # stated 10-arcsec X-ray error would otherwise pull it off its optical
+        # counterpart.
+        effective = effective_position_error_deg(extraction)
+        source = SourceUpsert(
+            id=obj_id,
+            ra=ra,
+            dec=dec,
+            group_ids=group_ids,
+            refined=effective is not None and effective <= OPTICAL_GRADE_ERROR_DEG,
+            position_error=effective,
+            error_stated=effective is not None,
+        )
     elif obj_id is not None:
         comments.append(
             f"Source {obj_id} not created: no RA/Dec in this circular "
             f"(position comes from the discovery circular)."
         )
+    return replace(part, source=source, comments=comments + part.comments)
+
+
+def record_actions(
+    extraction: CircularExtraction,
+    obj_id: str | None,
+    *,
+    instrument_map: dict[str, int] | None = None,
+    bandpass_instrument_map: dict[str, int] | None = None,
+    default_instrument_id: int | None = None,
+    group_ids: list[int] | None = None,
+) -> SkyPortalActions:
+    """Everything one circular contributes except the event's own source.
+
+    Rows that name no object are posted under `obj_id`; rows that do name one
+    go under that object, and those carrying a position also make it a
+    candidate source. The event aggregate calls this per circular with the
+    object the circular is about, which is not always the event itself.
+    """
+    instrument_map = instrument_map or {}
+    bandpass_instrument_map = bandpass_instrument_map or {}
+    group_ids = group_ids or []
+
+    photometry: list[PhotometryPoint] = []
+    comments: list[str] = []
+    dropped: list[str] = ["retraction"] if extraction.retraction else []
+    rows = [] if extraction.retraction else extraction.photometry
 
     # One source per candidate the circular tabulates, keyed on its designation.
     # Only a row carrying its own position can become a source: without one
-    # SkyPortal has nothing to create.
+    # SkyPortal has nothing to create. Only a name in a known designation family
+    # makes one: "Source 1" or "S1" from one circular's table would otherwise
+    # become an object that every other circular's "Source 1" lands on.
     candidates: dict[str, SourceUpsert] = {}
-    for row in extraction.photometry if not extraction.retraction else []:
-        cid = _as_source_id(row.object_name)
-        if cid is None or row.ra is None or row.dec is None or cid in candidates:
+    for row in rows:
+        cid = _row_obj_id(row)
+        if cid is None or not is_known_designation(cid):
+            continue
+        if row.ra is None or row.dec is None or cid in candidates:
             continue
         candidates[cid] = SourceUpsert(id=cid, ra=row.ra, dec=row.dec, group_ids=group_ids)
 
-    for idx, row in enumerate(extraction.photometry if not extraction.retraction else []):
+    for idx, row in enumerate(rows):
         point = _row_to_point(
             extraction,
-            _as_source_id(row.object_name) or obj_id,
+            _row_obj_id(row) or obj_id,
             idx,
             row,
             instrument_map,
@@ -274,7 +513,7 @@ def to_actions(
         )
 
     return SkyPortalActions(
-        source=source,
+        source=None,
         candidate_sources=tuple(candidates.values()),
         photometry=photometry,
         redshift=redshift,
@@ -283,6 +522,40 @@ def to_actions(
         skipped_reasons=tuple(dropped),
         extractions=(extraction,),
     )
+
+
+def rekey_actions(actions: SkyPortalActions, new_id: str) -> SkyPortalActions:
+    """The same actions written under another of the event's ids.
+
+    Moves the event source, every point posted under its old id, the event's
+    place among the retracted ids and, through the source, the redshift patch
+    and the comments. Candidates keep their own.
+    """
+    old_id = actions.source.id if actions.source is not None else None
+    if old_id is None and actions.source_aliases:
+        old_id = actions.source_aliases[0]
+    if old_id is None or old_id == new_id:
+        return actions
+    return replace(
+        actions,
+        source=replace(actions.source, id=new_id) if actions.source is not None else None,
+        photometry=[
+            replace(point, obj_id=new_id) if point.obj_id == old_id else point
+            for point in actions.photometry
+        ],
+        source_aliases=(new_id, *(a for a in actions.source_aliases if a != new_id)),
+        retracted_ids=remap_ids(actions.retracted_ids, {old_id: new_id}),
+    )
+
+
+def remap_ids(ids: tuple[str, ...], remap: Mapping[str, str]) -> tuple[str, ...]:
+    """`ids` with each remapped id replaced, once each, in order."""
+    out: list[str] = []
+    for obj_id in ids:
+        target = remap.get(obj_id, obj_id)
+        if target not in out:
+            out.append(target)
+    return tuple(out)
 
 
 # A wide filter only means something alongside its telescope: GOTO's L has a
@@ -333,6 +606,16 @@ def _effective_band(row: PhotometryExt) -> tuple[str | None, str]:
         system = infer_mag_system(base) if base else None
         return band, _MAGSYS.get(system or "", "ab")
     return row.bandpass, _MAGSYS.get(row.mag_system or "", "ab")
+
+
+def _flag_epoch_uncertainty(altdata: dict[str, Any], row: PhotometryExt) -> None:
+    """Carry a stated uncertainty on the epoch, so a date-only point says so.
+
+    SkyPortal's photometry has no field for it, and without one a point put at
+    midday of a date reads as an observation timed to the second.
+    """
+    if row.obs_mjd_error is not None:
+        altdata["obs_mjd_error_days"] = row.obs_mjd_error
 
 
 def _row_to_point(
@@ -432,6 +715,7 @@ def _row_to_point(
             altdata["telescope_as_written"] = row.telescope
     if limit_assumed:
         altdata["limiting_mag_assumed"] = True
+    _flag_epoch_uncertainty(altdata, row)
     return PhotometryPoint(
         obj_id=obj_id,
         mjd=row.obs_mjd,
@@ -525,6 +809,7 @@ def _radio_row_to_point(
         altdata["instrument_fallback"] = True
         if row.telescope:
             altdata["telescope_as_written"] = row.telescope
+    _flag_epoch_uncertainty(altdata, row)
     return PhotometryPoint(
         obj_id=obj_id,
         mjd=row.obs_mjd,
@@ -632,6 +917,7 @@ def _xray_row_to_point(
         altdata["instrument_fallback"] = True
         if row.telescope:
             altdata["telescope_as_written"] = row.telescope
+    _flag_epoch_uncertainty(altdata, row)
     return PhotometryPoint(
         obj_id=obj_id,
         mjd=row.obs_mjd,

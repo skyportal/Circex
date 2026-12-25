@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -610,6 +611,11 @@ def post(
     # ---- extract ----
     cache = cache_db if extractor != "regex" else None
     extraction = _build_extractor(extractor, cache).extract(circular)
+    # Drop rows the circular's own text cannot support (a photon flux read as a
+    # radio point, a source the circular calls unrelated) before anything posts.
+    from circex.extract.guards import apply_text_guards
+
+    extraction = apply_text_guards(extraction, circular.body, circular.subject)
 
     # ---- map to SkyPortal actions ----
     imap: dict[str, int] = {}
@@ -640,6 +646,51 @@ def post(
         f"comments={len(actions.comments)}  skipped_rows={actions.skipped_rows}\n"
     )
     console.print(render_plan(plan) or "(no actions)")
+
+
+def _skyportal_stored(url: str, token: str) -> Callable[[str], dict[str, Any] | None]:
+    """`stored(obj_id)`: SkyPortal's record of the source under that id, or None.
+
+    The record (GET /sources/{id}) carries the position and its ra_err/dec_err,
+    which the consumer's position gate reads. SkyPortal answers 404 for a
+    missing or invisible source, and may also signal failure as HTTP 200 with
+    status="error", so only an explicit success counts. A network error counts
+    as "not there" (logged): the worst outcome is the event's canonical id,
+    which is what would have been used anyway, and an upsert that leaves a
+    stored source where it is.
+    """
+    from urllib.parse import quote
+
+    import requests
+    import structlog
+
+    log = structlog.get_logger(__name__)
+
+    def stored(obj_id: str) -> dict[str, Any] | None:
+        try:
+            resp = requests.get(
+                f"{url.rstrip('/')}/sources/{quote(obj_id, safe='')}",
+                headers={"Authorization": f"token {token}"},
+                timeout=30,
+            )
+            if resp.status_code >= 400:
+                return None
+            body = resp.json()
+        except (requests.RequestException, ValueError) as exc:
+            log.warning("skyportal_exists_failed", obj_id=obj_id, error=str(exc)[:200])
+            return None
+        if not isinstance(body, dict) or body.get("status") != "success":
+            return None
+        data = body.get("data")
+        return data if isinstance(data, dict) else {}
+
+    return stored
+
+
+def _skyportal_exists(url: str, token: str) -> Callable[[str], bool]:
+    """`exists(obj_id)`: whether SkyPortal already has a source under that id."""
+    stored = _skyportal_stored(url, token)
+    return lambda obj_id: stored(obj_id) is not None
 
 
 @app.command()
@@ -679,7 +730,13 @@ def event(
     """
     import json as _json
 
-    from circex.bot import aggregate_event, gather_by_xref
+    from circex.bot import aggregate_event, gather_by_xref, resolve_aliases
+    from circex.bot.aggregate import (
+        gate_position_moves,
+        held_in,
+        locate_sources,
+        mark_existing_targets,
+    )
     from circex.bot.poster import SkyPortalPoster, render_plan
     from circex.fetch.gcn_poller import fetch_circular
 
@@ -725,6 +782,11 @@ def event(
     gids = [int(g) for g in group_ids.split(",") if g.strip()]
     cache = cache_db if extractor != "regex" else None
 
+    import functools
+
+    # Live, SkyPortal's own record of each source: a candidate found on the
+    # source the event already has is folded into it.
+    stored = functools.cache(_skyportal_stored(url, token)) if live and token and url else None
     actions = aggregate_event(
         records,
         _build_extractor(extractor, cache),
@@ -733,7 +795,22 @@ def event(
         default_instrument_id=default_instrument_id,
         group_ids=gids,
         event_name=event_name or None,
+        held=held_in(stored) if stored is not None else None,
     )
+    # Live, write to whichever of the event's ids SkyPortal already has, so one
+    # event never becomes two sources. An explicit --event-name is the caller's
+    # choice and is left alone. A source SkyPortal already has also takes
+    # points and a redshift when no gathered circular gives it a position, and
+    # moves only as the consumer would move it (see gate_position_moves).
+    if stored is not None:
+
+        def exists(obj_id: str) -> bool:
+            return stored(obj_id) is not None
+
+        if not event_name:
+            actions = resolve_aliases(actions, exists=exists)
+        actions = mark_existing_targets(actions, exists=exists)
+        actions = gate_position_moves(actions, *locate_sources(actions, stored=stored))
 
     poster = SkyPortalPoster(
         base_url=url or "https://skyportal.example/api", token=token or None, live=live
@@ -746,6 +823,8 @@ def event(
     console.print(
         f"circulars={len(records)}  extractor={extractor}  "
         f"source={src.id if src else 'NONE (no position found)'}  "
+        f"aliases={','.join(actions.source_aliases) or '-'}  "
+        f"candidates={','.join(c.id for c in actions.candidate_sources) or '-'}  "
         f"photometry={len(actions.photometry)}  redshift={'yes' if actions.redshift else 'no'}  "
         f"comments={len(actions.comments)}  skipped_rows={actions.skipped_rows}\n"
     )
@@ -953,21 +1032,30 @@ def consume(
         raise typer.BadParameter("pass --from-dir or --kafka")
 
     prime = None
+    stored = None
     if live and token and url:
         import requests
 
-        def prime(obj_id: str) -> list[tuple[str, str, float]]:
+        # One GET per source per circular answers both whether SkyPortal has
+        # it and where it sits, with how good that position is.
+        stored = _skyportal_stored(url, token)
+        from circex.consume.processor import PrimedPoint, seen_point_from_skyportal
+
+        def prime(obj_id: str) -> list[PrimedPoint]:
             resp = requests.get(
                 f"{url.rstrip('/')}/sources/{obj_id}/photometry",
                 headers={"Authorization": f"token {token}"},
                 timeout=30,
             )
             pts = resp.json().get("data", []) if resp.status_code < 400 else []
-            return [
-                (obj_id, p.get("filter"), p.get("mjd"))
-                for p in pts
-                if p.get("filter") and p.get("mjd") is not None
-            ]
+            # Each stored point carries its magnitude (AB, null for a limit)
+            # and source circular, so dedup can tell distinct points apart.
+            primed: list[PrimedPoint] = []
+            for p in pts:
+                if not p.get("filter") or (stored := seen_point_from_skyportal(p)) is None:
+                    continue
+                primed.append((obj_id, p["filter"], stored))
+            return primed
 
     mode = "LIVE POST" if (live and token) else "DRY-RUN (nothing sent)"
     tag = ext.extractor_id + ("+classifier" if clf else "")
@@ -993,6 +1081,7 @@ def consume(
         default_instrument_id=default_instrument_id,
         prime=prime,
         on_result=report,
+        stored=stored,
     )
 
 

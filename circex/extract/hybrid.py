@@ -25,14 +25,28 @@ round-trips through ``to_label_fields`` for snippet-level human validation.
 
 from __future__ import annotations
 
+import math
 import re
+from collections.abc import Callable
+from datetime import datetime
 
 from circex.data.telescopes import canonicalize_telescope
+from circex.extract.guards import apply_text_guards
 from circex.extract.protocol import Circular, Extractor
-from circex.extract.regex.mag_table import infer_bandpass_for
+from circex.extract.regex.mag_table import infer_bandpass_for, normalize_filter
 from circex.extract.regex.redshift import disclaimed_value
 from circex.extract.regex.telescope import parse_telescope_with_span
-from circex.extract.timing import parse_acquisition_epoch, parse_observation_epoch
+from circex.extract.timing import (
+    DATE_ONLY_MJD_ERROR,
+    apply_epoch,
+    date_only_pair,
+    epoch_from_offset,
+    is_date_only,
+    parse_acquisition_epoch,
+    parse_observation_epoch,
+    stated_epochs,
+    stated_trigger_epochs,
+)
 from circex.schema import (
     CircularExtraction,
     Classification,
@@ -118,32 +132,290 @@ def _regex_epoch(regex_source: CircularExtraction) -> tuple[float, str] | None:
     return epochs.pop() if len(epochs) == 1 else None
 
 
-def _prefer_stated_epoch(
-    fields: dict[str, object], body: str, regex_source: CircularExtraction
+# Two readings of one measurement agree on the band and on the number to within
+# this many magnitudes; anything looser could pair two epochs of a light curve.
+_SAME_MAG_TOL = 0.01
+# An epoch this close to a stated trigger time is the trigger itself. A
+# follow-up exposure is seldom centred on the burst to within seconds, so a row
+# stamped there was usually given T0 for want of its own time.
+_TRIGGER_TOL_DAYS = 10.0 / 86400.0
+# Observations that straddle the trigger, where T0 is a fair epoch: GWAC's
+# "upper limits ... from -127 s to 101 seconds post the trigger" or "from
+# T0-11 s to T0+101 sec" (GCN 46508), "during the prompt emission phase".
+_COVERS_TRIGGER_RE = re.compile(
+    r"\b(?:from|between)\s+(?:T_?0\s*)?[-\u2212\u2013]\s*\d+(?:\.\d+)?\s*"
+    r"(?:s|sec|seconds?|min|mins|minutes?)\b"
+    r"|\bduring\s+(?:the\s+)?(?:[\w-]+\s+){0,2}?prompt\b"
+    r"|\bsimultaneous(?:ly)?\s+(?:with|to)\s+(?:the\s+)?(?:[\w/-]+\s+){0,2}?"
+    r"(?:trigger|burst|prompt|GRB)\b",
+    re.IGNORECASE,
+)
+# The same words in a gamma-ray circular date a spectrum or a light curve
+# ("the time-averaged spectrum from T0-0.68 s to T0+7.16 s"), not an optical
+# exposure, so the sentence has to be about images or limits.
+_OPTICAL_SENTENCE_RE = re.compile(
+    r"\b(?:frames?|images?|exposures?|limits?|limiting|monitor\w*|observ\w*|mag(?:nitude)?s?)\b",
+    re.IGNORECASE,
+)
+_HIGH_ENERGY_SENTENCE_RE = re.compile(
+    r"\b(?:spectr\w*|keV|MeV|light\s*curve|photon\s+flux|peak\s+(?:rate|flux)|T90|counts?)\b",
+    re.IGNORECASE,
+)
+
+
+def _covers_trigger(body: str) -> bool:
+    """Whether the circular describes optical observations that straddle the trigger."""
+    for m in _COVERS_TRIGGER_RE.finditer(body):
+        start = max(body.rfind(". ", 0, m.start()), body.rfind("\n\n", 0, m.start())) + 1
+        stop = body.find(". ", m.end())
+        sentence = body[start : stop if stop >= 0 else len(body)]
+        if _OPTICAL_SENTENCE_RE.search(sentence) and not _HIGH_ENERGY_SENTENCE_RE.search(sentence):
+            return True
+    return False
+
+
+# Epochs agreeing to this many decimal places of a day (under 0.1 s) are one
+# epoch written two ways, not two.
+_EPOCH_DECIMALS = 6
+# A time of day the circular writes as exactly midnight, which makes an MJD
+# with no fraction a real time rather than a date whose time was dropped.
+_STATED_MIDNIGHT_RE = re.compile(r"(?<![\d:])0?0:00(?::00(?:\.0+)?)?\s*UTC?\b|T00:00", re.I)
+
+
+def _same_measurement(a: PhotometryExt, b: PhotometryExt) -> bool:
+    """Whether two rows read the same number in the same band."""
+    if not a.filter or not b.filter:
+        return False
+    if normalize_filter(a.filter.strip()) != normalize_filter(b.filter.strip()):
+        return False
+    return any(
+        x is not None and y is not None and abs(x - y) <= _SAME_MAG_TOL
+        for x, y in ((a.mag, b.mag), (a.limiting_mag, b.limiting_mag))
+    )
+
+
+def _take_regex_row_epochs(rows: list[PhotometryExt], regex_source: CircularExtraction) -> set[int]:
+    """Give each row the epoch of the regex row that read the same measurement.
+
+    Only when regex timed its rows apart. A table parsed row by row carries
+    each row's epoch from that row's own span, but one epoch shared by every
+    regex row is a circular-level time, no more specific than the prose, and
+    copying it would flatten the rows the model kept apart. Returns the
+    identities of the rows given an epoch.
+    """
+    timed = [r for r in regex_source.photometry if r.obs_mjd is not None]
+    if len({round(r.obs_mjd or 0.0, _EPOCH_DECIMALS) for r in timed}) < 2:
+        return set()
+    taken: set[int] = set()
+    for row in rows:
+        epochs = {
+            (r.obs_mjd, r.obs_time, r.obs_mjd_error) for r in timed if _same_measurement(row, r)
+        }
+        # A row matching rows at different epochs could be either of them.
+        if len(epochs) != 1:
+            continue
+        row.obs_mjd, row.obs_time, row.obs_mjd_error = epochs.pop()
+        taken.add(id(row))
+    return taken
+
+
+def _is_date_only_row(row: PhotometryExt, body: str) -> bool:
+    """Whether a row's epoch is known only to the day.
+
+    Either it says so, or it is an MJD with no fraction at all: a date whose
+    time of day was dropped on the way, unless the circular really does state
+    midnight.
+    """
+    if row.obs_mjd is None:
+        return False
+    if row.obs_mjd_error is not None:
+        return row.obs_mjd_error >= DATE_ONLY_MJD_ERROR
+    if row.obs_mjd != math.floor(row.obs_mjd):
+        return False
+    return _STATED_MIDNIGHT_RE.search(body) is None
+
+
+def _settle_on(row: PhotometryExt, stated: tuple[float, str], body: str) -> None:
+    """Give a row the circular's stated epoch, unless the row already says more."""
+    if is_date_only(stated[1]):
+        # The circular names only the day. A time the row gives on that day is
+        # finer than that, so it stands; anything else yields to the date.
+        same_day = row.obs_mjd is not None and math.floor(row.obs_mjd) == math.floor(stated[0])
+        if same_day and not _is_date_only_row(row, body):
+            return
+    apply_epoch(row, stated)
+
+
+def _nearest_epoch_before(
+    row: PhotometryExt, body: str, candidates: list[tuple[int, tuple[float, str]]]
+) -> tuple[float, str] | None:
+    """The candidate stated closest before the row's magnitude in the body.
+
+    "observed on 2026 December 5 at MJD 61379.470 ... r = 20.14. GOTO observed
+    at MJD 61379.499 ... L = 20.30": each measurement follows its own epoch.
+    None unless the magnitude is written exactly once.
+    """
+    value = row.mag if row.mag is not None else row.limiting_mag
+    if value is None:
+        return None
+    hits = [m.start() for m in re.finditer(rf"(?<![\d.]){re.escape(f'{value:g}')}0*(?!\d)", body)]
+    if len(hits) != 1:
+        return None
+    before = [(pos, pair) for pos, pair in candidates if pos < hits[0]]
+    return max(before)[1] if before else None
+
+
+def _recover_time_of_day(
+    row: PhotometryExt,
+    body: str,
+    regex_source: CircularExtraction,
+    is_trigger: Callable[[float], bool],
+    preferred: tuple[float, str] | None = None,
 ) -> None:
-    """Replace generated epochs with the one the circular states, in place.
+    """Time a date-only row from a precise epoch stated for its day, else say it is date-only.
+
+    The circular often states the time apart from the date the row was given
+    ("on 2026 Nov 27 from 16:55:58 to 17:57 UT"), or in a regex row, or as an
+    MJD. One such epoch on the row's UT date is the row's; several are paired
+    by which one the row's magnitude follows, falling back to `preferred` (the
+    circular's own stated epoch) when that does not settle it. With none, the
+    row is put at midday of its date with half a day's uncertainty, which is
+    the most the circular supports.
+    """
+    if row.obs_mjd is None:
+        return
+    day = math.floor(row.obs_mjd)
+    positioned: list[tuple[int, tuple[float, str]]] = list(stated_epochs(body))
+    for i, other in enumerate(regex_source.photometry):
+        span = regex_source.provenance.get(f"photometry[{i}]")
+        if other.obs_mjd is not None and other.obs_time is not None:
+            positioned.append(
+                (span.start if span is not None else -1, (other.obs_mjd, other.obs_time))
+            )
+    on_day = [
+        (pos, pair)
+        for pos, pair in positioned
+        if not is_date_only(pair[1]) and math.floor(pair[0]) == day and not is_trigger(pair[0])
+    ]
+    distinct = {round(pair[0], _EPOCH_DECIMALS): pair for _, pair in on_day}
+    if len(distinct) == 1:
+        apply_epoch(row, next(iter(distinct.values())))
+        return
+    if distinct:
+        nearest = _nearest_epoch_before(row, body, [c for c in on_day if c[0] >= 0])
+        if nearest is None and preferred is not None and _is_precise_on(preferred, day):
+            nearest = preferred
+        if nearest is not None:
+            apply_epoch(row, nearest)
+            return
+    apply_epoch(row, date_only_pair(row.obs_mjd))
+
+
+def _is_precise_on(pair: tuple[float, str], day: int) -> bool:
+    return not is_date_only(pair[1]) and math.floor(pair[0]) == day
+
+
+def _prefer_stated_epoch(
+    fields: dict[str, object],
+    body: str,
+    regex_source: CircularExtraction,
+    trigger_time: datetime | None = None,
+) -> str | None:
+    """Settle the model's epochs against the ones the circular states, in place.
 
     A grammar constrains the model's syntax, not its arithmetic: it will emit a
     well-formed MJD that appears nowhere in the text. An epoch parsed from a
-    character span is the more trustworthy of the two, so where the body states
-    an observation time it overrides what the model supplied.
+    character span is the more trustworthy of the two. But a circular with a
+    multi-epoch table states several, and overwriting every row with the one
+    stated in the prose flattens its light curve onto a single instant. So:
+
+    1. A row regex also read, from a table that timed its rows apart, takes
+       that row's epoch.
+    2. Rows the model gave two or more distinct epochs keep them. Only rows
+       sharing one epoch (or none) take the circular's stated epoch, and never
+       the trigger time.
+    3. A row the model stamped at the trigger time takes the exposure time the
+       circular states instead, when it states one. When it states none the
+       row keeps T0 rather than lose its epoch, and so does any row of a
+       circular describing observations that straddle the trigger.
+    4. A row known only to the day takes a precise time stated for that day,
+       or is flagged as date-only.
+
+    Rows that came from regex (rescued X-ray/radio rows) already carry the
+    epoch regex read for them and are left alone. Returns a note when rows were
+    left at the trigger time for want of anything better.
     """
     rows = fields.get("photometry")
     if not isinstance(rows, list) or not rows:
-        return
+        return None
+    triggers = stated_trigger_epochs(body)
+    if trigger_time is not None and (t0 := epoch_from_offset(trigger_time, 0.0, "s")) is not None:
+        triggers.append(t0[0])
+
+    def is_trigger(mjd: float) -> bool:
+        return any(abs(mjd - t) <= _TRIGGER_TOL_DAYS for t in triggers)
+
+    from_regex = {id(r) for r in regex_source.photometry}
+    own = [r for r in rows if isinstance(r, PhotometryExt) and id(r) not in from_regex]
+    distinct = {round(r.obs_mjd, _EPOCH_DECIMALS) for r in own if r.obs_mjd is not None}
+
+    taken = _take_regex_row_epochs(own, regex_source)
+    rest = [r for r in own if id(r) not in taken]
+    # Gamma-ray and X-ray rows can be the trigger's own measurement.
+    at_trigger = [
+        r
+        for r in rest
+        if r.obs_mjd is not None and r.energy_band_kev is None and is_trigger(r.obs_mjd)
+    ]
+
     # An acquisition-image time is stated *for the photometry*, so it outranks
     # the epoch of whatever the circular went on to observe.
-    stated = (
-        parse_acquisition_epoch(body) or _regex_epoch(regex_source) or parse_observation_epoch(body)
+    candidates = (
+        parse_acquisition_epoch(body),
+        _regex_epoch(regex_source),
+        parse_observation_epoch(body),
     )
-    if stated is None:
-        return
-    mjd, iso = stated
-    for row in rows:
-        if row.obs_mjd == mjd:
-            continue
-        row.obs_mjd = mjd
-        row.obs_time = iso
+    exposure = next(
+        (c for c in candidates if c is not None and (is_date_only(c[1]) or not is_trigger(c[0]))),
+        None,
+    )
+    note = None
+    covers_trigger = _covers_trigger(body)
+    if at_trigger and exposure is not None and not covers_trigger:
+        for row in at_trigger:
+            apply_epoch(row, exposure)
+    elif at_trigger:
+        reason = (
+            "describes observations covering it"
+            if covers_trigger
+            else "states no other exposure time"
+        )
+        note = (
+            f"{len(at_trigger)} photometry row(s) kept at the trigger time: the circular {reason}"
+        )
+        # Rows kept at T0 on purpose are settled: the stated epoch below would
+        # otherwise move them anyway (GCN 46508 plus a later GWAC image), and
+        # the note would claim a T0 the result no longer has.
+        kept = {id(r) for r in at_trigger}
+        rest = [r for r in rest if id(r) not in kept]
+
+    stated = exposure if len(distinct) < 2 else None
+    if stated is not None:
+        for row in rest:
+            # A date-only row on the stated day is left to the pass below,
+            # which can tell apart several epochs the circular gives that day.
+            if (
+                _is_date_only_row(row, body)
+                and row.obs_mjd is not None
+                and _is_precise_on(stated, math.floor(row.obs_mjd))
+            ):
+                continue
+            _settle_on(row, stated, body)
+
+    for row in rest:
+        if _is_date_only_row(row, body):
+            _recover_time_of_day(row, body, regex_source, is_trigger, stated)
+    return note
 
 
 # A small model asked for a telescope name sometimes degenerates into a run-on
@@ -324,7 +596,9 @@ class HybridExtractor(Extractor):
         _rescue_structured_photometry(fields, sources["regex"])
         _fill_bandpasses(fields)
         _carry_telescope(fields, sources["regex"], circular.body)
-        _prefer_stated_epoch(fields, circular.body, sources["regex"])
+        epoch_note = _prefer_stated_epoch(
+            fields, circular.body, sources["regex"], circular.trigger_time
+        )
         _carry_xrf_subtype(fields, sources["regex"])
         redshift_note = _settle_redshift(fields, circular.body, sources["regex"])
 
@@ -337,6 +611,7 @@ class HybridExtractor(Extractor):
             extractor=self.extractor_id,
             model_id=getattr(self._llm, "model_id", None),
             prompt_version=getattr(self._llm, "prompt_version", None),
-            notes=[redshift_note] if redshift_note else [],
+            notes=[note for note in (epoch_note, redshift_note) if note],
         )
-        return CircularExtraction(**fields)  # type: ignore[arg-type]
+        merged = CircularExtraction(**fields)  # type: ignore[arg-type]
+        return apply_text_guards(merged, circular.body, circular.subject)
