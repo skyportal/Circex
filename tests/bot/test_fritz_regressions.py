@@ -1189,3 +1189,39 @@ def test_with_no_event_source_anywhere_the_counterparts_rows_wait() -> None:
     result, poster = _grb260310a_post(set())
     assert result.status == "nothing-postable"
     assert poster.plans == []
+
+
+# ---- GRB 260223A: DDOTI's only detection, posted without a time ------------
+
+GRB260223A_DDOTI = _rec(
+    43811,
+    "GRB 260223A",
+    "GRB 260223A: DDOTI Optical Candidate",
+    "We observe the field of GRB 260223A (Fermi Team, GCN Circ. 43808) with the DDOTI/OAN "
+    "wide-field imager at the Observatorio Astronómico Nacional on Sierra San Pedro Mártir "
+    "(http://ddoti.astroscu.unam.mx) on the night of 2026-02-23 UTC. DDOTI observed from "
+    "04:26 UTC to 04:36 UTC (T+14.9 minutes to T+25.3 minutes after the trigger), with a "
+    "total exposure time of 8 minutes.\n\n"
+    "Comparing our observations with the USNO-B1 and Pan-STARRS PS1 DR2 catalogues, we "
+    "detect an uncatalogued fading source at:\n\n"
+    "RA = 07:24:21.20 (111.0883 deg)\nDEC = -29:25:04.4 (-29.4179 deg)\n\n"
+    "at a preliminary AB magnitude of:\n\nw = 18.30 +/- 0.13\n\nat T + 14.9 minutes. From "
+    "our observations, we estimate a temporal decay of approximately -0.6. We suggest that "
+    "this source is the optical counterpart of GRB 260223A and encourage follow-up "
+    "observations.",
+)
+
+
+def test_the_ddoti_detection_is_posted_at_its_exposure_start() -> None:
+    """GCN 43811: the branch skipped its one row for "no obs_mjd", where main had
+    posted it at the date's midnight; it was taken at 04:26 UTC (T0 + 14.9 min)."""
+    actions = aggregate_event(
+        [GRB260223A_DDOTI], RegexExtractor(), default_instrument_id=4, group_ids=[1]
+    )
+    assert "no obs_mjd" not in actions.skipped_reasons
+    plan = _plan(actions)
+    (point,) = [p for m, path, p in plan if (m, path) == ("POST", "/photometry")]
+    assert point["obj_id"] == "GRB260223A"
+    assert point["mag"] == 18.3
+    # 2026-02-23 04:26:00 UTC.
+    assert point["mjd"] == pytest.approx(61094.0 + (4 + 26 / 60) / 24, abs=1e-6)

@@ -20,6 +20,7 @@ where midnight was up to a whole day out. A row carrying such a pair takes an
 
 from __future__ import annotations
 
+import itertools
 import math
 import re
 from collections.abc import Callable, Iterator
@@ -218,9 +219,18 @@ _AFTER_TRIGGER = (
     r"\d\s*(?:s|sec|seconds?|ks|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\s+"
     r"after\s+(?:the\s+)?(?:[\w/-]+\s+){0,2}?trigger"
 )
+# "On the night of" dates a ground-based observation; the DDOTI and COLIBRI
+# templates put it 200 characters of citations and site names after their verb:
+# "We observe the field of GRB 260223A (Fermi Team, GCN Circ. 43808) with the
+# DDOTI/OAN wide-field imager at the Observatorio ... on the night of 2026-02-23
+# UTC" (GCN 43811). "A total of 6x300 s were secured in the SDSS r band, with a
+# mean epoch 2026 Oct 11.85154 UT" (GCN 45912) names its epoch outright, and a
+# survey telescope "covered the field of ... GRB 250128B (...) at 2025-01-28
+# 17:36:35 UT" (GCN 39062).
 _VERB = (
     r"(?:observ(?!ator)|imag(?!er)|obtain|acquir|expos|integrat|detect(?!or)|begin|began"
-    rf"|start|monitor|carried\s+out|on\s+target|{_AFTER_TRIGGER})\w*"
+    r"|start|monitor|carried\s+out|on\s+target|(?<![a-z])cover(?:ed|ing)\b|night\s+of"
+    rf"|(?:mean|mid|median)[\s-]?epoch|{_AFTER_TRIGGER})\w*"
 )
 _VERB_RE = re.compile(_VERB, re.IGNORECASE)
 # "Observations started at 23:15 UT on August 18th 2017" puts the time before
@@ -236,7 +246,39 @@ _DATETIME_RE = re.compile(rf"{_DATE}{_TIME}", re.IGNORECASE)
 # The same boundary rule as _WITHIN_SENTENCE, which is only ever compiled
 # case-blind: there a period after any letter is no sentence end, so "Smith et
 # al. GCN 46546" or an "Err. UL" header does not cut the verb off from its date.
-_SENTENCE_REACH_RE = re.compile(r"(?:(?!(?<![A-Z])\.\s+[A-Z])[\s\S]){0,200}", re.IGNORECASE)
+_REACH_CHARS = 200
+_REACH_STOP_RE = re.compile(r"(?<![A-Z])\.\s+[A-Z]", re.IGNORECASE)
+# A bracket never closed would hide the rest of the text from the count; this
+# bounds the walk regardless.
+_REACH_RAW_CHARS = 3 * _REACH_CHARS
+
+
+def _reach_end(text: str, start: int) -> int:
+    """Where the sentence running from `start` stops being in reach of it.
+
+    Bracketed asides do not count toward the reach, and no sentence ends
+    inside one: DDOTI's "detected by Fermi/GBM (Fermi GBM Team, GCN Circ.
+    42221) and SVOM/ECLAIRS (...) with the DDOTI wide-field imager at the
+    Observatorio ... (http://ddoti.astroscu.unam.mx) from 2025-10-14 02:41"
+    (GCN 42241) runs a hundred characters of citations and a URL between its
+    verb and its date.
+    """
+    depth = counted = 0
+    i, stop = start, min(len(text), start + _REACH_RAW_CHARS)
+    while i < stop and counted < _REACH_CHARS:
+        ch = text[i]
+        if ch in "([":
+            depth += 1
+        elif ch in ")]" and depth:
+            depth -= 1
+        elif depth == 0:
+            if _REACH_STOP_RE.match(text, i):
+                break
+            counted += 1
+        i += 1
+    return i
+
+
 # The same sentence with the date first: "On 2017 Aug 18 UT in the process of
 # observing several galaxies". The verb still has to be there, so a bare date in
 # a citation is not mistaken for an observation epoch.
@@ -326,6 +368,32 @@ _T_MINUS_T0_AFTER_RE = re.compile(
 )
 _OFFSET_UNIT_SECONDS = {"s": 1.0, "m": 60.0, "h": 3600.0}
 
+# A datetime given with how long after the trigger it came is an exposure time,
+# whatever trigger words lead up to it: "covered the field of Fermi and Swift
+# triggered GRB 250128B (...) at 2025-01-28 17:36:35 UT (+1.23h post-trigger)"
+# (GCN 39062), "detected by SVOM/ECLAIRs with the 0.5m VIRT ... on 2025-03-28
+# starting at 06:52:58.6 (T-mid ~ T0 + 10.5 hrs)" (GCN 40059), "from
+# 2025-10-14 02:41 to 03:08 (8.80 to 9.45 hours after the trigger)" (GCN
+# 42241). The time of day or the end of the range a bare date runs into comes
+# first; only a few filler words may open the aside, so a later clause about
+# another instrument ("..., and XRT began 93 s after the trigger") does not count.
+_CLOCK = r"\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
+_OFFSET_UNIT = r"(?:s|sec|secs|seconds?|ks|min|mins|minutes?|h|hr|hrs|hours?|d|days?)"
+_OFFSET_VALUE = r"[+~\u223c]?\s*\d+(?:\.\d+)?"
+_EXPOSURE_OFFSET_AFTER_RE = re.compile(
+    rf"[ \t]*(?:UTC?\b)?[ \t]*"
+    rf"(?:,?[ \t]*(?:(?:from|at|starting\s+at|beginning\s+at)\s+)?{_CLOCK}[ \t]*(?:UTC?\b)?[ \t]*)?"
+    rf"(?:(?:to|until|-|\u2013)\s*(?:\d{{4}}-\d{{2}}-\d{{2}}[ T])?{_CLOCK}[ \t]*(?:UTC?\b)?[ \t]*)?"
+    r"[,(\[][ \t]*"
+    r"(?:(?:i\.e\.|e\.?g\.?|respectively|corresponding\s+to|that\s+is|which\s+is|approx\w*\.?"
+    r"|about|around|roughly|from|at|T[-_\s]?mid|mid[-\s]?time)[ \t,:]*[~=\u223c]?[ \t]*)*"
+    rf"(?:{_OFFSET_VALUE}\s*(?:{_OFFSET_UNIT}\s*)?(?:(?:to|-|\u2013)\s*{_OFFSET_VALUE}\s*)?"
+    rf"{_OFFSET_UNIT}\s+(?:after|post|since|from)[\s-]+(?:the\s+)?(?:[\w/-]+\s+){{0,2}}?"
+    r"(?:T_?\{?0\}?|trigger|burst|event)\b"
+    r"|T_?\{?0\}?\s*\+\s*\d|T\s*\+\s*\d|T\s*[-\u2212\u2013]\s*T_?\{?0\}?\s*[=~:]\s*\d)",
+    re.IGNORECASE,
+)
+
 # A clause runs back no further than this from the datetime it leads up to.
 _CLAUSE_CHARS = 160
 _SENTENCE_END_RE = re.compile(r"(?<![A-Z])\.\s+[A-Z]|\n[ \t]*\n")
@@ -360,7 +428,7 @@ def _clause_before(text: str, at: int) -> str:
 
 
 def _trigger_cues(segment: str) -> list[int]:
-    """Where `segment` names the trigger as the thing a datetime dates.
+    """Where in `segment` each cue naming the trigger as the thing a datetime dates ends.
 
     A trigger measured from ("2.4 hours after the BAT trigger") dates nothing,
     and is left out. So is one an exposure came before ("the last non-detection
@@ -377,7 +445,7 @@ def _trigger_cues(segment: str) -> list[int]:
             and _CUE_RUNS_INTO_DATETIME_RE.match(segment, cue.end()) is None
         ):
             continue
-        cues.append(cue.start())
+        cues.append(cue.end())
     return cues
 
 
@@ -389,16 +457,48 @@ def _is_trigger_epoch(text: str, start: int, end: int) -> bool:
     language: "After the trigger by SVOM/ECLAIRs at ...", "Swift/BAT triggered
     on GRB 260101A at ...". The clause, not the sentence, decides, so "ATCA
     observed the GRB, first detected by Fermi, ... on 2023-11-20" keeps its date.
+    A datetime followed by how long after the trigger it came never dates it,
+    and the telescope that took it, named after the trigger ("detected by EP-WXT
+    with the LCO network ... on"), makes it the exposure's.
     """
+    if _EXPOSURE_OFFSET_AFTER_RE.match(text, end):
+        return False
     if _TRIGGER_MARK_AFTER_RE.match(text, end):
         return True
     clause = _clause_before(text, start)
     cues = _trigger_cues(clause)
     if not cues:
         return False
-    observed_at = max((verb.start() for verb in _VERB_RE.finditer(clause)), default=-1)
-    # "detected by Fermi" is both a verb and a trigger cue; the trigger wins.
-    return cues[-1] >= observed_at
+    observed_at = max(
+        (
+            *(verb.start() for verb in _VERB_RE.finditer(clause)),
+            *(m.start() for m in _OBSERVED_WITH_RE.finditer(clause) if _is_follow_up(m.group())),
+        ),
+        default=-1,
+    )
+    # "detected by Fermi" and "MAXI/GSC detected" are both a verb and a trigger
+    # cue; the trigger wins.
+    return cues[-1] > observed_at
+
+
+# "We observed the field of the new transient event EP251102a (...) detected by
+# the Einstein Probe Wide-field X-ray Telescope (EP-WXT) with the Las Cumbres
+# Observatory (LCO) network in the r-band on 2025-11-03 08:33:04" (GCN 42546):
+# the date hangs on the telescope that observed, not on the mission that
+# detected. The clause it is read from has its bracketed asides taken out.
+_OBSERVED_WITH_RE = re.compile(
+    r"\b(?:with|using)\s+(?:the\s+|a\s+|an\s+)?(?:[\w./+-]+\s+){0,6}?"
+    r"(?:telescopes?|imagers?|cameras?|network|observatory|spectrographs?)\b",
+    re.IGNORECASE,
+)
+_HIGH_ENERGY_RE = re.compile(
+    rf"\b{_TRIGGER_FACILITY}\b|burst\s+alert|gamma|x-?ray|monitor", re.IGNORECASE
+)
+
+
+def _is_follow_up(phrase: str) -> bool:
+    """Whether a "with the ... telescope" phrase names a follow-up, not a trigger instrument."""
+    return _HIGH_ENERGY_RE.search(phrase) is None
 
 
 # "Launched on January 9, 2024, EP is a space X-ray observatory": the mission's
@@ -430,15 +530,25 @@ def _is_span_end(text: str, start: int, end: int, here: float) -> bool:
     return False
 
 
+# "an order of magnitude higher than the previous detection before 2026-09-14"
+# (GCN 45661): a date something happened before bounds it, and dates no
+# exposure. "Since" and "until" are left alone: "MASTER OT ... since 2025-10-23
+# 03:04:54UT with m_OT=18.0" and "did not start until 2026-12-16T12:51:21" date
+# the exposures themselves.
+_BOUND_BEFORE_RE = re.compile(r"\b(?:before|prior\s+to)\s+(?:the\s+)?\Z", re.IGNORECASE)
+
+
 def _is_exposure_epoch(text: str, start: int, end: int, here: float) -> bool:
     """Whether the datetime at text[start:end], stating MJD `here`, can date an exposure.
 
-    Not when it is the trigger's time, the mission's launch date, or one end of
-    a span of data days long.
+    Not when it is the trigger's time, the mission's launch date, a bound
+    ("before 2026-09-14"), or one end of a span of data days long.
     """
     if _is_trigger_epoch(text, start, end):
         return False
     if _LAUNCH_RE.search(_clause_before(text, start)) is not None:
+        return False
+    if _BOUND_BEFORE_RE.search(text, max(0, start - 20), start) is not None:
         return False
     return not _is_span_end(text, start, end, here)
 
@@ -447,19 +557,56 @@ def _epoch_at(text: str, start: int, end: int) -> tuple[float, str] | None:
     """The epoch the datetime at text[start:end] states.
 
     A bare date is completed by a time of day written straight after it, when
-    there is one; otherwise it stays date-only.
+    there is one, else by the first exposure start its paragraph goes on to
+    give as a bare time of day; otherwise it stays date-only.
     """
     pair = epoch_from_absolute(text[start:end])
     if pair is None or not is_date_only(pair[1]):
         return pair
     more = _TIME_OF_DAY_AFTER_RE.match(text, end)
     if more is None:
-        return pair
+        return _later_start_that_day(text, end, _mjd_date(pair[0])) or pair
     if more.group("clock"):
         return epoch_from_absolute(f"{text[start:end]} {more.group('clock')}") or pair
     mjd = float(more.group("mjd"))
     # An MJD naming a different day than the date beside it is not its time.
     return _to_pair(mjd) if math.floor(mjd) == math.floor(pair[0]) else pair
+
+
+# "on the night of 2025-02-18/19": a night written as the two dates it spans
+# leaves which one a time of day falls on open.
+_SECOND_DAY_AFTER_RE = re.compile(
+    r"\s*(?:/|-|\u2013|&|and|to)\s*\d{1,2}(?:st|nd|rd|th)?\b(?![-:.]\d)"
+)
+
+
+def _later_start_that_day(text: str, end: int, day: date) -> tuple[float, str] | None:
+    """The first exposure start the text goes on to give for the date ending at `end`.
+
+    "on the night of 2026-02-23 UTC. DDOTI observed from 04:26 UTC to 04:36
+    UTC" (GCN 43811): the date and the time of day are written a sentence
+    apart, often a paragraph apart, and the date alone is half a day out. The
+    start is a bare time of day in the date's paragraph or the next one, not
+    the trigger's, with nothing on the way to it or in its own sentence naming
+    another day.
+    """
+    if _SECOND_DAY_AFTER_RE.match(text, end):
+        return None
+    # The end of the next paragraph: the second paragraph break on, if any.
+    breaks = list(itertools.islice(_PARAGRAPH_BREAK_RE.finditer(text, end), 2))
+    stop = breaks[1].start() if len(breaks) == 2 else len(text)
+    for m in _CLOCK_ONLY_RE.finditer(text, end, stop):
+        if _is_trigger_epoch(text, m.start(), m.end()):
+            continue
+        clock = _clock_time(m.group("clock"))
+        if clock is None:
+            continue
+        sentence_end = _SENTENCE_END_RE.search(text, m.end())
+        through = text[end : sentence_end.start() + 1 if sentence_end else len(text)]
+        if _names_another_day(through, {day}):
+            return None
+        return _to_pair(datetime.combine(day, clock, tzinfo=UTC))
+    return None
 
 
 def _time_first_epochs(text: str) -> Iterator[tuple[int, tuple[float, str]]]:
@@ -477,8 +624,7 @@ def _verb_first_epochs(text: str) -> Iterator[tuple[int, tuple[float, str]]]:
     over rather than taken.
     """
     for verb in _VERB_RE.finditer(text):
-        reach_match = _SENTENCE_REACH_RE.match(text, verb.end())
-        reach = reach_match.end() if reach_match is not None else verb.end()
+        reach = _reach_end(text, verb.end())
         pos = verb.end()
         while (m := _DATETIME_RE.search(text, pos)) is not None and m.start() <= reach:
             pos = m.end()
@@ -797,9 +943,11 @@ def _t_minus_t0_column_epoch(
 
 # "obtained a series of unfiltered images starting at 00:13:21 UT (D50)": a
 # time of day with no date of its own, which the trigger's date completes.
+# "We observed from 03:01 to 03:53 UTC" (GCN 40117) puts the UT after the end
+# of the range.
 _CLOCK_ONLY_RE = re.compile(
-    r"\b(?:at|from|starting\s+at|beginning\s+at|between)\s+"
-    r"(?P<clock>\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)\s*UTC?\b",
+    rf"\b(?:at|from|starting\s+at|beginning\s+at|between)\s+(?P<clock>{_CLOCK})\s*"
+    rf"(?:UTC?\b|(?=(?:to|until|and|-|\u2013)\s*{_CLOCK}\s*UTC?\b))",
     re.IGNORECASE,
 )
 _DATE_JUST_BEFORE_RE = re.compile(rf"{_DATE}\s*(?:UTC?\b)?\s*,?\s*\Z", re.IGNORECASE)
@@ -871,6 +1019,16 @@ def _names_another_day(text: str, days: set[date]) -> bool:
     return False
 
 
+def _clock_time(clock: str) -> time | None:
+    """An "HH:MM[:SS.s]" time of day, or None when it is not a valid one."""
+    hour, minute, *more = clock.split(":")
+    seconds = float(more[0]) if more else 0.0
+    if int(hour) > 23 or int(minute) > 59 or seconds >= 60.0:
+        return None
+    micro = min(999_999, int(round(seconds % 1 * 1e6)))
+    return time(int(hour), int(minute), int(seconds), micro)
+
+
 def _clock_only_start(body: str, trigger_time: datetime) -> tuple[float, str] | None:
     """The first exposure start stated as a bare time of day, dated from T0.
 
@@ -885,18 +1043,14 @@ def _clock_only_start(body: str, trigger_time: datetime) -> tuple[float, str] | 
     t0 = trigger_time if trigger_time.tzinfo else trigger_time.replace(tzinfo=UTC)
     t0 = t0.astimezone(UTC)
     for verb in _VERB_RE.finditer(body):
-        reach_match = _SENTENCE_REACH_RE.match(body, verb.end())
-        reach = reach_match.end() if reach_match is not None else verb.end()
+        reach = _reach_end(body, verb.end())
         for m in _CLOCK_ONLY_RE.finditer(body, verb.end(), reach):
             before = body[max(0, m.start() - 40) : m.start()]
             if _DATE_JUST_BEFORE_RE.search(before) or _is_trigger_epoch(body, m.start(), m.end()):
                 continue
-            hour, minute, *more = m.group("clock").split(":")
-            seconds = float(more[0]) if more else 0.0
-            if int(hour) > 23 or int(minute) > 59 or seconds >= 60.0:
+            clock = _clock_time(m.group("clock"))
+            if clock is None:
                 continue
-            micro = min(999_999, int(round(seconds % 1 * 1e6)))
-            clock = time(int(hour), int(minute), int(seconds), micro)
             when = datetime.combine(t0.date(), clock, tzinfo=UTC)
             while when < t0 - _BEFORE_TRIGGER_SLACK:
                 when += timedelta(days=1)

@@ -1100,17 +1100,10 @@ def test_a_bare_time_of_day_shortly_before_t0_stays_on_its_date() -> None:
 @pytest.mark.parametrize(
     "observed",
     [
-        # The date is rejected for the "WXT trigger <id>" in its clause, which
-        # left the time to be dated from T0 two days early.
-        "We observed the position of the Einstein Probe WXT trigger 01709323380 (T0 = "
-        "2026-12-20 00:06:32 UT) with the D50 telescope on 2026-12-22, starting at 20:13 UT.",
         "EP261220a was detected at T0 = 2026-12-20 00:06:32 UT. On Dec 22 we observed the "
         "field with the D50 telescope starting at 20:13 UT.",
         "EP261220a was detected at T0 = 2026-12-20 00:06:32 UT. Two nights later we "
         "observed the field with the D50 telescope starting at 20:13 UT.",
-        "We observed the position of the Einstein Probe WXT trigger 01709323380 (T0 = "
-        "2026-12-20 00:06:32 UT) with the D50 telescope on 2026-12-22. The series of "
-        "images started at 20:13 UT.",
     ],
 )
 def test_a_time_of_day_put_on_another_day_is_not_dated_from_t0(observed: str) -> None:
@@ -1121,6 +1114,29 @@ def test_a_time_of_day_put_on_another_day_is_not_dated_from_t0(observed: str) ->
     )
     resolve_observation_epoch(ex, observed + "\n\nWe obtain CR > 20.1 mag.")
     assert ex.photometry[0].obs_mjd is None
+
+
+@pytest.mark.parametrize(
+    "observed",
+    [
+        # The telescope named after the trigger makes the date in its clause
+        # the exposure's, and the time written after it completes it.
+        "We observed the position of the Einstein Probe WXT trigger 01709323380 (T0 = "
+        "2026-12-20 00:06:32 UT) with the D50 telescope on 2026-12-22, starting at 20:13 UT.",
+        "We observed the position of the Einstein Probe WXT trigger 01709323380 (T0 = "
+        "2026-12-20 00:06:32 UT) with the D50 telescope on 2026-12-22. The series of "
+        "images started at 20:13 UT.",
+    ],
+)
+def test_a_time_of_day_put_on_its_own_date_is_read_on_that_date(observed: str) -> None:
+    ex = CircularExtraction(
+        circular_id=1,
+        photometry=[PhotometryExt(filter="CR", limiting_mag=20.1)],
+        extraction_meta=ExtractionMeta(extractor="test"),
+    )
+    resolve_observation_epoch(ex, observed + "\n\nWe obtain CR > 20.1 mag.")
+    assert ex.photometry[0].obs_time == "2026-12-22T20:13:00Z"
+    assert ex.photometry[0].obs_mjd_error is None
 
 
 def test_a_time_of_day_beside_its_own_rolled_over_date_is_still_dated_from_t0() -> None:
@@ -1196,3 +1212,231 @@ def test_a_date_stated_beside_the_rows_rounded_magnitude_still_times_it() -> Non
         "2026-12-01T10:00:00Z",
         "2026-12-02T11:00:00Z",
     ]
+
+
+# ---- epochs the PR #6 review found lost or misplaced ----
+
+# GCN 43811 (DDOTI): the opening sentence dates the night, 200 characters of
+# citation and site after its verb; the next sentence gives the time of day.
+_GCN_43811 = (
+    "We observe the field of GRB 260223A (Fermi Team, GCN Circ. 43808) with the "
+    "DDOTI/OAN wide-field imager at the Observatorio Astronómico Nacional on Sierra "
+    "San Pedro Mártir (http://ddoti.astroscu.unam.mx) on the night of 2026-02-23 UTC. "
+    "DDOTI observed from 04:26 UTC to 04:36 UTC (T+14.9 minutes to T+25.3 minutes "
+    "after the trigger), with a total exposure time of 8 minutes.\n\n"
+    "Comparing our observations with the USNO-B1 and Pan-STARRS PS1 DR2 catalogues, "
+    "we detect an uncatalogued fading source at:\n\n"
+    "RA = 07:24:21.20 (111.0883 deg)\nDEC = -29:25:04.4 (-29.4179 deg)\n\n"
+    "at a preliminary AB magnitude of:\n\nw = 18.30 +/- 0.13\n\nat T + 14.9 minutes."
+)
+
+
+def test_gcn_43811_detection_is_dated_from_its_night_and_time_of_day() -> None:
+    extraction = RegexExtractor().extract(
+        Circular(circular_id=43811, subject="GRB 260223A: DDOTI Optical Candidate", body=_GCN_43811)
+    )
+    (row,) = extraction.photometry
+    assert (row.filter, row.mag) == ("w", 18.30)
+    # 2026-02-23 04:26 UTC, which is also T0 + 14.9 min.
+    assert row.obs_time == "2026-02-23T04:26:00Z"
+    assert row.obs_mjd_error is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # GCN 39370: the time of day is a paragraph after the date.
+        (
+            "We observed the field of GRB 250217C detected by Fermi/GBM (Fermi GBM Team "
+            "et al., GCN 39357), with the DDOTI/OAN wide-field imager on the night of "
+            "2025-02-19 UTC.\n\nDDOTI observed the whole IPN error box reported by "
+            "Kozyrev et al. (GCN 39365) from 03:31 UTC to 04:37 UTC (from T+27.6 to "
+            "T+28.7 hours after the event) with a total exposure of 48 minutes.",
+            "2025-02-19T03:31:00Z",
+        ),
+        # GCN 40117: the UT follows the end of the range, not its start.
+        (
+            "We imaged the field of GRB 250407A with the DDRAGO wide-field imager on the "
+            "night of 2025-04-08 UTC.\n\nWe observed from 03:01 to 03:53 UTC (11.21 to "
+            "12.09 hours after the trigger) and obtained 20 minutes of exposure.",
+            "2025-04-08T03:01:00Z",
+        ),
+        # GCN 40620: a later mention of the previous night is another day.
+        (
+            "We continued our follow-up campaign of GRB 250602A with the DDOTI/OAN "
+            "wide-field imager on the night of 2025-06-03 UTC.\n\nDDOTI observed the "
+            "Fermi/LAT error region, from 03:51 UTC to 05:01 UTC (from T+24.7 h to "
+            "T+ 25.9 h after the trigger).\n\nUnfortunately, the Fermi/LAT error region "
+            "was not included in the field observed on the night of 2025-06-02 UTC.",
+            "2025-06-03T03:51:00Z",
+        ),
+    ],
+)
+def test_a_night_is_completed_by_the_start_its_text_goes_on_to_give(
+    text: str, expected: str
+) -> None:
+    result = parse_observation_epoch(text)
+    assert result is not None and result[1] == expected
+
+
+def test_a_night_written_as_two_dates_is_left_date_only() -> None:
+    # Which of the two dates "01:10 UT" falls on is not said.
+    text = (
+        "We observed the field on the night of 2025-02-18/19. The observations ran "
+        "from 01:10 UT to 02:00 UT."
+    )
+    result = parse_observation_epoch(text)
+    assert result is not None and is_date_only(result[1])
+
+
+def test_a_start_after_another_day_is_named_does_not_complete_a_date() -> None:
+    text = (
+        "We observed the field on the night of 2025-02-18 UTC. Two nights later we "
+        "observed again from 01:10 UT."
+    )
+    result = parse_observation_epoch(text)
+    assert result is not None and result[1] == "2025-02-18"
+
+
+def test_bracketed_citations_do_not_count_toward_a_verbs_reach() -> None:
+    # GCN 42241: a hundred characters of citations and a URL between verb and date.
+    text = (
+        "We observed the field of GRB 251013C detected by Fermi/GBM (Fermi GBM Team, "
+        "GCN Circ. 42221) and SVOM/ECLAIRS (Rakotondrainibe et al., GCN Circ. 42222) "
+        "with the DDOTI wide-field imager at the Observatorio Astronómico Nacional on "
+        "Sierra San Pedro Mártir (http://ddoti.astroscu.unam.mx) from 2025-10-14 02:41 "
+        "to 03:08 (8.80 to 9.45 hours after the trigger) and obtained a total of 23 "
+        "minutes of exposure in the w filter."
+    )
+    result = parse_observation_epoch(text)
+    assert result is not None and result[1] == "2025-10-14T02:41:00Z"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # GCN 39062: "triggered" in the clause, the offset after the datetime.
+        (
+            "The Gravitational-wave Optical Transient Observer (GOTO; Steeghs et al. "
+            "2022, Dyer et al. 2024) covered the field of Fermi and Swift triggered GRB "
+            "250128B (GCN 39057, 39058) at 2025-01-28 17:36:35 UT (+1.23h post-trigger).",
+            "2025-01-28T17:36:35Z",
+        ),
+        # GCN 40059: the offset follows the time of day the date runs into.
+        (
+            "We observed the field of GRB 250327B (Bouchet et al., GCN 39888) detected "
+            "by SVOM/ECLAIRs with the 0.5m Virgin Island Robotic Telescope (VIRT) on "
+            "2025-03-28 starting at 06:52:58.6 (T-mid ~ T0 + 10.5 hrs).",
+            "2025-03-28T06:52:58.600000Z",
+        ),
+        # GCN 40493: a time of day written after a "UT".
+        (
+            "GOTO performed a targeted observation in response to Swift/Burst Alert "
+            "Telescope (BAT)-triggered GRB 250520A (Eyles-Ferris et al. GCN 40491) at "
+            "2025-05-20 UT 02:46:48 (4.54 minutes after trigger).",
+            "2025-05-20T02:46:48Z",
+        ),
+        # GCN 41276: the offset follows the end of the range.
+        (
+            "GOTO serendipitously observed the field of EP-WXT triggered event (trigger "
+            "06800000803) at 2025-08-08 from 00:14:45 to 01:24:04 UT (from 43.89 min "
+            "to 1.89 hours after the trigger, respectively).",
+            "2025-08-08T00:14:45Z",
+        ),
+        # GCN 40755: "respectively" opens the aside.
+        (
+            "GOTO performed the targeted observations of the field of EP-WXT trigger "
+            "01709178975 (Chen, et al., 40754) on 2025-06-17 from 11:35:33 to 11:47:07 UT "
+            "(respectively from 13.46 mins to 25.03 mins after the trigger).",
+            "2025-06-17T11:35:33Z",
+        ),
+        # GCN 45912: "mean epoch" names the epoch, a sentence after the verb.
+        (
+            "We observed again the position of the Swift and Fermi GRB 261010A (Lien et "
+            "al., GCN 45889; Palafox & Jameson, GCN 45911) using the Nordic Optical "
+            "Telescope (NOT) equipped with the ALFOSC imager. A total of 6x300 s were "
+            "secured in the SDSS r band, with a mean epoch 2026 Oct 11.85154 UT "
+            "(25.152 hr after trigger).",
+            "2026-10-11T20:26:13.056Z",
+        ),
+    ],
+)
+def test_a_datetime_given_with_its_offset_from_the_trigger_is_an_exposure(
+    text: str, expected: str
+) -> None:
+    result = parse_observation_epoch(text)
+    assert result is not None and result[1] == expected
+    # It may imply the trigger time; it is not one.
+    assert all(abs(t - result[0]) > 1e-6 for t in stated_trigger_epochs(text))
+
+
+def test_an_exposure_redefined_as_t0_implies_the_trigger_before_it() -> None:
+    # GCN 40019: MXT's "T0" is the start of its own exposure, 183 s after Tb.
+    text = (
+        "GRB 250402A (Chen et al. GCN 40014) was observed by SVOM/MXT after an "
+        "automatic SVOM slew starting at T0 = 2025-04-02T23:10:59.278 (183s after "
+        "trigger time Tb)."
+    )
+    result = parse_observation_epoch(text)
+    assert result is not None and result[1] == "2025-04-02T23:10:59.278000Z"
+    assert stated_trigger_time(text) == datetime(2025, 4, 2, 23, 7, 56, 278000, tzinfo=UTC)
+
+
+def test_an_offset_in_a_later_clause_about_another_instrument_keeps_the_trigger() -> None:
+    text = (
+        "Swift/BAT triggered on GRB 260101A at 2026-01-01 12:00:00 UT, and XRT began "
+        "observing the field 93 s after the trigger."
+    )
+    assert stated_trigger_time(text) == datetime(2026, 1, 1, 12, tzinfo=UTC)
+    assert parse_observation_epoch(text) is None
+
+
+def test_the_telescope_named_after_the_trigger_makes_the_date_the_exposures() -> None:
+    # GCN 42546.
+    text = (
+        "We observed the field of the new transient event EP251102a (Trigger ID: "
+        "11900459650) detected by the Einstein Probe Wide-field X-ray Telescope "
+        "(EP-WXT) with the Las Cumbres Observatory (LCO) network in the r-band on "
+        "2025-11-03 08:33:04. The total exposure time was 6x300s."
+    )
+    result = parse_observation_epoch(text)
+    assert result is not None and result[1] == "2025-11-03T08:33:04Z"
+
+
+def test_a_high_energy_instrument_named_after_the_trigger_still_dates_it() -> None:
+    text = (
+        "GRB 261216B was detected by Swift with the Burst Alert Telescope at "
+        "2026-12-16 10:56:25 UT."
+    )
+    assert stated_trigger_time(text) == datetime(2026, 12, 16, 10, 56, 25, tzinfo=UTC)
+
+
+def test_an_instrument_that_detected_the_burst_dates_the_trigger() -> None:
+    # GCN 46467: "detected" is a verb, but the trigger instrument doing it wins.
+    text = (
+        "SVOM/ECLAIRS detected GRB 261216B on 2026-12-06 at 10:56:25 UTC (GCN 46456). "
+        "There was no Fermi-GBM on-board trigger."
+    )
+    assert stated_trigger_time(text) == datetime(2026, 12, 6, 10, 56, 25, tzinfo=UTC)
+    assert parse_observation_epoch(text) is None
+
+
+def test_a_date_something_happened_before_is_not_an_epoch() -> None:
+    # GCN 45661: the WXT flux is compared with a detection before that date.
+    text = (
+        "The estimated flux in the 0.5-4 keV band is around 1.4 x 10^-10 erg/cm^2/s, "
+        "which is an order of magnitude higher than the previous detection before "
+        "2026-09-14."
+    )
+    assert parse_observation_epoch(text) is None
+
+
+def test_an_exposure_that_did_not_start_until_a_time_starts_then() -> None:
+    # GCN 46479: "until" here dates the FXT exposure, not a bound.
+    text = (
+        "Due to the earth elevation angle constraints, the autonomous follow-up "
+        "observation with the Follow-up X-ray Telescope (FXT) on board EP did not start "
+        "until 2026-12-16T12:51:21 (UTC), 2733 s after T0."
+    )
+    result = parse_observation_epoch(text)
+    assert result is not None and result[1] == "2026-12-16T12:51:21Z"
