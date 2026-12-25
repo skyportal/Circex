@@ -70,7 +70,7 @@ limit of 20.1", "fainter than 22") goes in `limiting_mag` (with \
     Leave null when genuinely unstated and not inferable.
 - Canonical bandpass: also set `photometry[].bandpass` to the sncosmo/SkyPortal \
 name for the filter when recognizable. Sloan u/g/r/i/z -> sdss{u,g,r,i,z}; \
-y -> ps1::y; Bessel U/B/V/R/I -> bessell{u,b,v,r,i}; NIR J/H/K/Ks -> \
+y -> ps1::y; Bessel U/B/V/R/I -> bessell{ux,b,v,r,i}; NIR J/H/K/Ks -> \
 2mass{j,h,ks}. Leave null for unfiltered/clear or unknown filters. Always keep \
 the raw `filter` string as written.
 - Observation epoch: when a row states an absolute date/UT or MJD (e.g. a \

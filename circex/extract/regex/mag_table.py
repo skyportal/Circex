@@ -282,7 +282,7 @@ _BANDPASS_CROSSWALK: Final[dict[str, str]] = {
     "z": "sdssz",
     "y": "ps1::y",
     # Bessel (Vega)
-    "U": "bessellu",
+    "U": "bessellux",
     "B": "bessellb",
     "V": "bessellv",
     "R": "bessellr",

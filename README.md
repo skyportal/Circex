@@ -518,7 +518,7 @@ exhaustive:
 |---|---|---|
 | `u` `g` `r` `i` `z` | AB | `sdssu` `sdssg` `sdssr` `sdssi` `sdssz` |
 | `y` | AB | `ps1::y` |
-| `U` `B` `V` `R` `I` | Vega | `bessellu` `bessellb` `bessellv` `bessellr` `besselli` |
+| `U` `B` `V` `R` `I` | Vega | `bessellux` `bessellb` `bessellv` `bessellr` `besselli` |
 | `J` `H` `K` `Ks` | Vega | `2massj` `2massh` `2massks` `2massks` |
 | `clear` `C` | — | `null` (unfiltered) |
 

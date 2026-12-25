@@ -106,7 +106,7 @@ def test_infer_bandpass_y_is_panstarrs() -> None:
 
 
 def test_infer_bandpass_bessel() -> None:
-    assert infer_bandpass("U") == "bessellu"
+    assert infer_bandpass("U") == "bessellux"
     assert infer_bandpass("B") == "bessellb"
     assert infer_bandpass("V") == "bessellv"
     assert infer_bandpass("R") == "bessellr"
