@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from circex.bot import aggregate_event, gather_by_xref
+from circex.bot.aggregate import _record_to_circular
 from circex.bot.poster import SkyPortalPoster
 from circex.bot.skyportal_map import SkyPortalActions
 from circex.consume import process_circular, run
@@ -2494,3 +2495,63 @@ def test_a_galaxy_in_the_error_circle_is_the_host_once_the_counterpart_is_in_it(
     records = gather_by_xref(45831, EP261006A.get)
     actions = aggregate_event(records, RegexExtractor())
     assert actions.redshift == (0.184, None)
+
+
+# ---- GRB 251013C: a JD per row, read as one epoch, posted two rows of eight ---
+
+GRB251013C_NASTRO_VERDE = _rec(
+    42269,
+    None,
+    'GRB 251013C: Osservatorio Astronomico "Nastro Verde" optical observations: '
+    "detection of an bright optical counterpart",
+    "Following the circular GCN 42222, in which at 2025-10-13T17:39:42 UTC (T0), "
+    "SVOM/ECLAIRs triggered and located the gamma-ray burst GRB 251013C, I started my "
+    "observations.\n\n"
+    "The observations started at 20:04:39 UT of 2025/10/13, after about 3.30 hours after "
+    "the GRB trigger, with clear sky, using the V and Rc photometric filters.\n\n"
+    "I have detected  a bright source at the enhanced position reported by GCNs at "
+    "following position\n\n"
+    "RA (J2000.0)   23 03 20.55\nDec (J2000.0) -00 12 37.0\n\n"
+    "with the following photometry:\n\n\n"
+    "  (JD)\t \t   Mag     Err       Filter\t\n"
+    "2460962.3649074\t 17.259\t  0.101\t      V\n"
+    "2460962.3561574\t 16.903\t  0.065\t      V\n"
+    "2460962.3639930\t 16.5\t  0.044       Rc\n"
+    "2460962.3552430\t 16.43\t  0.039       Rc\n",
+)
+
+
+def test_each_row_of_a_jd_table_is_posted_at_its_own_jd() -> None:
+    """GCN 42269: every row was stamped at the 20:04:39 start, and the consumer
+    posted only the first per filter, 40 min early."""
+    record = GRB251013C_NASTRO_VERDE
+    (result,) = run(
+        iter([record]),
+        extractor=RegexExtractor(),
+        poster=SkyPortalPoster(),
+        fetch={42269: record}.get,
+        group_ids=[1],
+        default_instrument_id=4,
+    )
+    assert (result.photometry_posted, result.photometry_skipped) == (4, 0)
+    actions = aggregate_event([record], RegexExtractor(), default_instrument_id=4, group_ids=[1])
+    mjds = {p.mag: p.mjd for p in actions.photometry}
+    assert mjds[17.259] == pytest.approx(2460962.3649074 - 2400000.5, abs=1e-6)
+    assert mjds[16.43] == pytest.approx(2460962.3552430 - 2400000.5, abs=1e-6)
+
+
+def test_the_consumer_reads_a_date_without_its_year_against_the_circulars_own() -> None:
+    """GCN 39992 dated its DECam rows from "the first epoch observations from March
+    29th, 2025 (GCN 39934)"; its own epoch is "At 01:46 UTC, March 30th"."""
+    record = _rec(
+        39992,
+        None,
+        "LIGO/Virgo/KAGRA S250328ae: DECam DESGW Candidates (Epoch 2)",
+        "At 01:46 UTC, March 30th, the Dark Energy Camera (DECam) began the second epoch of "
+        "observations. These pointings are identical to the first epoch observations from "
+        "March 29th, 2025 (GCN 39934). We measure z = 20.69 +/- 0.10 for the candidate.",
+    )
+    record["createdOn"] = 1743465600000  # 2025-04-01
+    extraction = RegexExtractor().extract(_record_to_circular(record, None))
+    (row,) = extraction.photometry
+    assert row.obs_time == "2025-03-30T01:46:00Z"

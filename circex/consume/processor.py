@@ -63,11 +63,22 @@ class ProcessResult:
 #     when its epoch has since been derived differently, and each stored point
 #     is matched to one row at most, so its siblings are still posted.
 #   - A detection and a limit are different statements, never one point.
-#   - Two magnitudes in the same magsys must also agree within _DEDUP_MAG_TOL.
-#     SkyPortal converts magsys->AB on ingest, so a stored point is compared by
-#     magnitude only against one posted in AB; across systems the time decides.
+#   - Two magnitudes in the same magsys must also agree: within _DEDUP_MAG_TOL
+#     when they are one circular's row derived twice, or a point's circular is
+#     unknown, and within _CROSS_CIRCULAR_MAG_TOL when two circulars report
+#     them. There one observation is one value, a circular quoting another's,
+#     while two telescopes minutes apart differ: GIT's r'=19.31 (GCN 46256)
+#     and GMG's r=19.39 (GCN 46249) 8 min apart, LCO's 1-m r=18.75 (GCN 41913)
+#     and 40-cm r=18.77 (GCN 42009) 6 min apart. SkyPortal converts magsys->AB
+#     on ingest, so a stored point is compared by magnitude only against one
+#     posted in AB; across systems the time decides.
+#   - A row found to repeat another circular's point is remembered as its own
+#     circular's row at its epoch, so a sibling stamped with that epoch, which
+#     would not have been posted beside it, is not posted in its place (GCN
+#     42751's archival host r=24.18, stamped with its r=20.52's epoch).
 _DEDUP_MJD_TOL = 0.02
 _DEDUP_MAG_TOL = 0.1
+_CROSS_CIRCULAR_MAG_TOL = 0.01
 # One epoch of one circular: an identical mjd up to float noise, well under a
 # second.
 _SAME_ROW_MJD_TOL = 1e-5
@@ -150,19 +161,32 @@ def _same_circular(a: SeenPoint, b: SeenPoint) -> bool:
     return a.circular_id is not None and a.circular_id == b.circular_id
 
 
+def _mag_tol_between(a: SeenPoint, b: SeenPoint) -> float:
+    """How closely two points' magnitudes must agree to be one observation (see above).
+
+    The tighter tolerance needs both circulars known: a point stored without
+    one may be any circular's, this one's included.
+    """
+    known = a.circular_id is not None and b.circular_id is not None
+    return _CROSS_CIRCULAR_MAG_TOL if known and not _same_circular(a, b) else _DEDUP_MAG_TOL
+
+
 def _same_epoch_of_one_circular(a: SeenPoint, b: SeenPoint) -> bool:
     """Whether two points are one circular's report at one epoch (see the rules above)."""
     return _same_circular(a, b) and abs(a.mjd - b.mjd) <= _SAME_ROW_MJD_TOL
 
 
-def _same_observation(a: SeenPoint, b: SeenPoint, tol: float = _DEDUP_MJD_TOL) -> bool:
+def _same_observation(
+    a: SeenPoint, b: SeenPoint, tol: float = _DEDUP_MJD_TOL, mag_tol: float = _DEDUP_MAG_TOL
+) -> bool:
     """Whether two points in one (object, filter) are one observation, by time and value."""
     if abs(a.mjd - b.mjd) > tol:
         return False
     if a.is_limit is not None and b.is_limit is not None and a.is_limit != b.is_limit:
         return False
     if a.mag is not None and b.mag is not None and a.magsys is not None and a.magsys == b.magsys:
-        return abs(a.mag - b.mag) <= _DEDUP_MAG_TOL
+        # Rounded first, so float noise in 19.41 - 19.39 does not tip it over.
+        return round(abs(a.mag - b.mag), 6) <= mag_tol
     return True
 
 
@@ -184,7 +208,8 @@ def _is_duplicate(seen: SeenPhotometry, point: Any, tol: float = _DEDUP_MJD_TOL)
         if _same_circular(m, candidate):
             if m.stored and not m.claimed and _same_observation(m, candidate, tol):
                 claimable.append(i)
-        elif _same_observation(m, candidate, tol):
+        elif _same_observation(m, candidate, tol, _mag_tol_between(m, candidate)):
+            known.append(candidate)
             return True
     if not claimable:
         return False

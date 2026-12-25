@@ -868,6 +868,10 @@ def _classify_pipe_columns(cells: list[str]) -> dict[int, str]:
             roles[i] = "numeric_epoch"
         elif re.search(r"t0|tgrb|t-t|tmid", t) and re.search(r"h\b|hour|hr", t):
             roles[i] = "rel_hours"
+        elif re.search(r"t0|tgrb|t-t|tmid", t) and _header_unit(tok) is not None:
+            # "T-T0 (s)" (GCN 41409), "Tmid-T0 (min)", "t-T0 (d)": the same
+            # offset from the trigger in another unit, which the header gives.
+            roles[i] = "rel_offset"
         elif re.search(r"mid[\s_.-]*time", t) and not re.search(r"date|\butc?\b", t):
             # "mid-time (t-T0)", "mid time after T0 (s)": an offset from the
             # trigger, with its unit in the header or in each cell. A mid-time
@@ -1159,6 +1163,8 @@ class _TableClock:
     trigger_time: datetime | None = None
     # The unit a relative mid-time column's header gives its bare numbers.
     rel_unit: str | None = None
+    # The unit of a "T-T0 (s)" column, which times a row only when nothing else does.
+    offset_unit: str | None = None
     # The column stating each row's exposure ("6x70 s", "15"), and its header's unit.
     exposure_col: int | None = None
     exposure_unit: str | None = None
@@ -1208,8 +1214,8 @@ def _pipe_row_epoch(by: dict[str, str], clock: _TableClock) -> tuple[float, str]
     the absolute time is a day or more off it: GCN 43189's "2025-10-13T17:44:04"
     for an exposure 7.5 min after a T0 of 2025-12-22T17:05:46, which "began
     observing the field at 2025-12-22T17:10:47, 300.27 seconds after T0"
-    confirms. A mid-time column holding clock times is read as one; hours from
-    T0 are the last resort.
+    confirms. A mid-time column holding clock times is read as one; an offset
+    from T0 in hours or another unit is the last resort.
     """
     absolute = None
     for role in ("abs_time", "rel_mid"):
@@ -1229,16 +1235,44 @@ def _pipe_row_epoch(by: dict[str, str], clock: _TableClock) -> tuple[float, str]
                 return mid
     if absolute is not None:
         return absolute
-    if by.get("rel_hours") and clock.trigger_time is not None:
-        num = re.search(r"[-+]?\d+(?:\.\d+)?", by["rel_hours"])
-        if num:
-            return epoch_from_offset(clock.trigger_time, float(num.group()), "h")
+    for role, unit in (("rel_hours", "h"), ("rel_offset", clock.offset_unit)):
+        if by.get(role) and clock.trigger_time is not None and unit is not None:
+            num = re.search(r"[-+]?\d+(?:\.\d+)?", by[role])
+            if num:
+                return epoch_from_offset(clock.trigger_time, float(num.group()), unit)
     return None
+
+
+def _absolute_of_two(first: str, second: str) -> str:
+    """The one absolute time two time columns of a row give.
+
+    "| Start Time (UTC) | End Time (UTC) |" (GCN 40069) dates the row by its
+    start, where the second column used to overwrite it; "| Date | Time (UTC) |"
+    is one datetime written across both.
+    """
+    pair = epoch_from_absolute(first)
+    if pair is not None and not is_date_only(pair[1]):
+        return first
+    if pair is not None and _CLOCK_CELL_RE.fullmatch(second.strip()):
+        return f"{first.strip()} {second.strip()}"
+    return second if epoch_from_absolute(second) is not None or pair is None else first
+
+
+# A time of day on its own in a table cell: "20:23:26.87", "21:41:52".
+_CLOCK_CELL_RE = re.compile(r"\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*UTC?)?", re.IGNORECASE)
 
 
 def _row_times(cells: list[str], roles: dict[int, str], clock: _TableClock) -> dict[str, str]:
     """A row's cells by role, with its exposure cell alongside when the table has one."""
-    by = {role: cells[idx] for idx, role in roles.items() if idx < len(cells)}
+    by: dict[str, str] = {}
+    for idx in sorted(roles):
+        if idx >= len(cells):
+            continue
+        role = roles[idx]
+        if role == "abs_time" and role in by:
+            by[role] = _absolute_of_two(by[role], cells[idx])
+        else:
+            by[role] = cells[idx]
     if clock.exposure_col is not None and clock.exposure_col < len(cells):
         by["exposure"] = cells[clock.exposure_col]
     return by
@@ -1526,7 +1560,10 @@ def parse_pipe_table_with_spans(
             i += 1
             continue
         rel_unit = next((_header_unit(header[k]) for k, r in roles.items() if r == "rel_mid"), None)
-        relative = bool({"rel_mid", "rel_hours"} & set(roles.values()))
+        offset_unit = next(
+            (_header_unit(header[k]) for k, r in roles.items() if r == "rel_offset"), None
+        )
+        relative = bool({"rel_mid", "rel_hours", "rel_offset"} & set(roles.values()))
         exposure_col = next(
             (
                 k
@@ -1539,6 +1576,7 @@ def parse_pipe_table_with_spans(
         clock = _TableClock(
             trigger_time=t0_here,
             rel_unit=rel_unit,
+            offset_unit=offset_unit,
             exposure_col=exposure_col,
             exposure_unit=_header_unit(header[exposure_col]) if exposure_col is not None else None,
             corroborated=relative and _corroborated(text, t0_here),

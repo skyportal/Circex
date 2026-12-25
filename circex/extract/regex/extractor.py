@@ -55,6 +55,7 @@ from circex.extract.timing import (
     resolve_object_epochs,
     resolve_observation_epoch,
     resolve_relative_epochs,
+    resolve_row_epochs,
     resolve_stated_window,
 )
 from circex.schema import (
@@ -331,15 +332,26 @@ class RegexExtractor(Extractor):
         # relative offset is rounded ("~4.5 days post-burst") and only fills rows
         # still untimed. Both are no-ops when the circular states neither.
         _apply_stated_mag_system(extraction, body)
-        # Per-object first: a candidate's own paragraph times its rows, and only
-        # what that leaves untimed falls back to the circular's single epoch.
+        # A row's own line or sentence first, then a candidate's own paragraph,
+        # and only what those leave untimed falls back to the circular's single
+        # epoch.
+        per_row = resolve_row_epochs(extraction, body, circular.trigger_time, circular.published_at)
+        if per_row:
+            extraction.extraction_meta.notes.append(
+                f"observation epochs of {len(per_row)} photometry row(s) taken from the line "
+                "or sentence stating each"
+            )
         per_object = resolve_object_epochs(extraction, body)
         if per_object:
             extraction.extraction_meta.notes.append(
                 "observation epochs taken per object from the paragraph naming each"
             )
         resolve_observation_epoch(
-            extraction, body, circular.trigger_time, timed_per_object=per_object
+            extraction,
+            body,
+            circular.trigger_time,
+            timed_per_object=per_object | per_row,
+            published=circular.published_at,
         )
         resolve_inline_offsets(extraction, circular.body, circular.trigger_time)
         resolve_relative_epochs(extraction, circular.trigger_time)

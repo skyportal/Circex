@@ -158,10 +158,10 @@ def test_a_vt_table_with_two_epochs_seven_minutes_apart_survives() -> None:
 
 
 def test_one_observation_reported_by_two_circulars_is_still_deduped() -> None:
-    # The second circular reports the same stack at its mid-time, five minutes
-    # after the first circular's start time, and cites it.
+    # The second circular quotes the first's magnitude for the same stack, at
+    # its mid-time five minutes after the first circular's start time.
     extractions = {
-        1: _extraction(1, [_row("r", _T0 + 0.10, mag=19.50)]),
+        1: _extraction(1, [_row("r", _T0 + 0.10, mag=19.52)]),
         2: _extraction(2, [_row("r", _T0 + 0.10 + 5 / 1440, mag=19.52)]),
     }
     results = _run(extractions, [_record(1), _record(2, "As in GCN 1.")])
@@ -169,6 +169,44 @@ def test_one_observation_reported_by_two_circulars_is_still_deduped() -> None:
     # Circular 2 re-aggregates circular 1's point (the identical row) and its
     # own report of the same observation; neither is posted again.
     assert (results[1].photometry_posted, results[1].photometry_skipped) == (0, 2)
+
+
+def test_two_telescopes_minutes_apart_are_two_points() -> None:
+    # GCN 46249 (GMG r=19.39, 15:23:45) and GCN 46256 (GIT r'=19.31 at MJD
+    # 61357.63565): 8 min and 0.08 mag apart, two observations, not one.
+    extractions = {
+        46249: _extraction(46249, [_row("r", 61357.64149, mag=19.39)]),
+        46256: _extraction(46256, [_row("r", 61357.63565, mag=19.31)]),
+    }
+    results = _run(extractions, [_record(46249), _record(46256)])
+    assert [r.photometry_posted for r in results] == [1, 1]
+
+
+def test_a_row_repeating_another_circulars_point_keeps_its_siblings_back() -> None:
+    from types import SimpleNamespace
+
+    from circex.consume.processor import SeenPoint, _is_duplicate, _remember
+
+    # GCN 42751's r=20.52 and its archival host r=24.18 were stamped with one
+    # epoch. When the r=20.52 repeats a point another circular already posted,
+    # the host's magnitude is still not posted in its place.
+    seen: dict = {}
+    point = SeenPoint(mjd=_T0, mag=20.52, magsys="ab", is_limit=False, circular_id=42763)
+    _remember(seen, "EP1", "sdssr", point)
+
+    def row(mag: float) -> SimpleNamespace:
+        return SimpleNamespace(
+            obj_id="EP1",
+            filter="sdssr",
+            mjd=_T0 - 0.008,
+            mag=mag,
+            limiting_mag=mag,
+            magsys="ab",
+            altdata={"circex_circular_id": 42751},
+        )
+
+    assert _is_duplicate(seen, row(20.52))
+    assert _is_duplicate(seen, row(24.18))
 
 
 def test_a_detection_and_a_limit_are_never_one_point() -> None:

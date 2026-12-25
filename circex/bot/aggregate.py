@@ -142,11 +142,15 @@ def _position_score(record: dict[str, Any]) -> int:
 
 
 def _record_to_circular(record: dict[str, Any], trigger_time: datetime | None) -> Circular:
+    # The submission time is what a date written without its year ("At 01:46
+    # UTC, March 30th", GCN 39992) is read against.
+    created_on = record.get("createdOn")
     return Circular(
         circular_id=int(record.get("circularId") or 0),
         subject=str(record.get("subject") or ""),
         body=str(record.get("body") or ""),
         event_id=record.get("eventId") or None,
+        created_on=created_on if isinstance(created_on, int) else None,
         trigger_time=trigger_time,
     )
 

@@ -367,6 +367,19 @@ _T_MINUS_T0_AFTER_RE = re.compile(
     re.IGNORECASE,
 )
 _OFFSET_UNIT_SECONDS = {"s": 1.0, "m": 60.0, "h": 3600.0}
+# "detected at L=19.58 AB mag at 2026-12-01 10:28:34 UT (t0 +7.47h)", "began at
+# 2026-12-01 09:56:47 UT, (+6.94h post trigger)" (GCN 46404), "a pre-trigger
+# 5-sigma detection of the source at 2025-05-21 01:24:41 (-20.95h pre-trigger
+# )" (GCN 40522): the offset written as T0 plus or minus it, which dates T0
+# just as "304 seconds after T0" does.
+_FROM_TRIGGER = r"(?:post|after|pre)[\s-]+(?:the\s+)?trigger"
+_T0_SIGNED_AFTER_RE = re.compile(
+    rf"\s*(?:UTC?\b)?\s*,?\s*[(\[]\s*(?:T_?\{{?0\}}?\s*(?=[+\u2212-])|(?=[^)\]]*{_FROM_TRIGGER}))"
+    r"(?P<sign>[+\u2212-])\s*(?P<value>\d+(?:\.\d+)?)\s*"
+    r"(?P<unit>s|sec|seconds?|min|mins|minutes?|h|hr|hrs|hours?)\b"
+    rf"(?:\s*{_FROM_TRIGGER})?\s*[)\]]",
+    re.IGNORECASE,
+)
 
 # A datetime given with how long after the trigger it came is an exposure time,
 # whatever trigger words lead up to it: "covered the field of Fermi and Swift
@@ -536,19 +549,31 @@ def _is_span_end(text: str, start: int, end: int, here: float) -> bool:
 # 03:04:54UT with m_OT=18.0" and "did not start until 2026-12-16T12:51:21" date
 # the exposures themselves.
 _BOUND_BEFORE_RE = re.compile(r"\b(?:before|prior\s+to)\s+(?:the\s+)?\Z", re.IGNORECASE)
+# "These pointings are identical to the first epoch observations from March
+# 29th, 2025 (GCN 39934)" (GCN 39992, whose own epoch began a day later): a
+# date credited to another circular is that circular's epoch. Only a bare
+# citation counts: "started on 2026-10-08 at 01:57:25 UT (~10.9 hr after the
+# EP/WXT trigger time; Wen et al., GCN 45847)" (GCN 45864) cites the trigger.
+_CITED_AFTER_RE = re.compile(
+    r"\s*(?:UTC?\b)?\s*[,;]?\s*\(\s*(?:[^()\d;]{0,60}?\bet\s+al\.?,?\s*)?GCNs?\b",
+    re.IGNORECASE,
+)
 
 
 def _is_exposure_epoch(text: str, start: int, end: int, here: float) -> bool:
     """Whether the datetime at text[start:end], stating MJD `here`, can date an exposure.
 
     Not when it is the trigger's time, the mission's launch date, a bound
-    ("before 2026-09-14"), or one end of a span of data days long.
+    ("before 2026-09-14"), one end of a span of data days long, or a date
+    another circular is cited for.
     """
     if _is_trigger_epoch(text, start, end):
         return False
     if _LAUNCH_RE.search(_clause_before(text, start)) is not None:
         return False
     if _BOUND_BEFORE_RE.search(text, max(0, start - 20), start) is not None:
+        return False
+    if _CITED_AFTER_RE.match(text, end) is not None:
         return False
     return not _is_span_end(text, start, end, here)
 
@@ -697,14 +722,48 @@ def parse_observation_epoch(text: str) -> tuple[float, str] | None:
     return _first_observation_epoch(text)
 
 
+# "no evidence of the source prior to the GRB trigger time in previous GOTO
+# observations taken at 2026-03-28 11:41:26 (-22.91h)" (GCN 44169), "the most
+# recent survey image of the field, taken at 13:37:58 UT on 2026-01-24 (0.75
+# days prior to the GRB trigger)" (GCN 43514), "pre-GRB GOTO observations taken
+# at 19:59:53 on 2026-01-28 (t0-58.66h)" (GCN 43586): an image from before the
+# trigger, which dates its own limit but not what the circular detected after.
+_PRE_TRIGGER_CLAUSE_RE = re.compile(
+    r"\bpre-?(?:trigger|GRB|burst|explosion)\b|\bprevious\b|\bmost\s+recent\b|\btemplates?\b"
+    r"|\breference\s+(?:images?|epoch)\b|\blast\s+non-?detection\b"
+    r"|\b(?:prior\s+to|before)\s+the\s+(?:[\w/-]+\s+){0,2}?(?:trigger|burst|GRB|alert)\b",
+    re.IGNORECASE,
+)
+_PRE_TRIGGER_AFTER_RE = re.compile(
+    r"[^.()\n]{0,40}?\(\s*(?:~\s*)?(?:\d+(?:\.\d+)?\s*[a-z]+\s+(?:prior\s+to|before)\b"
+    r"|T_?0\s*[-\u2212]\s*\d|[-\u2212]\s*\d+(?:\.\d+)?\s*(?:s|min|h|hr|hrs|hours?|d|days?)\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_pre_trigger(text: str, pos: int) -> bool:
+    """Whether the epoch stated at `pos` is an image taken before the trigger."""
+    if _PRE_TRIGGER_CLAUSE_RE.search(_clause_before(text, pos)) is not None:
+        return True
+    return _PRE_TRIGGER_AFTER_RE.match(text, pos) is not None
+
+
 def _first_observation_epoch(
     text: str, accept: Callable[[int], bool] | None = None
 ) -> tuple[float, str] | None:
-    """parse_observation_epoch, considering only epochs stated where `accept` allows."""
+    """parse_observation_epoch, considering only epochs stated where `accept` allows.
+
+    An image taken before the trigger dates the circular's observations only
+    when the circular states no other.
+    """
     found: tuple[float, str] | None = None
+    before: tuple[float, str] | None = None
     for finder in (_time_first_epochs, _verb_first_epochs, _date_first_epochs):
         for pos, pair in finder(text):
             if accept is not None and not accept(pos):
+                continue
+            if _is_pre_trigger(text, pos):
+                before = before or pair
                 continue
             precise = not is_date_only(pair[1])
             if found is None:
@@ -713,7 +772,7 @@ def _first_observation_epoch(
                 found = pair
             elif precise and math.floor(pair[0]) == math.floor(found[0]):
                 return pair
-    return found
+    return found or before
 
 
 def stated_epochs(text: str) -> list[tuple[int, tuple[float, str]]]:
@@ -745,7 +804,9 @@ def _trigger_times(text: str) -> Iterator[datetime]:
     """Trigger times the circular states outright, then those it implies.
 
     An implied one comes from an exposure time stated with its offset from the
-    trigger: "began at 2026-12-16T11:01:29 UTC, 304 seconds after T0".
+    trigger: "began at 2026-12-16T11:01:29 UTC, 304 seconds after T0". Not from
+    the end of a span: "taken between 2026-11-30 19:37:18 UT and 2026-11-30
+    20:07:04 UT (t0 -7.38h)" (GCN 46404) gives the span's offset, not its end's.
     """
     implied: list[datetime] = []
     for m in _DATETIME_RE.finditer(text):
@@ -754,13 +815,18 @@ def _trigger_times(text: str) -> Iterator[datetime]:
             continue
         if _is_trigger_epoch(text, m.start(), m.end()):
             yield _as_datetime(pair[1])
+        elif _SPAN_START_BEFORE_RE.search(text, max(0, m.start() - 80), m.start()) is not None:
+            continue
         elif (
             offset := _OFFSET_FROM_T0_AFTER_RE.match(text, m.end())
             or _T_MINUS_T0_AFTER_RE.match(text, m.end())
+            or _T0_SIGNED_AFTER_RE.match(text, m.end())
         ) is not None:
             seconds = (
                 float(offset.group("value")) * _OFFSET_UNIT_SECONDS[offset.group("unit")[0].lower()]
             )
+            if offset.groupdict().get("sign") in ("-", "\u2212"):
+                seconds = -seconds
             implied.append(_as_datetime(pair[1]) - timedelta(seconds=seconds))
     for m in _TIME_FIRST_RE.finditer(text):
         if not _is_trigger_epoch(text, m.start(), m.end()):
@@ -837,7 +903,7 @@ def resolve_object_epochs(extraction: CircularExtraction, body: str) -> set[int]
         def own_measurement(
             pos: int, text: str = paragraph, own: list[float | None] = values
         ) -> bool:
-            return not _states_another_magnitude(text, pos, own)
+            return _dates_the_rows(text, pos, own)
 
         pair = _first_observation_epoch(paragraph, own_measurement)
         if pair is None:
@@ -865,6 +931,23 @@ _LEAST_MAGNITUDE = 5.0
 _SAME_MAGNITUDE = 0.1
 
 
+# "ZTF23aabbszx is a nuclear source, and was first detected on 2023-01-25"
+# (GCN 40421), "Forced photometry reveals ZTF pre-detections beginning on
+# 2025-01-19" (GCN 39288): the candidate's history, 800 days before the
+# neutrino in the first, where the magnitude its table gives is from the
+# follow-up the circular reports.
+_HISTORY_RE = re.compile(
+    r"\b(?:first\s+(?:detected|detection|seen|reported|observed|identified)|discovered"
+    r"|pre-?detections?|forced\s+photometry|peak(?:ed|s)?|predates?|last\s+non-?detection)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_history(text: str, pos: int) -> bool:
+    """Whether the epoch stated at `pos` dates the object's history rather than a measurement."""
+    return _HISTORY_RE.search(_clause_before(text, pos)) is not None
+
+
 def _sentence_around(text: str, pos: int) -> str:
     """The sentence of `text` that the offset `pos` falls in."""
     start = 0
@@ -874,12 +957,11 @@ def _sentence_around(text: str, pos: int) -> str:
     return text[start : end_match.start() + 1 if end_match else len(text)]
 
 
-def _states_another_magnitude(text: str, pos: int, own: list[float | None]) -> bool:
-    """Whether the sentence at `pos` gives the object a magnitude none of its rows has.
+def _sentence_states(text: str, pos: int, own: list[float | None]) -> tuple[bool, bool]:
+    """Whether the sentence at `pos` states magnitudes, and whether one is the object's own.
 
-    "ZTF26accqpcr was first detected on 2026-10-20 at a r-band magnitude of
-    20.3" (GCN 46370) dates the discovery, not the table's r = 19.29: a date
-    stated beside another measurement is that measurement's.
+    Prose rounds the table's magnitude ("L = 19.3" for 19.29), so one within
+    _SAME_MAGNITUDE of a row's is that row's.
     """
     stated = [
         float(v)
@@ -889,9 +971,23 @@ def _states_another_magnitude(text: str, pos: int, own: list[float | None]) -> b
     ]
     mine = [v for v in own if v is not None]
     # Rounded first, so float noise in 19.4 - 19.3 does not tip it over.
-    return bool(stated) and not any(
-        round(abs(s - v), 6) <= _SAME_MAGNITUDE for s in stated for v in mine
-    )
+    return bool(stated), any(round(abs(s - v), 6) <= _SAME_MAGNITUDE for s in stated for v in mine)
+
+
+def _dates_the_rows(text: str, pos: int, own: list[float | None]) -> bool:
+    """Whether the epoch stated at `pos` in an object's paragraph dates the object's rows.
+
+    Not when its sentence gives the object another magnitude: "ZTF26accqpcr
+    was first detected on 2026-10-20 at a r-band magnitude of 20.3" (GCN 46370)
+    dates the discovery, not the table's r = 19.29. Nor when it dates the
+    object's history without giving the rows' own magnitude: "was first
+    detected on 2023-01-25" (GCN 40421) is the discovery of a source whose
+    table magnitude comes from this circular's follow-up.
+    """
+    stated, its_own = _sentence_states(text, pos, own)
+    if stated and not its_own:
+        return False
+    return its_own or not _is_history(text, pos)
 
 
 # A row's offset from T0 in a whitespace table with a "T-T0 (start-end)"
@@ -1095,11 +1191,365 @@ def _time_from_trigger(rows: list[PhotometryExt], body: str, trigger_time: datet
     return timed
 
 
+# A Julian Date as a table prints it, "2460962.3649074" (GCN 42269), and a
+# Modified one with its fraction, "61079.44815970" (GCN 43657). The fraction is
+# what makes a bare number an epoch rather than a count or an exposure, and a
+# JD is about 2.4 million where an MJD of this era has five figures.
+_JD_TOKEN_RE = re.compile(r"(?<![\d.])24\d{5}\.\d+(?![\d.])")
+_MJD_TOKEN_RE = re.compile(r"(?<![\d.])[4-7]\d{4}\.\d{2,}(?![\d.])")
+_JD_MINUS_MJD = 2400000.5
+# The time of day a table gives its date in the next column: "| 2026-03-18 |
+# 20:23:26.87 |" (GCN 44119), "2026-02-17     00:15:22" (GCN 43774), or with a
+# stray space before the T, "2025-01-09 T11:51:01" (GCN 38891).
+_CLOCK_NEXT_COLUMN_RE = re.compile(
+    rf"[^\S\n]*(?:\(?UTC?\)?[^\S\n]*)?(?:\|[^\S\n]*)?(?:T[^\S\n]*)?(?P<clock>{_CLOCK})(?![\d:])",
+    re.IGNORECASE,
+)
+# What may stand between a magnitude and the time it was taken at for that time
+# to be the magnitude's own: "L=19.58+/-0.08 AB mag at 2026-12-01 10:28:34 UT",
+# "18.73 +/- 0.09 AB mag (+0.74h) at 2026-03-29 11:20:38 UT" (GCN 44169),
+# "i = 21.23 +/- 0.04 (mid time: 2025-12-02T06:07:27" (GCN 42951), "z =
+# 22.25+/-0.13, midtime: 2026-08-10 at 04:47:47 UT" (GCN 45340), "g = 21.10
+# +/- 0.12,2025-11-03T22:30:38 UTC" (GCN 42577).
+_MEASURED_AT_RE = re.compile(
+    r"\s*(?:\(?(?:AB|Vega)\)?\s*)?(?:mag(?:nitude)?s?\.?\s*)?(?:\([^()]{0,40}\)\s*)?"
+    r"(?:,?\s*(?:(?:taken|obtained|observed|measured)\s+)?(?:at|on)\s+"
+    r"|,?\s*\(?\s*(?:(?:mid|mean|median)[\s-]*(?:time|epoch)|epoch)\s*(?:[:=]\s*|(?:at|of)\s+)?"
+    r"|\s*,\s*)",
+    re.IGNORECASE,
+)
+# "L=19.44 +/- 0.06 AB mag (t0 +8.59h)", "L=19.54 +/- 0.09 (+9.71h)" (GCN 46404),
+# "L = 19.72 +/- 0.10 AB mag (+3.19h post trigger)" (GCN 40522): the
+# magnitude's own offset from T0.
+_MEASURED_OFFSET_RE = re.compile(
+    r"\s*(?:\(?(?:AB|Vega)\)?\s*)?(?:mag(?:nitude)?s?\.?\s*)?[(\[]\s*(?:T_?\{?0\}?\s*)?"
+    r"(?P<sign>[+\u2212-])\s*(?P<value>\d+(?:\.\d+)?)\s*"
+    rf"(?P<unit>s|sec|seconds?|min|mins|minutes?|h|hr|hrs|hours?|d|days?)(?:\s*{_FROM_TRIGGER})?"
+    r"\s*[)\]]",
+    re.IGNORECASE,
+)
+# Two epochs with only this between them are one span or one table row's
+# columns ("between 19:37:18 UT and 20:07:04 UT", "| 2025-04-25 | 2460790.527 |"),
+# so the row is timed from where the span starts.
+_ONE_SPAN_GAP_RE = re.compile(
+    r"[\s|,]*(?:[(\uff08]?\s*UTC?\b\s*[)\uff09]?[\s|,]*)?(?:(?:and|to|until|-|\u2013)[\s|]*)?",
+    re.IGNORECASE,
+)
+
+
+def _row_epoch_marks(
+    body: str, published: datetime | None
+) -> list[tuple[int, int, tuple[float, str]]]:
+    """Every exposure time the body states, as (start, end, epoch), in text order.
+
+    A calendar date with or without a time of day, a time of day put before
+    its date, and a bare JD or MJD; trigger times, launch dates, bounds and
+    dates credited to other circulars left out, and so is anything after the
+    circular was published.
+    """
+    found: list[tuple[int, int, tuple[float, str]]] = []
+    for m in _DATETIME_RE.finditer(body):
+        start, end = m.start(), m.end()
+        pair = epoch_from_absolute(m.group(0))
+        if pair is None:
+            continue
+        if is_date_only(pair[1]):
+            more = _CLOCK_NEXT_COLUMN_RE.match(body, end) or _TIME_OF_DAY_AFTER_RE.match(body, end)
+            clock = more.groupdict().get("clock") if more is not None else None
+            if more is not None and clock:
+                full = epoch_from_absolute(f"{m.group(0)} {clock}")
+                if full is not None:
+                    pair, end = full, more.end()
+        found.append((start, end, pair))
+    for m in _TIME_FIRST_RE.finditer(body):
+        pair = epoch_from_absolute(f"{m.group('date')} {m.group('clock')}")
+        if pair is not None:
+            found.append((m.start("clock"), m.end(), pair))
+    if published is not None:
+        # Where the text is, for "R = 21.59 on Apr 18, 20:14 UT" (GCN 44351)
+        # to read as the magnitude's own: its month and day, or time of day.
+        # One joined to another epoch dates neither (GCN 40455).
+        found.extend(
+            (m.start("clock") if m.group("clock") else m.start("month2"), m.end(), pair)
+            for m, pair in _yearless_epochs(body, published)
+            if _YEARLESS_ALSO_RE.match(body, m.end()) is None
+        )
+    for m in _JD_TOKEN_RE.finditer(body):
+        found.append((m.start(), m.end(), _to_pair(float(m.group()) - _JD_MINUS_MJD)))
+    for m in _MJD_TOKEN_RE.finditer(body):
+        found.append((m.start(), m.end(), _to_pair(float(m.group()))))
+    latest = _to_pair(published)[0] + 1.0 if published is not None else _MJD_HI
+    kept: list[tuple[int, int, tuple[float, str]]] = []
+    covered = -1
+    for start, end, pair in sorted(found, key=lambda mark: (mark[0], -mark[1])):
+        # The date inside "at 19:59:53 on 2026-01-28" is part of that epoch,
+        # kept or left out with it.
+        if end <= covered:
+            continue
+        covered = end
+        if _MJD_LO < pair[0] <= latest and _is_exposure_epoch(body, start, end, pair[0]):
+            kept.append((start, end, pair))
+    return kept
+
+
+def _span_start_of(
+    marks: list[tuple[int, int, tuple[float, str]]], body: str, *, first: bool = False
+) -> tuple[float, str] | None:
+    """The epoch a row is timed from among the marks before it: the last span's start.
+
+    Marks with only separators between them are one span or one table row's
+    columns ("from 2025-09-17 13:15:02 (UTC) to 2025-09-17 13:42:39 (UTC)", GCN
+    41854); its first precise epoch stands for it, else its first. With
+    `first`, the first span rather than the last.
+    """
+    if not marks:
+        return None
+    if first:
+        group = [marks[0]]
+        for mark in marks[1:]:
+            if _ONE_SPAN_GAP_RE.fullmatch(body, group[-1][1], mark[0]) is None:
+                break
+            group.append(mark)
+    else:
+        group = [marks[-1]]
+        for mark in reversed(marks[:-1]):
+            if _ONE_SPAN_GAP_RE.fullmatch(body, mark[1], group[0][0]) is None:
+                break
+            group.insert(0, mark)
+    precise = [pair for _, _, pair in group if not is_date_only(pair[1])]
+    return precise[0] if precise else group[0][2]
+
+
+def _sentence_bounds(body: str, start: int, end: int) -> tuple[int, int]:
+    """Where the sentence, cut to its line, that text[start:end] sits in begins and ends.
+
+    A period inside brackets ends no sentence: "covering the SVOM/MXT
+    (Saccardi et al. GCN 45534) and EP/FXT (Mao et al. GCN 45543) error
+    circles" (GCN 45556) is one.
+    """
+    lo = body.rfind("\n", 0, start) + 1
+    newline = body.find("\n", end)
+    hi = len(body) if newline < 0 else newline
+    depth = 0
+    for i in range(lo, hi):
+        ch = body[i]
+        if ch in "([":
+            depth += 1
+        elif ch in ")]" and depth:
+            depth -= 1
+        elif ch == "." and depth == 0 and _SENTENCE_END_RE.match(body, i) is not None:
+            if i < start:
+                lo = i + 1
+            elif i >= end:
+                return lo, i + 1
+    return lo, hi
+
+
+def resolve_row_epochs(
+    extraction: CircularExtraction,
+    body: str,
+    trigger_time: datetime | None = None,
+    published: datetime | None = None,
+) -> set[int]:
+    """Time each row from the epoch written on its own line or in its own sentence, in place.
+
+    A table states a time per row in a column the parser may not have read
+    ("(JD)" in GCN 42269, "Time (MJD)" in GCN 43657, "DATE-OBS (Start_time)"
+    in GCN 41431, a JD column of a table only the prose parser reads in GCN
+    40263), and prose states one beside each magnitude: "detected at L=19.58
+    AB mag at 2026-12-01 10:28:34 UT (t0 +7.47h)" (GCN 46404), "previous GOTO
+    observations taken at 2026-03-28 11:41:26 (-22.91h) down to a 3-sigma
+    depth of L>20.10" (GCN 44169). Giving every row the circular's single
+    time instead put each at one instant, and consumers kept only the first.
+
+    A row is timed from the epoch written straight after it ("... AB mag at
+    <time>", "(t0 +8.59h)" with T0 known), else from the nearest one before
+    it on its line and in its sentence with no other measurement in between,
+    else from what the measurement before it in that sentence was timed from,
+    else from the sentence before, in the same paragraph, under the same rule.
+    A row a table dated to the day only takes a time of day for that same day,
+    and none takes a date more than a day before its trigger's designation
+    unless its sentence says the image came before the trigger.
+
+    Returns the identities of the rows timed this way.
+    """
+    rows = extraction.photometry
+    placed: list[tuple[int, int, int]] = []
+    for idx in range(len(rows)):
+        span = extraction.provenance.get(f"photometry[{idx}]")
+        if span is not None and 0 <= span.start < span.end <= len(body):
+            placed.append((span.start, span.end, idx))
+    if not placed:
+        return set()
+    placed.sort()
+    marks: list[tuple[int, int, tuple[float, str]]] | None = None
+    t0: list[datetime | None] = []
+    fired = _designation_day(extraction)
+    timed: set[int] = set()
+    # The epoch each sentence's last timed measurement took, for the ones after it.
+    carried: dict[int, tuple[float, str]] = {}
+    # Epochs written straight after a measurement are that measurement's alone.
+    claimed: set[int] = set()
+    stated: list[tuple[float, str] | None] = []
+    for start, end, idx in placed:
+        row = rows[idx]
+        day_only = row.obs_mjd is not None and is_date_only(row.obs_time)
+        if (row.obs_mjd is not None or row.obs_time is not None) and not day_only:
+            continue
+        if marks is None:
+            marks = _row_epoch_marks(body, published)
+        sentence, sentence_end = _sentence_bounds(body, start, end)
+        # Another measurement bounds the row's reach; a line's other bands share its span.
+        lo = max([sentence, *(e for s, e, _ in placed if e <= start and (s, e) != (start, end))])
+        hi = min([sentence_end, *(s for s, e, _ in placed if s >= end and (s, e) != (start, end))])
+        mark = next(
+            (
+                m
+                for m in marks
+                if end <= m[0] < hi and _MEASURED_AT_RE.fullmatch(body, end, m[0]) is not None
+            ),
+            None,
+        )
+        pair = mark[2] if mark is not None else None
+        if mark is not None:
+            claimed.add(mark[0])
+        if pair is None and (offset := _MEASURED_OFFSET_RE.match(body, end, hi)) is not None:
+            if not t0:
+                t0.append(trigger_time or stated_trigger_time(body))
+            if t0[0] is not None:
+                sign = -1.0 if offset.group("sign") != "+" else 1.0
+                pair = epoch_from_offset(
+                    t0[0], sign * float(offset.group("value")), offset.group("unit")[0].lower()
+                )
+        free = [m for m in marks if m[0] not in claimed]
+        if pair is None:
+            pair = _span_start_of([m for m in free if lo <= m[0] < end], body)
+        if pair is None:
+            pair = carried.get(sentence)
+        if pair is None and lo == sentence > 0:
+            # "A 300 s I-band image was obtained on Sep. 10 starting at 01:49
+            # UT (...). No optical transient is detected ... down to I = 20.61
+            # mag" (GCN 45556): the sentence before, in the same paragraph and
+            # with no other measurement in between, unless it dates the
+            # object's history or the row's own sentence names another day.
+            before = max(
+                _sentence_bounds(body, sentence - 1, sentence - 1)[0],
+                _paragraph_start(body, start),
+                *(e for s, e, _ in placed if e <= start and (s, e) != (start, end)),
+            )
+            pair = _span_start_of(
+                [m for m in free if before <= m[0] < sentence and not _is_history(body, m[0])],
+                body,
+                first=True,
+            )
+            if pair is not None and _names_another_day_note(
+                body[sentence:sentence_end], _mjd_date(pair[0])
+            ):
+                pair = None
+        if pair is None or (day_only and not _same_day_clock(pair, row.obs_mjd)):
+            continue
+        if is_date_only(pair[1]):
+            # "2025-02-20: r > 25.0 mag" (GCN 39421) names the night whose start
+            # the prose gives to the second: the row's day, at that time.
+            if not stated:
+                stated.append(parse_observation_epoch(body))
+            if stated[0] is not None and _same_day_clock(stated[0], pair[0]):
+                pair = stated[0]
+        if (
+            fired is not None
+            and pair[0] < fired - _BEFORE_DESIGNATION_DAYS
+            and not _says_pre_trigger(body[sentence:sentence_end])
+        ):
+            continue
+        apply_epoch(row, pair)
+        timed.add(id(row))
+        carried[sentence] = pair
+    return timed
+
+
+# "The 5-sigma limiting magnitudes of the images are g>24.8, i>23.9 (08-20) and
+# g>23.9, i>23.2 (08-21)" (GCN 41480): a month and day in brackets.
+_DAY_NOTE_RE = re.compile(r"\(\s*(?P<month>[01]?\d)[-/](?P<day>[0-3]?\d)\s*\)")
+
+
+def _names_another_day_note(sentence: str, day: date) -> bool:
+    """Whether a sentence names a day other than `day`, in words or as a bracketed "(08-20)"."""
+    if _names_another_day(sentence, {day}):
+        return True
+    return any(
+        (int(m.group("month")), int(m.group("day"))) != (day.month, day.day)
+        for m in _DAY_NOTE_RE.finditer(sentence)
+    )
+
+
+def _paragraph_start(body: str, pos: int) -> int:
+    """Where the paragraph `pos` falls in begins."""
+    start = 0
+    for m in _PARAGRAPH_BREAK_RE.finditer(body, 0, pos):
+        start = m.end()
+    return start
+
+
+def _same_day_clock(pair: tuple[float, str], day_mjd: float | None) -> bool:
+    """Whether `pair` gives a time of day on the day `day_mjd` falls on."""
+    return (
+        day_mjd is not None
+        and not is_date_only(pair[1])
+        and math.floor(pair[0]) == math.floor(day_mjd)
+    )
+
+
+# "GRB 250329A", "EP260329b", "IceCube-250207A", "LIGO/Virgo/KAGRA S250328ae",
+# "FRB 20250316A", "sb25061218": a trigger's designation carries the UT day it
+# fired on.
+_DESIGNATION_DAY_RE = re.compile(
+    r"\b(?:GRB|EP|IceCube-|S|FRB|sb)\s?(?:20(?=\d{6}[A-Z]))?(?P<yy>\d{2})(?P<mm>\d{2})(?P<dd>\d{2})"
+    r"(?:[A-Za-z]{1,3}|\d{2})?\b"
+)
+# A row's own line or sentence dated more than this before its trigger's day
+# is a slip of the date, not an exposure: GCN 39922's table gives
+# "2025-03-21" for an observation of GRB 250329A 1.49 h after the trigger.
+_BEFORE_DESIGNATION_DAYS = 1.0
+# How a sentence says what it dates came before the trigger: "(-22.91h)",
+# "(t0-58.66h)", or the words _PRE_TRIGGER_CLAUSE_RE looks for.
+_NEGATIVE_OFFSET_RE = re.compile(r"\(\s*(?:~\s*)?(?:T_?0\s*)?[-\u2212]\s*\d", re.IGNORECASE)
+
+
+def _designation_day(extraction: CircularExtraction) -> float | None:
+    """The MJD of the earliest day the event's trigger designations name, if any."""
+    names = extraction.event.event_name if extraction.event is not None else None
+    if names is None:
+        return None
+    days = []
+    for name in [names] if isinstance(names, str) else names:
+        for m in _DESIGNATION_DAY_RE.finditer(name):
+            try:
+                day = date(2000 + int(m.group("yy")), int(m.group("mm")), int(m.group("dd")))
+            except ValueError:
+                continue
+            days.append(float(day.toordinal() - _MJD_ORDINAL))
+    return min(days, default=None)
+
+
+def _says_pre_trigger(sentence: str) -> bool:
+    """Whether a sentence says the image it dates was taken before the trigger."""
+    return (
+        _PRE_TRIGGER_CLAUSE_RE.search(sentence) is not None
+        or _NEGATIVE_OFFSET_RE.search(sentence) is not None
+    )
+
+
+def _kind(row: PhotometryExt) -> tuple[str | None, str | None, bool]:
+    """A row's object, filter, and whether it is a detection rather than a limit."""
+    return row.object_name, row.filter, row.mag is not None
+
+
 def resolve_observation_epoch(
     extraction: CircularExtraction,
     body: str,
     trigger_time: datetime | None = None,
     timed_per_object: set[int] | None = None,
+    published: datetime | None = None,
 ) -> None:
     """Backfill a single circular-level observation epoch onto untimed rows, in place.
 
@@ -1113,11 +1563,16 @@ def resolve_observation_epoch(
     00:06:32 UT") still times its exposures from it: each row from its own
     offset from T0, else from a bare time of day ("starting at 00:13:21 UT") on
     T0's date, rather than leaving every row untimed.
+
+    With the circular's publication date, a time of day it puts on a month and
+    day without a year dates the exposures too, or the time of a day the prose
+    otherwise gives only as a date.
     """
     if not extraction.photometry:
         return
-    # Rows already timed from their own object's paragraph are not evidence that
-    # this table carried dates, so they neither block the backfill nor take it.
+    # Rows already timed from their own object's paragraph, or from their own
+    # line or sentence, are not evidence that this table carried dates, so they
+    # neither block the backfill nor take it.
     per_object = timed_per_object or set()
     pending = [r for r in extraction.photometry if id(r) not in per_object]
     if not pending:
@@ -1127,6 +1582,27 @@ def resolve_observation_epoch(
     # A datetime in the prose is usually when the exposures began; where the
     # circular also states the mid-time, that is the epoch of the measurement.
     pair = _stated_mid_time(body, trigger_time) or parse_observation_epoch(body)
+    if published is not None and (pair is None or is_date_only(pair[1])):
+        yearless = _yearless_observation_epoch(body, published)
+        if yearless is not None and (
+            pair is None or math.floor(yearless[0]) == math.floor(pair[0])
+        ):
+            pair = yearless
+    if pair is not None:
+        # Nor does a detection, or a limit, whose filter has another the text
+        # times on its own at the circular's single time: that time is the
+        # other's. GCN 40522 states it for a pre-trigger detection, "at
+        # 2025-05-21 01:24:41 (-20.95h pre-trigger) with L = 19.38", not for
+        # its L = 19.72 at +3.19 h; GCN 41490 for its own r = 20.9, not for
+        # the host's r = 21.79 from the Legacy Survey.
+        taken = {
+            (_kind(r), round(r.obs_mjd, 5))
+            for r in extraction.photometry
+            if id(r) in per_object and r.obs_mjd is not None
+        }
+        pending = [r for r in pending if (_kind(r), round(pair[0], 5)) not in taken]
+        if not pending:
+            return
     if pair is None:
         t0 = trigger_time or stated_trigger_time(body)
         if t0 is not None and (timed := _time_from_trigger(pending, body, t0)):
@@ -1138,8 +1614,8 @@ def resolve_observation_epoch(
     for row in pending:
         apply_epoch(row, pair)
     extraction.extraction_meta.notes.append(
-        f"observation epoch {pair[1]} (single circular-level time) applied to all "
-        f"{len(extraction.photometry)} photometry row(s)"
+        f"observation epoch {pair[1]} (single circular-level time) applied to "
+        f"{len(pending)} of {len(extraction.photometry)} photometry row(s)"
     )
 
 
@@ -1204,6 +1680,53 @@ def _year_for(month_day: str, published: datetime) -> tuple[float, str] | None:
         if best is None or pair[0] > best[0]:
             best = pair
     return best
+
+
+# "At 01:46 UTC, March 30th, the Dark Energy Camera (DECam) began the second
+# epoch" (GCN 39992), "Our first observation was done at 20:36:20 UT on October
+# 13" (GCN 42492), "starting on Sep 24, 04:24 UT" (GCN 45717), "obtained on
+# Sep. 10 starting at 01:49 UT", "(mid-time Sep. 12 03:16 UT" (GCN 45556): a
+# time of day and a month and day, the year left to the circular's own date.
+_YEARLESS_EPOCH_RE = re.compile(
+    rf"\bat\s+(?P<clock>{_CLOCK})\s*(?:UTC?\b)?\s*,?\s*(?:on\s+)?"
+    rf"(?P<month>{_MONTH})\.?\s+(?P<day>{_MONTH_DAY})(?:st|nd|rd|th)?\b(?![,\s]*\d{{4}})"
+    rf"|\b(?:on|mid-?time)\s+(?P<month2>{_MONTH})\.?\s+(?P<day2>{_MONTH_DAY})(?:st|nd|rd|th)?\b"
+    rf"(?![,\s]*\d{{4}}),?\s+(?:(?:starting|beginning)\s+)?(?:at\s+)?(?P<clock2>{_CLOCK})\s*UTC?\b",
+    re.IGNORECASE,
+)
+# "At 01:20 UTC April 6th and 00:14 UTC April 25th" (GCN 40455): a second
+# epoch joined to the first.
+_YEARLESS_ALSO_RE = re.compile(
+    rf"\s*(?:,|and|&)\s*(?:at\s+)?{_CLOCK}\s*(?:UTC?\b)?\s*,?\s*(?:on\s+)?{_MONTH}\.?\s+{_MONTH_DAY}",
+    re.IGNORECASE,
+)
+
+
+def _yearless_observation_epoch(body: str, published: datetime) -> tuple[float, str] | None:
+    """The first exposure time the body gives as a time of day on a month and day.
+
+    One joined to another ("At 01:20 UTC April 6th and 00:14 UTC April 25th",
+    GCN 40455) leaves which of them dates the photometry open, and is not taken.
+    """
+    for m, pair in _yearless_epochs(body, published):
+        return None if _YEARLESS_ALSO_RE.match(body, m.end()) is not None else pair
+    return None
+
+
+def _yearless_epochs(
+    body: str, published: datetime
+) -> Iterator[tuple[re.Match[str], tuple[float, str]]]:
+    """Each exposure time the body gives as a time of day on a month and day."""
+    for m in _YEARLESS_EPOCH_RE.finditer(body):
+        month, day_of_month = (
+            m.group("month") or m.group("month2"),
+            m.group("day") or m.group("day2"),
+        )
+        day = _year_for(f"{month} {day_of_month}", published)
+        clock = m.group("clock") or m.group("clock2")
+        pair = epoch_from_absolute(f"{day[1]} {clock}") if day is not None else None
+        if pair is not None and _is_exposure_epoch(body, m.start(), m.end(), pair[0]):
+            yield m, pair
 
 
 def resolve_inline_dates(

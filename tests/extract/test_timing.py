@@ -1440,3 +1440,335 @@ def test_an_exposure_that_did_not_start_until_a_time_starts_then() -> None:
     )
     result = parse_observation_epoch(text)
     assert result is not None and result[1] == "2026-12-16T12:51:21Z"
+
+
+# ---- each row's own epoch, and dates that are not the rows' ----
+
+
+def _rows(body: str, subject: str, created: str | None = None):
+    created_on = int(datetime.fromisoformat(created).timestamp() * 1000) if created else None
+    circular = Circular(circular_id=1, subject=subject, body=body, created_on=created_on)
+    return RegexExtractor().extract(circular).photometry
+
+
+def _times(body: str, subject: str, created: str | None = None):
+    return {
+        (r.mag if r.mag is not None else r.limiting_mag): r.obs_time
+        for r in _rows(body, subject, created)
+    }
+
+
+def _mjds(body: str, subject: str):
+    return {
+        (r.mag if r.mag is not None else r.limiting_mag): r.obs_mjd for r in _rows(body, subject)
+    }
+
+
+@pytest.mark.parametrize(
+    ("subject", "body", "want"),
+    [
+        # GCN 42269: a "(JD)" column the whitespace table parser leaves unread.
+        (
+            "GRB 251013C",
+            "The observations started at 20:04:39 UT of 2025/10/13.\n\n"
+            "  (JD)\t \t   Mag     Err       Filter\t\n"
+            "2460962.3649074\t 17.259\t  0.101\t      V\n"
+            "2460962.3374884\t 16.576\t  0.044\t      V\n",
+            {17.259: "2025-10-13T20:45:28", 16.576: "2025-10-13T20:05:58"},
+        ),
+        # GCN 43657: "Time (MJD)" in a pipe table.
+        (
+            "GRB 260208A",
+            "We obtained a series of g- and r-band images beginning at 2026-02-08T10:43:17 "
+            "(5.6 hours after the burst trigger time).\n\n"
+            "Time (MJD)  | Filter | Magnitude\n"
+            "61079.44815970 | g | 19.05 ± 0.05 \n"
+            "61079.52940970 | r | 19.11 ± 0.05 \n",
+            {19.05: "2026-02-08T10:45:20", 19.11: "2026-02-08T12:42:20"},
+        ),
+        # GCN 41431: a "DATE-OBS (Start_time)" column.
+        (
+            "GRB 250818B",
+            "DATE-OBS (Start_time)   T-T0 (hrs)    Filter    Exp (s)     Magnitude (AB)\n"
+            "2025-08-19 00:51:24 UT    21.37         g'        6x450s      21.39 ± 0.09\n"
+            "2025-08-19 01:36:43 UT    22.13         r'        6x400s      21.58 ± 0.47\n",
+            {21.39: "2025-08-19T00:51:24", 21.58: "2025-08-19T01:36:43"},
+        ),
+        # GCN 44119: the date in one column and its time of day in the next.
+        (
+            "GRB 260310A",
+            "|    Date    |  Start_UT   | T_mid - T0 (days) | Filter | Exposure (s) "
+            "| Magnitude (Vega) |\n"
+            "| :--------: | :---------: | :---------------: | :----: | :----------: "
+            "| :--------------: |\n"
+            "| 2026-03-18 | 20:23:26.87 |       8.66        |   R    |   4 * 600    "
+            "|  18.66 +/- 0.03  |\n"
+            "| 2026-03-19 | 18:57:02.55 |       9.63        |   R    |   14 * 600   "
+            "|  18.90 +/- 0.03  |\n",
+            {18.66: "2026-03-18T20:23:26", 18.9: "2026-03-19T18:57:02"},
+        ),
+        # GCN 43774: the same written as a whitespace table.
+        (
+            "EP260214b",
+            "Date (UT)      Start Time     T_start-T0 (hr)   Filter   Exposure      Magnitude\n"
+            "--------------------------------------------------------------------------\n"
+            "2026-02-17     00:15:22          ~50.82           R      300 s x 15     > 22.40\n",
+            {22.4: "2026-02-17T00:15:22"},
+        ),
+        # GCN 40263: an LCO table only the prose parser reads, whose JD column is
+        # the epoch rather than the trigger's date the prose gives.
+        (
+            "GRB 250424A",
+            "Observations began on , starting from 2025-04-24, 17.8 hours after the GRB "
+            "trigger.\n\n"
+            "|Date|\t\tStart JD\t|t-T0 (hours)|\t|Exp (sec)|\t|Filter|\t|Magnitude|  \n"
+            "2025-04-25\t2460790.52730\t17.78\t\t1 x 900 \tV\t\tV = 21.31+/- 0.08\n"
+            "2025-04-25\t2460790.79155\t24.12\t\t1 x 900\t\tr\t\tr = 21.04 +/- 0.05\n",
+            {21.31: "2025-04-25T00:39:18", 21.04: "2025-04-25T06:59:49"},
+        ),
+        # GCN 37830: a "Mid-Time (UT)" column of ISO times.
+        (
+            "GRB 241018A",
+            "Several uvgriz-band images were acquired starting from 20:19:53 2024-10-18 UT.\n\n"
+            "Mid-Time (UT)         Band  Total-Exp (s)  Lim-mag (AB)\n"
+            "2024-10-18T20:33:07   u      180s x 2         >21.07\n"
+            "2024-10-18T20:31:56   r       50s x 6         >21.53\n",
+            {21.07: "2024-10-18T20:33:07", 21.53: "2024-10-18T20:31:56"},
+        ),
+    ],
+)
+def test_a_row_is_timed_from_the_time_its_own_line_gives(
+    subject: str, body: str, want: dict[float, str]
+) -> None:
+    got = _mjds(body, subject)
+    for value, iso in want.items():
+        assert got[value] == pytest.approx(Time(iso, scale="utc").mjd, abs=1 / 86400)
+
+
+def test_a_t_minus_t0_column_in_seconds_times_each_row() -> None:
+    # GCN 41409: two VT_B rows an hour apart, which the circular's single
+    # epoch used to put at one instant.
+    body = (
+        "SVOM/VT start the observations at 2025-08-18T03:32:27.5, 198.5 seconds after "
+        "the burst, in the VT_B (400nm-650nm) and VT_R (650nm-1000nm) channels "
+        "simultaneously.\n\n"
+        "T-T0 (s)          | exposure time (s) | band | mag (AB) | mag err\n"
+        "------------------|-------------------|------|----------|--------\n"
+        "198.5             | 50                | VT_B | 17.61    | 0.03 \n"
+        "3963.5            | 50                | VT_B | 19.02    | 0.03    \n"
+    )
+    got = _times(body, "GRB 250818B")
+    assert got[17.61] == "2025-08-18T03:32:27.500Z"
+    assert got[19.02] == "2025-08-18T04:35:12.500Z"
+
+
+def test_two_time_columns_of_a_pipe_row_date_it_by_the_first() -> None:
+    # GCN 40069: "Start Time (UTC) | End Time (UTC)"; the end used to win.
+    body = (
+        "Obs. No. | Start Time (UTC) | End Time (UTC) | Exposure Time (s) | Filter "
+        "| Apparent mag (AB) |Telescope Name\n"
+        "1 | 2025-04-04 14:32:21.91 | 2025-04-04 14:37:21.91 | 300s | g' "
+        "| 15.681 +/- 0.014 | Xinglong 0.8-m Telescope.\n"
+    )
+    assert _times(body, "EP250404a")[15.681].startswith("2025-04-04T14:32:21")
+
+
+_GCN_46404 = (
+    "Observations covering the localisation area began at 2026-12-01 09:56:47 UT, "
+    "(+6.94h post trigger) and continued through to 2026-12-03 11:56:27 UT "
+    "(+56.94h post trigger).\n\n"
+    "GOTO26ncg/AT2026alij (RA,Dec = 2.762596, -51.05367) is located within the 49% "
+    "credible region and was detected at L=19.58±0.08 AB mag at 2026-12-01 10:28:34 UT "
+    "(t0 +7.47h). Two further detections were made: L=19.44 ± 0.06 AB mag (t0 +8.59h) "
+    "and L=19.54 ± 0.09 (+9.71h). In pre-trigger stacked ATLAS data (forced photometry "
+    "service, Shingles et al. (2021)) taken between 2026-11-30 19:37:18 UT and "
+    "2026-11-30 20:07:04 UT (t0 -7.38h) we do not detect a transient with a 5-sigma "
+    "limit m_o > 20.3 mag.\n"
+)
+
+
+def test_each_prose_magnitude_takes_the_time_or_offset_written_beside_it() -> None:
+    rows = {
+        (r.mag if r.mag is not None else r.limiting_mag): r.obs_mjd
+        for r in _rows(_GCN_46404, "GRB 261201A")
+    }
+    t0 = Time("2026-12-01T03:00:23", scale="utc").mjd  # 09:56:47 less 6.94 h
+    assert rows[19.58] == pytest.approx(Time("2026-12-01T10:28:34", scale="utc").mjd)
+    assert rows[19.44] == pytest.approx(t0 + 8.59 / 24, abs=1 / 1440)
+    assert rows[19.54] == pytest.approx(t0 + 9.71 / 24, abs=1 / 1440)
+    assert rows[20.3] == pytest.approx(Time("2026-11-30T19:37:18", scale="utc").mjd)
+
+
+def test_a_pre_trigger_limit_takes_its_own_time_and_the_detection_its_own() -> None:
+    # GCN 44169: the limit used to be stamped at the detection's 11:20:38.
+    body = (
+        "We detect the counterpart candidate previously reported (Li et al., GCN 44139) "
+        "with an L-band magnitude of 18.73 ± 0.09 AB mag (+0.74h) at 2026-03-29 11:20:38 "
+        "UT. We find no evidence of the source prior to the GRB trigger time in previous "
+        "GOTO observations taken at 2026-03-28 11:41:26 (-22.91h) down to a 3-sigma depth "
+        "of L>20.10 AB mag.\n"
+    )
+    got = _times(body, "EP260329b")
+    assert got[18.73] == "2026-03-29T11:20:38Z"
+    assert got[20.1] == "2026-03-28T11:41:26Z"
+
+
+@pytest.mark.parametrize(
+    ("body", "want"),
+    [
+        # GCN 42951
+        (
+            "We obtain the following i-band photometry:\n\n"
+            "epoch 1: i = 20.84 +/- 0.07 (mid time: 2025-12-01T23:42:39, ~1.52 days post "
+            "trigger);\n"
+            "epoch 2: i = 21.23 +/- 0.04 (mid time: 2025-12-02T06:07:27, ~1.79 days post "
+            "trigger).\n",
+            {20.84: "2025-12-01T23:42:39", 21.23: "2025-12-02T06:07:27"},
+        ),
+        # GCN 45340
+        (
+            "r = 23.78+/-0.18, midtime: 2026-08-10 at 04:29:51 UT (13.54 hr post trigger)\n"
+            "z = 22.25+/-0.13, midtime: 2026-08-10 at 04:47:47 UT (13.84 hr post trigger).\n",
+            {23.78: "2026-08-10T04:29:51", 22.25: "2026-08-10T04:47:47"},
+        ),
+        # GCN 42577
+        (
+            "The afterglow is detected in r/g band we measured the following preliminary "
+            "magnitude:\n"
+            "r = 20.82 +/- 0.16,2025-11-03T20:59:45 UTC\n"
+            "g = 21.10 +/- 0.12,2025-11-03T22:30:38 UTC\n",
+            {20.82: "2025-11-03T20:59:45", 21.1: "2025-11-03T22:30:38"},
+        ),
+    ],
+)
+def test_a_time_written_after_each_magnitude_is_that_magnitudes(
+    body: str, want: dict[float, str]
+) -> None:
+    got = _times(body, "GRB 251103A")
+    for value, iso in want.items():
+        assert got[value] is not None and got[value].startswith(iso)
+
+
+def test_the_sentence_before_a_magnitude_dates_it() -> None:
+    # GCN 45556: each telescope's paragraph states its start, then the limit.
+    body = (
+        "The field was also observed with the 1.5m telescope at the Sierra Nevada "
+        "Observatory (OSN, Granada, Spain). A 300 s I-band image was obtained on Sep. 10 "
+        "starting at 01:49 UT (i.e. ~14.5 hours after the trigger). No optical transient "
+        "is detected within the above-mentioned error boxes down to I = 20.61 mag "
+        "(3-sigma).\n"
+    )
+    got = _times(body, "GRB 260909A", created="2026-09-10T12:00:00+00:00")
+    assert got[20.61] == "2026-09-10T01:49:00Z"
+
+
+def test_a_row_whose_sentence_names_another_day_is_not_dated_from_the_one_before() -> None:
+    # GCN 41480: "(08-20)" puts the first pair of limits on the first night,
+    # not at the second night's 07:45 the sentence before gives.
+    body = (
+        "Two exposures of 30s each were acquired in each band starting at 2025-08-20 "
+        "07:04 UT.  The weather was cloudy on the second night.  Three 300s exposures "
+        "were taken, but only the highest-transmission image (starting at 2025-08-21 "
+        "07:45 UT) was used for this analysis.  The 5-sigma limiting magnitudes of the "
+        "images are g>24.8, i>23.9 (08-20) and g>23.9, i>23.2 (08-21).\n"
+    )
+    got = _times(body, "LIGO/Virgo/KAGRA S250818k")
+    assert got[24.8] == "2025-08-20T07:04:00Z"
+
+
+def test_a_typo_date_well_before_the_trigger_does_not_time_a_row() -> None:
+    # GCN 39922: the table says 2025-03-21 for GRB 250329A, 1.49 h after T0.
+    body = (
+        "Observations began on March 29, 2025, starting 1.49 hours after the GRB "
+        "trigger.\n\n"
+        "|Date|\t\t|UTstart|\t|t-T0 (hours)|\t|Exp (sec)|\t|Filter|\t|Magnitude| \n"
+        "2025-03-21\t05:46:30.432\t1.49\t\t1 x 600 \tB\t\tB = 22.28 +/- 0.08\n"
+    )
+    assert _times(body, "GRB 250329A")[22.28] == "2025-03-29"
+
+
+def test_a_candidates_discovery_date_does_not_time_its_follow_up_magnitude() -> None:
+    # GCN 40421: the AGN was first detected 832 days before the neutrino; the
+    # table's r = 19.29 is from this ToO.
+    body = (
+        "We started observations in the g- and r-band beginning at 2025-05-08 04:24 UTC, "
+        "approximately 38.2 hours after event time.\n\n"
+        "| ZTF Name     | IAU Name  | RA (deg)    | DEC (deg)   | Filter | Mag   | MagErr |\n"
+        "| ZTF23aabbszx | AT2023fyh | 116.1542766 | +35.3663416 | r      | 19.29 | 0.17   |\n"
+        "\n"
+        "ZTF23aabbszx is a nuclear source, and was first detected on 2023-01-25. It has a "
+        "spectrum in DESI, with a redshift of z=0.3860 and clear AGN signatures.\n"
+    )
+    assert _times(body, "IceCube-250506A")[19.29] == "2025-05-08T04:24:00Z"
+
+
+_GCN_39992 = (
+    "At 01:46 UTC, March 30th, the Dark Energy Camera (DECam) began the second epoch of "
+    "observations in response to the LVK alert issued for the candidate gravitational-wave "
+    "event S250328ae (GCN 39898). These pointings are identical to the first epoch "
+    "observations from March 29th, 2025 (GCN 39934). We measure z = 20.69 +/- 0.10 for "
+    "AT2025gek.\n"
+)
+
+
+def test_a_date_credited_to_another_circular_is_not_this_ones_epoch() -> None:
+    assert parse_observation_epoch(_GCN_39992) is None
+
+
+def test_a_time_of_day_on_a_month_and_day_takes_the_circulars_year() -> None:
+    got = _times(_GCN_39992, "LIGO/Virgo/KAGRA S250328ae", created="2025-04-01T10:00:00+00:00")
+    assert got[20.69] == "2025-03-30T01:46:00Z"
+
+
+def test_two_joined_epochs_on_months_and_days_date_nothing() -> None:
+    # GCN 40455: which of the two the table comes from is left open.
+    body = (
+        "At 01:20 UTC April 6th and 00:14 UTC April 25th, the Dark Energy Camera (DECam) "
+        "began the third and fourth epochs of observations. We measure z = 22.86 +/- 0.44 "
+        "for AT2025kjv.\n"
+    )
+    got = _times(body, "LIGO/Virgo/KAGRA S250328ae", created="2025-04-28T10:00:00+00:00")
+    assert got[22.86] is None
+
+
+def test_an_image_from_before_the_trigger_does_not_date_the_circular() -> None:
+    # GCN 43514: the survey image 0.75 d before the GRB came first among the
+    # time-first epochs and dated the candidate's detection.
+    text = (
+        "The source was not present in the most recent survey image of the field, taken "
+        "at 13:37:58 UT on 2026-01-24 (0.75 days prior to the GRB trigger), to a 3-sigma "
+        "limiting magnitude of L > 20.95. Observations from GOTO-South covering the "
+        "localisation area began at 2026-01-25 12:06:29 UT (+4.49h post trigger)."
+    )
+    assert parse_observation_epoch(text) == epoch_from_absolute("2026-01-25 12:06:29")
+    # Alone, it still dates the limit it was taken for.
+    alone = text.split(" Observations")[0]
+    assert parse_observation_epoch(alone) == epoch_from_absolute("2026-01-24 13:37:58")
+
+
+def test_the_circulars_time_is_not_given_to_a_row_whose_sibling_states_it() -> None:
+    # GCN 41490: 03:41 is the acquisition-image r = 20.9's; the host's Legacy
+    # Survey r = 21.79 beside it was taken at none of the circular's times.
+    body = (
+        "Observations started on 2025-08-22 at approximately 04:10 UT. From the X-shooter "
+        "acquisition imaging we estimate a magnitude of r = 20.9 at 2025-08-22 03:41 UT, "
+        "approximately 20.4 hr post-trigger. Given the Legacy Survey host magnitude of r = "
+        "21.79 +/- 0.02, this suggests a significant transient contribution at this epoch.\n"
+    )
+    got = _times(body, "EP250821a")
+    assert got[20.9] == "2025-08-22T03:41:00Z"
+    assert got[21.79] is None
+
+
+def test_a_negative_offset_written_beside_a_pre_trigger_time_implies_t0() -> None:
+    # GCN 40522: T0 is 01:24:41 plus 20.95 h, which times the +3.19 h detection.
+    body = (
+        "we detected the counterpart candidate reported by LAST with L = 19.72 ± 0.10 AB "
+        "mag (+3.19h post trigger). We note however that we have a pre-trigger 5-sigma "
+        "detection of the source at 2025-05-21 01:24:41 (-20.95h pre-trigger ) with L = "
+        "19.38 ±0.19 AB mags.\n"
+    )
+    t0 = stated_trigger_time(body)
+    assert t0 == datetime(2025, 5, 21, 22, 21, 41, tzinfo=UTC)
+    got = _times(body, "GRB 250521D")
+    assert got[19.72] == "2025-05-22T01:33:05.000Z"
