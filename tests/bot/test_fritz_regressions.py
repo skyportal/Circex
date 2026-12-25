@@ -20,6 +20,7 @@ from circex.bot.aggregate import _record_to_circular
 from circex.bot.poster import SkyPortalPoster
 from circex.bot.skyportal_map import SkyPortalActions
 from circex.consume import process_circular, run
+from circex.consume.routing import held_lookup, lookup_ids, route_actions
 from circex.extract.protocol import Circular
 from circex.extract.regex import RegexExtractor
 from circex.schema import CircularExtraction
@@ -2095,6 +2096,123 @@ def test_after_a_restart_the_tns_name_is_written_to_the_survey_names_source() ->
     sources, points = _s251112cm_sources(ids=(42722,), stored=stored)
     assert "AT2025adhu" not in sources
     assert ("ZTF25aceekwp", 21.4) in points
+
+
+# ---- a binding that reads SkyPortal once, up front --------------------------
+
+GRB250716A = {
+    41103: _rec(
+        41103,
+        "GRB 250716A",
+        "GRB 250716A: GOTO tentative optical counterpart candidate",
+        "We report on optical observations with the Gravitational-wave Optical Transient "
+        "Observer (GOTO; Steeghs et al. 2022, Dyer et al. 2024) in response to GRB 250716A "
+        "(Fermi GBM Team, GCNs 41099, 41102).\n\n"
+        "Targeted observations were performed beginning at 2025-07-16 17:07:29 UT, (+15.64h "
+        "post trigger) and continued through to 2025-07-16 19:03:17 UT (+17.57h post "
+        "trigger).\n\n"
+        "A new optical source GOTO25eyp (AT 2025rhc) is identified within the GBM 90% "
+        "localisation region, lying on the 16% probability contour. The source was initially "
+        "detected with magnitude L = 18.20 ± 0.04 AB mag at +16.33h post trigger, before fading "
+        "to L = 18.26 ± 0.04 AB mag at +17.46h post trigger.\n\n"
+        "Due to the absence of pre-trigger detections, possible power-law decay, and the "
+        "presence of a candidate host galaxy, we propose GOTO25eyp / AT 2025rhc as a candidate "
+        "optical counterpart for GRB 250716A.",
+    ),
+}
+
+
+def _writes(plan: list[tuple[str, str, dict[str, Any]]]) -> tuple[Any, ...]:
+    """The sources a plan creates, its points by source, and its redshifts."""
+    return (
+        sorted(p["id"] for m, path, p in plan if (m, path) == ("POST", "/sources") and "ra" in p),
+        sorted((p["obj_id"], p.get("mag")) for m, path, p in plan if path == "/photometry"),
+        sorted((path, p["redshift"]) for m, path, p in plan if "redshift" in p),
+    )
+
+
+def _read_once(
+    seed: int, records: dict[int, dict[str, Any]], stored: Any, extractor: Any
+) -> tuple[set[str], list[tuple[str, str, dict[str, Any]]]]:
+    """What the SkyPortal plugin writes: it cannot ask SkyPortal while circex
+    aggregates and routes, so it aggregates once, reads lookup_ids in one query,
+    then aggregates again with what it read and routes on that alone."""
+    gathered = gather_by_xref(seed, records.get, max_hops=1)
+    first = aggregate_event(gathered, extractor, default_instrument_id=4, group_ids=[1])
+    ids = lookup_ids(first)
+    read = {obj_id: record for obj_id in ids if (record := stored(obj_id)) is not None}
+    actions = aggregate_event(
+        gathered,
+        extractor,
+        default_instrument_id=4,
+        group_ids=[1],
+        held=held_lookup(stored=read.get),
+    )
+    return ids, _plan(route_actions(actions, seed, stored=read.get))
+
+
+def _consumed(
+    seed: int, records: dict[int, dict[str, Any]], stored: Any, extractor: Any
+) -> list[tuple[str, str, dict[str, Any]]]:
+    poster = _Recorder()
+    process_circular(
+        records[seed],
+        extractor=extractor,
+        poster=poster,
+        fetch=records.get,
+        group_ids=[1],
+        default_instrument_id=4,
+        stored=stored,
+    )
+    return [(r["method"], r["path"], r["payload"]) for p in poster.plans for r in p]
+
+
+@pytest.mark.parametrize(
+    ("seed", "records", "stored", "looked_up", "expected"),
+    [
+        # GCN 42722's AT 2025adhu is GCN 42677's ZTF25aceekwp, held: reading only
+        # the AT name, the plugin created it a second time.
+        (
+            42722,
+            S251112CM,
+            _stored_at(ZTF25aceekwp=(181.804049, 55.653636, 1 / 3600)),
+            "ZTF25aceekwp",
+            ("ZTF25aceekwp", 21.4),
+        ),
+        # GCN 41103 names AT 2025rhc alone, held but placed by no gathered
+        # circular; GRB 250716A has no source. Its rows were dropped.
+        (
+            41103,
+            GRB250716A,
+            _stored_at(AT2025rhc=(0.0, 0.0, 1 / 3600)),
+            "AT2025rhc",
+            ("AT2025rhc", 18.2),
+        ),
+        # GCN 44026's g/r/z go to AT2026fpm, created in the same gather, with
+        # nothing held: the plugin skipped routing when it read nothing.
+        (44026, ICECUBE260315A, _stored_at(), "AT2026fpm", ("AT2026fpm", 19.69)),
+        # GCN 44045 places AT2026fgk on the source GRB260310A has: aggregated
+        # without what SkyPortal holds, AT2026fgk became a second source there.
+        (
+            44045,
+            {44045: GRB260310A_VLA, **GRB260310A},
+            _stored_at(GRB260310A=(219.3158, 71.8417, 10 / 3600)),
+            "GRB260310A",
+            ("GRB260310A", 18.2),
+        ),
+    ],
+)
+def test_a_binding_reading_skyportal_once_writes_what_the_consumer_writes(
+    seed: int,
+    records: dict[int, dict[str, Any]],
+    stored: Any,
+    looked_up: str,
+    expected: tuple[str, float],
+) -> None:
+    ids, plan = _read_once(seed, records, stored, _StatedError())
+    assert looked_up in ids
+    assert _writes(plan) == _writes(_consumed(seed, records, stored, _StatedError()))
+    assert expected in _writes(plan)[1]
 
 
 GRB260310A_REDSHIFTS = {

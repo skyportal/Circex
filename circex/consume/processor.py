@@ -15,21 +15,14 @@ from typing import Any
 
 from circex.bot import aggregate_event
 from circex.bot.aggregate import (
-    UNKNOWN_PLACEMENT,
-    HeldLookup,
     Placement,
     StoredLookup,
-    gate_position_moves,
     gather_by_xref,
-    held_in,
-    locate_sources,
-    mark_existing_targets,
     remember_aliases,
     remember_positions,
-    resolve_aliases,
 )
 from circex.bot.poster import SkyPortalPoster
-from circex.bot.skyportal_map import MAX_SOURCE_POSITION_ERROR_DEG
+from circex.consume.routing import held_lookup, route_actions
 from circex.extract.protocol import Extractor
 
 
@@ -253,31 +246,6 @@ def _exists_in(stored: StoredLookup) -> Callable[[str], bool]:
     return lambda obj_id: stored(obj_id) is not None
 
 
-def _held(
-    stored: StoredLookup | None,
-    placed: dict[str, Placement] | None,
-    known: dict[str, str] | None,
-    exists: Callable[[str], bool] | None,
-) -> HeldLookup | None:
-    """Where SkyPortal holds each source: its own record, else where the run put
-    it, else whether it is there at all."""
-    if stored is not None:
-        return held_in(stored)
-    if placed is None and known is None and exists is None:
-        return None
-
-    def held(obj_id: str) -> Placement | None:
-        if placed is not None and obj_id in placed:
-            return placed[obj_id]
-        if (known is not None and known.get(obj_id) == obj_id) or (
-            exists is not None and exists(obj_id)
-        ):
-            return UNKNOWN_PLACEMENT
-        return None
-
-    return held
-
-
 def process_circular(
     record: dict[str, Any],
     *,
@@ -320,7 +288,7 @@ def process_circular(
             exists = _exists_in(stored)
     if exists is not None:
         # SkyPortal's answer cannot change before this circular posts, and the
-        # position gate below asks again about ids alias resolution looked up.
+        # routing asks again about ids it has looked up (see route_actions).
         exists = functools.cache(exists)
     records = gather_by_xref(circular_id, fetch, max_hops=1)
     actions = aggregate_event(
@@ -329,22 +297,11 @@ def process_circular(
         instrument_map=instrument_map or {},
         default_instrument_id=default_instrument_id,
         group_ids=group_ids,
-        held=_held(stored, placed, known_ids, exists),
+        held=held_lookup(stored=stored, placed=placed, known=known_ids, exists=exists),
     )
-    actions = resolve_aliases(actions, known=known_ids, exists=exists)
-    actions = mark_existing_targets(actions, known=known_ids, exists=exists)
-    if placed is not None or stored is not None:
-        sitting, absent = locate_sources(actions, stored=stored, exists=exists, placed=placed)
-        if any(e.retraction and e.circular_id == circular_id for e in actions.extractions):
-            # A source whose counterpart this very circular withdraws may sit on
-            # the withdrawn one, so where it sits bounds nothing and the
-            # counterpart found instead can move it (GCN 41696 retracts one
-            # 0.5-arcsec candidate and reports another to the same accuracy).
-            for obj_id in actions.retracted_ids:
-                where = sitting.get(obj_id)
-                if where is not None and where.ra is not None and where.dec is not None:
-                    sitting[obj_id] = replace(where, error=MAX_SOURCE_POSITION_ERROR_DEG)
-        actions = gate_position_moves(actions, sitting, absent)
+    actions = route_actions(
+        actions, circular_id, known=known_ids, exists=exists, placed=placed, stored=stored
+    )
 
     # Postable means a source to write to and something to write to it: a point
     # or a redshift for the event or for one of its candidates. A candidate
