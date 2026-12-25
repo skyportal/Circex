@@ -23,6 +23,7 @@ from circex.extract.timing import (
     epoch_from_offset,
     is_date_only,
     stated_epochs,
+    stated_trigger_epochs,
     stated_trigger_time,
 )
 from circex.schema import MagSystem, PhotometryExt, Span
@@ -802,7 +803,9 @@ def _classify_columns(header_line: str) -> dict[int, str]:
             classification[i] = "filter"
         elif token in {"mag", "magnitude"}:
             classification[i] = "mag"
-        elif token in {"date", "mjd", "epoch"}:
+        elif token in {"date", "mjd", "epoch"} or re.search(r"\bUTC?\b", field):
+            # "Mid-time (UT)" (GCN 45966): each row's own clock time. A cell
+            # that turns out to hold an offset instead reads as no date.
             classification[i] = "date"
         elif token in {"exp", "exptime", "exposure"}:
             classification[i] = "exposure"
@@ -864,14 +867,25 @@ def _classify_pipe_columns(cells: list[str]) -> dict[int, str]:
             # trigger, with its unit in the header or in each cell. A mid-time
             # headed in UT is a clock time and stays absolute.
             roles[i] = "rel_mid"
+        elif (
+            re.search(r"\bstart", t)
+            and _header_unit(tok) is not None
+            and not re.search(r"date|(?<![a-z])utc?(?![a-z])|jd", t)
+        ):
+            # "start time (min)" (GCN 45575): each exposure's start, counted from
+            # T0 in the unit the header gives. Read like a mid-time: an
+            # exposure's start dates it as well as a prose "began at" does.
+            roles[i] = "rel_mid"
         elif re.search(r"mid-?time|date|\but\b|utc", t):
             roles[i] = "abs_time"
     return roles
 
 
 # "(s)", "[min]", "(hr)": the unit a header gives a column of bare numbers.
+# SVOM/VT writes it as a bare last word, "MidTime min" (GCN 40170).
 _HEADER_UNIT_RE = re.compile(
-    r"[(\[]\s*(s|secs?|seconds?|min|mins|minutes?|h|hrs?|hours?|d|days?)\s*[)\]]",
+    r"[(\[]\s*(s|secs?|seconds?|min|mins|minutes?|h|hrs?|hours?|d|days?)\s*[)\]]"
+    r"|(?<=[a-z])\s+(s|secs?|seconds?|min|mins|minutes?|h|hrs?|hours?|d|days?)\s*$",
     re.IGNORECASE,
 )
 # "9.73 min", "263 sec", "5.242 hour", or a bare number in a column whose
@@ -885,8 +899,8 @@ _OFFSET_CELL_RE = re.compile(
 
 def _header_unit(cell: str) -> str | None:
     """The time unit a header cell states, as epoch_from_offset spells it."""
-    m = _HEADER_UNIT_RE.search(cell)
-    return m.group(1)[0].lower() if m else None
+    m = _HEADER_UNIT_RE.search(cell.strip())
+    return (m.group(1) or m.group(2))[0].lower() if m else None
 
 
 def _offset_epoch(
@@ -980,6 +994,9 @@ class _TableClock:
     # The column stating each row's exposure ("6x70 s", "15"), and its header's unit.
     exposure_col: int | None = None
     exposure_unit: str | None = None
+    # T0 is stated twice over: outright, and implied by an exposure time given
+    # with its offset from it.
+    corroborated: bool = False
 
 
 # "6x70 s", "33*70", "20x20s", "15": a row's total exposure, frames times length.
@@ -995,6 +1012,11 @@ _SECONDS_PER_UNIT: Final[dict[str, float]] = {"s": 1.0, "m": 60.0, "h": 3600.0}
 _UNKNOWN_EXPOSURE_SECONDS = 3600.0
 # Rounding in the two columns: an offset given to 0.01 h is 18 s either way.
 _EPOCH_ROUNDING_SECONDS = 60.0
+# A table date at least this far from a corroborated T0 plus the row's own
+# offset is a slip of the date, not a different reference time.
+_DATE_SLIP_DAYS = 1.0
+# How closely two statements of T0 must agree to corroborate it.
+_T0_AGREEMENT_DAYS = 5.0 / 86400.0
 
 
 def _exposure_seconds(cell: str | None, header_unit: str | None) -> float | None:
@@ -1014,8 +1036,12 @@ def _pipe_row_epoch(by: dict[str, str], clock: _TableClock) -> tuple[float, str]
     column is as often the exposure's start, so it is preferred when T0 is
     known -- unless the two are further apart than the exposure (an hour when
     none is stated), which says T0 is not the one these offsets count from, and
-    the absolute time is kept. A mid-time column holding clock times is read as
-    one; hours from T0 are the last resort.
+    the absolute time is kept. Not when the circular states T0 twice over and
+    the absolute time is a day or more off it: GCN 43189's "2025-10-13T17:44:04"
+    for an exposure 7.5 min after a T0 of 2025-12-22T17:05:46, which "began
+    observing the field at 2025-12-22T17:10:47, 300.27 seconds after T0"
+    confirms. A mid-time column holding clock times is read as one; hours from
+    T0 are the last resort.
     """
     absolute = None
     for role in ("abs_time", "rel_mid"):
@@ -1030,7 +1056,8 @@ def _pipe_row_epoch(by: dict[str, str], clock: _TableClock) -> tuple[float, str]
                 return mid
             exposure = _exposure_seconds(by.get("exposure"), clock.exposure_unit)
             tolerance = (exposure or _UNKNOWN_EXPOSURE_SECONDS) + _EPOCH_ROUNDING_SECONDS
-            if abs(mid[0] - absolute[0]) * 86400.0 <= tolerance:
+            apart = abs(mid[0] - absolute[0])
+            if apart * 86400.0 <= tolerance or (clock.corroborated and apart >= _DATE_SLIP_DAYS):
                 return mid
     if absolute is not None:
         return absolute
@@ -1245,11 +1272,13 @@ def parse_pipe_table_with_spans(
             ),
             None,
         )
+        t0_here = trigger() if relative else trigger_time
         clock = _TableClock(
-            trigger_time=trigger() if relative else trigger_time,
+            trigger_time=t0_here,
             rel_unit=rel_unit,
             exposure_col=exposure_col,
             exposure_unit=_header_unit(header[exposure_col]) if exposure_col is not None else None,
+            corroborated=relative and _corroborated(text, t0_here),
         )
         j = i + 1
         while j < len(lines):
@@ -1276,6 +1305,15 @@ def parse_pipe_table_with_spans(
         rows.extend(table)
         i = max(j, i + 1)
     return rows
+
+
+def _corroborated(text: str, trigger_time: datetime | None) -> bool:
+    """Whether the circular states this T0 twice: outright and through an offset from it."""
+    t0 = epoch_from_offset(trigger_time, 0.0, "s") if trigger_time is not None else None
+    if t0 is None:
+        return False
+    agreeing = [t for t in stated_trigger_epochs(text) if abs(t - t0[0]) <= _T0_AGREEMENT_DAYS]
+    return len(agreeing) >= 2
 
 
 # Slack for rounding between a stated start and a table's offsets from T0.

@@ -1168,3 +1168,92 @@ def test_a_pre_trigger_row_does_not_make_t0_look_wrong() -> None:
         pytest.approx(t0 - 16.8 / 24, abs=1e-6),
         pytest.approx(t0 + 7.14 / 24, abs=1e-6),
     ]
+
+
+# ---- relative columns and table dates the PR #6 review found lost ----
+
+
+def test_a_header_unit_written_as_a_bare_last_word_times_the_rows() -> None:
+    # GCN 40170: "MidTime min", and a T0 marked "(Tb)".
+    body = (
+        "After the trigger by SVOM/ECLAIRs at 2025-04-19T02:29:32 UTC (Tb), SVOM performed "
+        "an automatic slew on the burst.\n\n"
+        "MidTime min | exposure time (s) | mag(AB) | mag err | band\n"
+        "47.767 | 6x50 | 17.790| 0.02 | VT_R\n"
+        "47.767 | 6x50 | 18.220| 0.01 | VT_B\n"
+    )
+    rows = _pipe(body)
+    assert [(r.filter, r.obs_time) for r in rows] == [
+        ("VT_R", "2025-04-19T03:17:18.020Z"),
+        ("VT_B", "2025-04-19T03:17:18.020Z"),
+    ]
+
+
+def test_a_start_time_column_in_minutes_counts_from_t0() -> None:
+    # GCN 45575: each limit at T0 plus its own start.
+    body = (
+        "After the trigger by SVOM/ECLAIRs at 2026-09-15T01:12:03   UTC (T0), SVOM "
+        "performed an automatic slew on the burst location ( Liang et al., GCN 45570).\n"
+        "| start time (min) | Band | Exposure (s) | 5-sigma upper limit (mag) |\n"
+        "| :--- | :--- | :--- | :--- |\n"
+        "| 5.42 | VT_B | 6 * 50 | > 21.5 |\n"
+        "| 11.25 | VT_R | 6 * 50 | > 21.5 |\n"
+        "| 81.48 | VT_B | 6 * 50 | > 21.5 |\n"
+    )
+    rows = _pipe(body)
+    assert [(r.filter, r.limiting_mag, r.obs_time) for r in rows] == [
+        ("VT_B", 21.5, "2026-09-15T01:17:28.200Z"),
+        ("VT_R", 21.5, "2026-09-15T01:23:18.000Z"),
+        ("VT_B", 21.5, "2026-09-15T02:33:31.800Z"),
+    ]
+
+
+def test_a_start_column_headed_in_ut_is_not_an_offset() -> None:
+    from circex.extract.regex.mag_table import _classify_pipe_columns
+
+    roles = _classify_pipe_columns(["Start_UT (h)", "Filter", "Mag"])
+    assert roles.get(0) != "rel_mid"
+
+
+# GCN 43189: the date-obs column's date is a slip; T0 is stated outright and
+# again through the first exposure's offset from it.
+_GCN_43189 = (
+    "After the trigger by SVOM/ECLAIRs at 2025-12-22T17:05:46 UTC (T0), SVOM performed "
+    "an automatic slew on the burst location (Yang et al., GCN 43188). SVOM/VT began "
+    "observing the field at 2025-12-22T17:10:47, 300.27 seconds after T0, in the VT_B "
+    "(400nm-650nm) and VT_R (650nm-1000nm) channels simultaneously.\n\n"
+    " | date-obs (UTC) | mid-time | exposure | band | mag(AB) |\n"
+    " | -------------------- | ----------- | ---------  | ----- | ------------- |\n"
+    " | 2025-10-13T17:44:04 | 7.5 min | 6*50 sec | VT_B | 18.70 ± 0.01 |\n"
+    " | 2025-10-13T17:44:04 | 7.5 min | 6*50 sec | VT_R | 17.89 ± 0.01 |\n"
+)
+
+
+def test_a_table_date_days_off_a_corroborated_t0_gives_way_to_the_offset() -> None:
+    rows = _pipe(_GCN_43189)
+    assert [r.obs_time for r in rows] == ["2025-12-22T17:13:16.000Z"] * 2
+
+
+def test_a_table_date_days_off_a_t0_stated_once_is_kept() -> None:
+    # Without the exposure that confirms it, T0 is the doubtful one.
+    body = _GCN_43189.replace(", 300.27 seconds after T0,", ",")
+    rows = _pipe(body)
+    assert [r.obs_time for r in rows] == ["2025-10-13T17:44:04Z"] * 2
+
+
+def test_a_whitespace_table_reads_each_rows_ut_column() -> None:
+    # GCN 45966: "Mid-time (UT)" beside an offset column.
+    from circex.extract.regex.mag_table import parse_mag_table_with_spans
+
+    body = (
+        "Mid-time (UT)          Tmid-T0 (d)  Filter  Exposure (s)  Mag (Vega)\n"
+        "2026-10-15 18:19:04     9.02022      R       6 x 300     18.68 +/- 0.13\n"
+        "2026-10-15 18:50:59     9.04239      I       6 x 300     18.96 +/- 0.18\n"
+        "2026-10-15 19:33:34     9.07196      V       6 x 300     18.53 +/- 0.15\n"
+    )
+    rows = [row for row, _ in parse_mag_table_with_spans(body)]
+    assert [(r.filter, r.obs_time) for r in rows] == [
+        ("R", "2026-10-15T18:19:04Z"),
+        ("I", "2026-10-15T18:50:59Z"),
+        ("V", "2026-10-15T19:33:34Z"),
+    ]
