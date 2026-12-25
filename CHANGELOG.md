@@ -21,7 +21,12 @@ posted to, where that object was placed, and when the point was dated.
   from its own eventId and subject. Its aliases are linked through circulars that
   name two of them ("EP261216a/GRB 261216B"), and through the SVOM burst id a GRB
   circular quotes. The consumer writes under whichever alias it already posted or
-  SkyPortal already has.
+  SkyPortal already has. A name a circular gets wrong is read the way its gather
+  reads it: a date one digit off, a missing EP letter, the other mission's prefix,
+  a written-in century and an eventId the gather contradicts no longer split an
+  event, an FRB's short and TNS names are one id, an EP-WXT trigger number ties a
+  circular to its EP designation, and a second same-day SVOM id of the event's GRB
+  is another of its names.
 - **Gathered circulars about other events are left out.** A citation is not an
   identity, so a comparison circular's position, photometry and redshift stay with
   its own event.
@@ -42,9 +47,16 @@ posted to, where that object was placed, and when the point was dated.
   the event a source, the consumer writes an event circular's rows to the one
   candidate it names, if that candidate has one (`SkyPortalActions.sole_candidates`).
   A candidate a circular declares not the event's counterpart is never folded
-  into it. Neutrino alerts, like GW candidates, get no source of their own, and a
-  circular announcing no candidates, or calling one an AGN or a quasar, gives
-  that candidate no row, position or redshift.
+  into it. Neutrino alerts, like GW candidates, get no source of their own and
+  take no measurement, and a circular announcing no candidates, or calling one an
+  AGN or a quasar, gives that candidate no row, position or redshift. A candidate
+  table's rows place each candidate they name, with their own band and epoch
+  columns. A candidate the circulars call the event's afterglow outright places
+  and takes the event wherever its position came from, one listed under a survey
+  name in one table and its TNS name in another is one source, and after a
+  restart a candidate on the source SkyPortal holds for the event folds into it.
+  A candidate a later circular disowns is never written under the event the run
+  once folded it into (`SkyPortalActions.unrelated_candidates`).
 - **A retraction withdraws what it withdraws.** One that withdraws the trigger
   ("SVOM trigger sb26121801 is not a GRB") leaves no source, candidate or
   photometry for the event. One that withdraws a counterpart ("Retraction of
@@ -69,15 +81,42 @@ posted to, where that object was placed, and when the point was dated.
   declination, a position whose two written forms disagree is good to no better
   than their disagreement, coordinates listed under an EP source name are an X-ray
   centroid, and an SVOM burst id dated another day is not the GRB's own.
+- **The transient's position, not another object's.** Coordinates introduced as a
+  spacecraft or telescope pointing, a field centre, a galaxy, a minor planet or a
+  catalogued source are not the transient's, and neither is an IPN annulus
+  centre. GW superevents get no event-level source. An optical counterpart a
+  sentence finds inside an X-ray circle keeps its own astrometry instead of being
+  read as the circle, equally good positions rank by the other circulars'
+  positions they lie in, and a gamma-ray localization quoted without its error
+  makes no source.
+- **Redshifts are the transient's own.** A field or error-box galaxy's, a known
+  quasar's, another burst's and a value a circular rules out are not used; the
+  value a circular's subject announces wins over the body's first one; and a
+  measure or type cue counts only for the value it describes.
 - **Epochs.** An observation epoch is never the trigger time. Multi-epoch tables
   keep their epochs in the hybrid. SVOM/VT wide tables and mid-time offset columns
   are read. A date-only epoch is placed at midday with
   `PhotometryExt.obs_mjd_error = 0.5` and flagged to SkyPortal as
-  `altdata.obs_mjd_error_days`. Schema version 0.8.0.
+  `altdata.obs_mjd_error_days`. Schema version 0.8.0. Each row takes the epoch its
+  own line, table row or sentence gives (JD/MJD columns, labelled and bracketed
+  epochs, a night completed by the start given later) before the circular's single
+  one, and never a discovery, last-upper-limit, cited, pre-trigger or typo date.
+- **Values that are not the circular's own are not posted:** magnitudes quoted from
+  another circular, archival, catalogue and host magnitudes, galaxy-catalogue
+  tables, and predicted fluxes. A filter letter inside "i.e." or a colour index
+  is no band, a radio value takes the frequency the circular observed at, and an
+  EP-FXT flux takes FXT's band and exposure rather than the WXT trigger's.
 - **Consumer dedup.** Distinct epochs of one circular are no longer merged, a
   detection never dedups a limit, and magnitudes must agree within 0.1 mag. Rows
   of one circular stamped at a single epoch still post once, and a stored point
-  matches its re-derived row.
+  matches its re-derived row. Two circulars' points are one observation only at
+  the same magnitude (0.01) in AB, so two telescopes a few minutes apart both
+  post and a session and a restart decide alike, and a later table's reprint of
+  a cited circular's magnitudes is not posted again at the new epoch.
+- **One routing path.** `circex.consume.routing` (`lookup_ids`, `held_lookup`,
+  `route_actions`) holds the consumer's alias resolution, write targets and
+  position gate, so a binding such as the SkyPortal plugin routes a circular
+  exactly as `process_circular` does.
 
 ### Fixed
 
