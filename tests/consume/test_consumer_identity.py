@@ -217,7 +217,8 @@ def test_a_redshift_reaches_a_source_posted_earlier_in_the_run() -> None:
     assert by_id[46419].obj_id == "GRB261205A"
     last = poster.plans[-1]
     assert ("POST", "/sources", "GRB261205A") not in _requests(last)  # nothing to place
-    assert _redshifts([last]) == [("/sources/GRB261205A", 4.32)]
+    # The value the subject announces, "(z = 4.322)", not the body's first "z = 4.32".
+    assert _redshifts([last]) == [("/sources/GRB261205A", 4.322)]
 
 
 def test_a_redshift_reaches_a_source_skyportal_already_has() -> None:
@@ -232,7 +233,7 @@ def test_a_redshift_reaches_a_source_skyportal_already_has() -> None:
         exists=lambda obj_id: obj_id == "GRB261205A",
     )
     assert result.status == "posted"
-    assert _redshifts(poster.plans) == [("/sources/GRB261205A", 4.32)]
+    assert _redshifts(poster.plans) == [("/sources/GRB261205A", 4.322)]
 
 
 def test_without_a_source_anywhere_a_redshift_is_still_not_postable() -> None:

@@ -699,3 +699,103 @@ def test_a_candidate_a_few_arcsec_away_stays_its_own_source() -> None:
         stub,
     )
     assert [c.id for c in actions.candidate_sources] == ["AT2026xyz"]
+
+
+# ---- which redshift the event gets ------------------------------------------
+
+
+def test_a_redshift_a_gathered_circular_rules_out_is_not_used() -> None:
+    """GCN 40024's spectrum "rules out an association ... ESO 340-26 at z = 0.018",
+    however an earlier circular's extraction ranked that value."""
+    stub = _Stub(
+        c1={"redshift": Redshift(redshift=0.018, redshift_measure="spectroscopic")},
+        c2={"redshift": Redshift(redshift=0.95, redshift_measure="photometric")},
+    )
+    actions = aggregate_event(
+        [
+            _rec(
+                2,
+                "GRB 250225B: VLT host galaxy observations",
+                "GRB 250225B",
+                "Our redshift measurement rules out an association between the object in "
+                "the Legacy Survey and ESO 340-26 at z = 0.018.",
+            ),
+            _rec(1, "GRB 250225B: Swift detection of a burst", "GRB 250225B"),
+        ],
+        stub,
+    )
+    assert actions.redshift == (0.95, None)
+
+
+def test_a_correction_announced_in_its_subject_beats_the_value_it_corrects() -> None:
+    """GCN 41787 names no line beside its z = 1.88; GCN 40084 announced z ~ 2.627 from
+    an absorption system. Of two announced spectroscopic values the newer one wins."""
+    stub = _Stub(
+        c40084={
+            "redshift": Redshift(
+                redshift=2.627, redshift_measure="spectroscopic", redshift_type="absorption"
+            )
+        },
+        c41787={"redshift": Redshift(redshift=1.88, redshift_measure="spectroscopic")},
+    )
+    actions = aggregate_event(
+        [
+            _rec(41800, "GRB 250404A / EP250404a: optical observations", "GRB 250404A"),
+            _rec(
+                41787,
+                "GRB 250404A / EP250404a: spectroscopic redshift at z = 1.88 "
+                "(correction to GCN 40084)",
+                "GRB 250404A",
+            ),
+            _rec(
+                40084,
+                "GRB 250404A / EP250404a: GMG spectroscopic redshift at z ~ 2.627",
+                "GRB 250404A",
+            ),
+        ],
+        stub,
+    )
+    assert actions.redshift == (1.88, None)
+
+
+def test_a_photometric_redshift_in_a_subject_does_not_beat_a_spectrum() -> None:
+    """GCN 42855 announces a COLIBRÍ photo-z; GCN 42871 a tentative spectroscopic one."""
+    stub = _Stub(
+        c42855={"redshift": Redshift(redshift=3.52, redshift_measure="photometric")},
+        c42871={"redshift": Redshift(redshift=3.6, redshift_measure="spectroscopic")},
+    )
+    actions = aggregate_event(
+        [
+            _rec(42900, "GRB 251126A: optical observations", "GRB 251126A"),
+            _rec(
+                42871,
+                "GRB 251126A: OHP/T193 optical observations and tentative spectroscopic redshift",
+                "GRB 251126A",
+            ),
+            _rec(42855, "GRB 251126A: COLIBRÍ photometric redshift z = 3.5", "GRB 251126A"),
+        ],
+        stub,
+    )
+    assert actions.redshift == (3.6, None)
+
+
+def test_a_later_rounding_of_the_same_redshift_does_not_replace_it() -> None:
+    """GCN 39073 confirms GCN 39071's z = 2.151 as "z = 2.15"."""
+    lines = {"redshift_measure": "spectroscopic", "redshift_type": "absorption"}
+    stub = _Stub(
+        c39071={"redshift": Redshift(redshift=2.151, **lines)},
+        c39073={"redshift": Redshift(redshift=2.15, **lines)},
+    )
+    actions = aggregate_event(
+        [
+            _rec(39074, "GRB 250129A: LCO optical observations", "GRB 250129A"),
+            _rec(39071, "GRB 250129A: VLT/X-shooter redshift of z = 2.151", "GRB 250129A"),
+            _rec(
+                39073,
+                "GRB 250129A: NOT optical observations and redshift confirmation",
+                "GRB 250129A",
+            ),
+        ],
+        stub,
+    )
+    assert actions.redshift == (2.151, None)

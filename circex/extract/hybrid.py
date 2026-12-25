@@ -614,4 +614,4 @@ class HybridExtractor(Extractor):
             notes=[note for note in (epoch_note, redshift_note) if note],
         )
         merged = CircularExtraction(**fields)  # type: ignore[arg-type]
-        return apply_text_guards(merged, circular.body)
+        return apply_text_guards(merged, circular.body, circular.subject)

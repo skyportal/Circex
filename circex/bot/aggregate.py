@@ -60,6 +60,13 @@ from circex.bot.skyportal_map import (
 )
 from circex.extract.guards import apply_text_guards
 from circex.extract.protocol import Circular, Extractor
+from circex.extract.regex.redshift import (
+    field_galaxy_redshifts,
+    galaxy_tied,
+    ruled_out_redshifts,
+    same_redshift,
+    subject_redshift,
+)
 from circex.extract.regex.regex_events import extract_gcn_xrefs, extract_gcn_xrefs_with_positions
 from circex.extract.regex.retraction import RetractionScope, retraction_scope
 from circex.schema import CircularExtraction, Span
@@ -146,15 +153,45 @@ def _dedup_key(point: Any) -> tuple[Any, ...]:
 _MEASURE_RANK = {"spectroscopic": 2, "photometric": 1}
 _TYPE_RANK = {"emission": 2, "absorption": 2, "host": 1}
 
+# (measure, type, circular id): how much weight a stated redshift carries.
+_Rank = tuple[int, int, int]
 
-def _redshift_rank(redshift: Any) -> tuple[int, int]:
-    """How much weight a stated redshift carries; higher wins."""
+
+def _redshift_rank(redshift: Any, *, announced: bool = False, circular_id: int = 0) -> _Rank:
+    """How much weight a stated redshift carries; higher wins.
+
+    A redshift its circular announces in the subject line is that circular's
+    result, so no type cue read for another counts for more: a correction
+    ("spectroscopic redshift at z = 1.88 (correction to GCN 40084)", GCN 41787,
+    no line named beside the value) has to beat the absorption system GCN
+    40084 announced at z = 2.627. A measure still counts for more: a
+    photometric redshift in a subject ("COLIBRÍ photometric redshift z = 3.5",
+    GCN 42855) does not beat a spectrum (GCN 42871). Of equals the newest
+    wins, as a later circular refines an earlier one.
+    """
     if redshift is None:
-        return (0, 0)
+        return (0, 0, circular_id)
     return (
         _MEASURE_RANK.get(redshift.redshift_measure or "", 0),
-        _TYPE_RANK.get(redshift.redshift_type or "", 0),
+        2 if announced else _TYPE_RANK.get(redshift.redshift_type or "", 0),
+        circular_id,
     )
+
+
+def _best_redshift(
+    options: list[tuple[_Rank, tuple[float, float | None]]], seed: int
+) -> tuple[float, float | None]:
+    """The best-ranked redshift, as the circular being processed (`seed`) or,
+    failing that, the first circular to give it in as good a way writes it.
+
+    Recency decides between different redshifts; between readings of the same
+    one it would only trade GCN 39071's z = 2.151 for the "z = 2.15" a later
+    confirmation rounds it to.
+    """
+    rank, best = max(options, key=lambda option: option[0])
+    if rank[2] == seed:
+        return best
+    return next(z for r, z in options if r[:2] == rank[:2] and same_redshift(z[0], best[0]))
 
 
 # ---- identity --------------------------------------------------------------
@@ -867,6 +904,38 @@ def _witnesses(
     )
 
 
+def _with_tied_field_redshifts(kept: list[_Described]) -> list[_Described]:
+    """`kept`, giving a circular with no redshift of its own the redshift it
+    notes for a field galaxy that another kept circular places the transient in.
+
+    GCN 45826 lists "a galaxy, Gaia DR3 2587044864659595392 (Hughes et al.
+    2022) with a photometric redshift of 0.184" within the EP-FXT error
+    circle; on its own that is a galaxy in the box by chance. GCN 45831 then
+    finds the counterpart "spatially consistent with the nucleus of the galaxy
+    Gaia DR3 2587044864659595392", which makes it the host (X-shooter later
+    measured z = 0.1853, GCN 45868). A designation names one galaxy, so only a
+    tie by designation counts.
+    """
+    out: list[_Described] = []
+    for item in kept:
+        extraction = item.extraction
+        if extraction.redshift is None or extraction.redshift.redshift is None:
+            for name, redshift, span in field_galaxy_redshifts(item.body):
+                if any(galaxy_tied(o.body, name) for o in kept if o.index != item.index):
+                    redshift = redshift.model_copy(
+                        update={"redshift_type": redshift.redshift_type or "host"}
+                    )
+                    extraction = extraction.model_copy(
+                        update={
+                            "redshift": redshift,
+                            "provenance": {**extraction.provenance, "redshift": span},
+                        }
+                    )
+                    break
+        out.append(item if extraction is item.extraction else replace(item, extraction=extraction))
+    return out
+
+
 def _unique(items: Iterable[str]) -> list[str]:
     out: list[str] = []
     for item in items:
@@ -1140,13 +1209,14 @@ def aggregate_event(
     # The text guards run on every extraction, not only the hybrid's: an LLM
     # extractor used on its own (claude-*, ollama) needs them just as much.
     circulars = [_record_to_circular(r, trigger_time) for r in records]
-    extractions = [apply_text_guards(extractor.extract(c), c.body) for c in circulars]
+    seed = circulars[0].circular_id
+    extractions = [apply_text_guards(extractor.extract(c), c.body, c.subject) for c in circulars]
     described = [
         _describe(i, rec, ext)
         for i, (rec, ext) in enumerate(zip(records, extractions, strict=True))
     ]
     identity, kept_indices, dropped_records = _identify(described, event_name)
-    kept = [d for d in described if d.index in kept_indices]
+    kept = _with_tied_field_redshifts([d for d in described if d.index in kept_indices])
     event_id = identity.event_id
     gw_event = event_id is not None and is_gw_superevent(event_id)
 
@@ -1184,8 +1254,13 @@ def aggregate_event(
     event_positions: list[_Position] = []
     candidate_order: list[str] = []
     candidate_positions: dict[str, list[_Position]] = {}
-    event_redshifts: list[tuple[tuple[int, int], tuple[float, float | None]]] = []
-    candidate_redshifts: dict[str, list[tuple[tuple[int, int], tuple[float, float | None]]]] = {}
+    event_redshifts: list[tuple[_Rank, tuple[float, float | None]]] = []
+    candidate_redshifts: dict[str, list[tuple[_Rank, tuple[float, float | None]]]] = {}
+    # A redshift any kept circular rules out is no object's here: GCN 40024's
+    # X-shooter spectrum "rules out an association between the object in the
+    # Legacy Survey and ESO 340-26 at z = 0.018", the galaxy GCN 39473 noted
+    # in the BAT error box, whatever an earlier circular made of it.
+    ruled_out = set().union(*(ruled_out_redshifts(d.body) for d in kept))
 
     def note_candidate(cid: str) -> None:
         if cid != event_id and cid not in candidate_order:
@@ -1291,8 +1366,19 @@ def aggregate_event(
             elif pos is not None and not attribution.multi:
                 event_positions.append(pos)
 
-        if part.redshift is not None and not withdrawn.takes("redshift", z_owner or event_id):
-            rank = _redshift_rank(extraction.redshift)
+        if part.redshift is not None and part.redshift[0] in ruled_out:
+            log.info(
+                "aggregate_redshift_ruled_out",
+                circular_id=item.circular_id,
+                redshift=part.redshift[0],
+            )
+        elif part.redshift is not None and not withdrawn.takes("redshift", z_owner or event_id):
+            headline = subject_redshift(str(item.record.get("subject") or ""))
+            rank = _redshift_rank(
+                extraction.redshift,
+                announced=headline is not None and same_redshift(headline, part.redshift[0]),
+                circular_id=item.circular_id,
+            )
             if z_owner is not None and z_owner != event_id:
                 note_candidate(z_owner)
                 candidate_redshifts.setdefault(z_owner, []).append((rank, part.redshift))
@@ -1411,14 +1497,13 @@ def aggregate_event(
             )
 
     # A later circular routinely improves on the discovery circular's guess, so
-    # take the best redshift rather than the first. `max` is stable, so equally
-    # good ones keep the order the circulars arrived in.
+    # take the best redshift rather than the first, and of equally good ones
+    # the newest (see `_redshift_rank`).
     redshift = None
     if event_redshifts:
-        redshift = max(event_redshifts, key=lambda candidate: candidate[0])[1]
+        redshift = _best_redshift(event_redshifts, seed)
     candidate_z = tuple(
-        (cid, *max(options, key=lambda candidate: candidate[0])[1])
-        for cid, options in candidate_redshifts.items()
+        (cid, *_best_redshift(options, seed)) for cid, options in candidate_redshifts.items()
     )
 
     # Dedup photometry (idempotent re-runs; overlapping reports).

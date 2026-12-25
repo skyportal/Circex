@@ -10,9 +10,10 @@ photometric redshift with no measure attached, so nothing ranked the
 spectroscopic one from a later circular above it.
 
 `apply_text_guards` checks each of those against the body: it drops the rows
-the text cannot support and names the measure of a redshift from the words
-around it. It is pure and idempotent, so it is safe to run on any extraction,
-however many times.
+and the redshift the text cannot support, takes the redshift the subject line
+announces, and names the measure of a redshift from the words around it. It is
+pure and idempotent, so it is safe to run on any extraction, however many
+times.
 """
 
 from __future__ import annotations
@@ -24,9 +25,13 @@ import structlog
 
 from circex.extract.regex.context import in_spans, unrelated_spans
 from circex.extract.regex.redshift import (
-    _ABSORPTION_RE,
-    _EMISSION_RE,
-    context_around,
+    disclaimed_at,
+    headline_reading,
+    measure_at,
+    redshift_statements,
+    same_redshift,
+    states_the_redshift,
+    subject_measure,
 )
 from circex.schema import CircularExtraction, PhotometryExt, RedshiftMeasure, Span
 
@@ -55,49 +60,6 @@ _PHOTON_OR_ENERGY_UNIT_RE: Final = re.compile(
 _UNIT_REACH = 48
 # Where the expression a number belongs to ends.
 _CLAUSE_END_RE: Final = re.compile(r"(?<!\d)[.;](?!\d)|\n|,\s")
-
-# The words that say how a redshift was measured. A photometric one is named as
-# such; a spectroscopic one by its method or by the lines it was read from.
-_PHOTOMETRIC_RE: Final = re.compile(
-    r"photometric(?:ally)?\s+(?:\w+\s+)?redshifts?|photo[-_\s]?zs?\b|\bz[-_]?phot\b"
-    r"|\bphot[-_]?z\b",
-    re.IGNORECASE,
-)
-_SPECTROSCOPIC_RE: Final = re.compile(
-    r"spectroscop\w*|\bspectr(?:um|a)\b|\bspec[-_]?z\b|\bz[-_]?spec\b",
-    re.IGNORECASE,
-)
-# A gamma-ray circular fits a spectrum too: "using the redshift of z=0.0505 and
-# the power law function with an exponential high-energy cutoff spectrum" (GCN
-# 46422) says nothing about how that redshift was measured.
-_HIGH_ENERGY_SPECTRUM_RE: Final = re.compile(
-    r"\b(?:keV|MeV|GeV|power[-\s]law|photon\s+index|Band\s+function|cutoff|time-averaged"
-    r"|X-ray|gamma-ray|fluence)\b",
-    re.IGNORECASE,
-)
-_SPECTRUM_CONTEXT = 60
-# A number counts as a statement of the redshift only where it is the value the
-# word for it is set to, so "0.04" in "0.04 mag" does not lend its context to
-# z = 0.04. Nor does the error of another redshift: in "a photometric redshift
-# = 0.10 +/- 0.07" (GCN 18118) the 0.07 is not a redshift, and the word
-# "photometric" beside it says nothing about the spectroscopic z = 0.07 the
-# same circular reads from SN features.
-_REDSHIFT_WORD_RE: Final = re.compile(
-    r"(?:\bz\b|redshifts?|z[-_]?(?:phot|spec)|(?:photo|phot|spec)[-_\s]?z)(?![A-Za-z])",
-    re.IGNORECASE,
-)
-# What may stand between that word and the value: "z = ", "redshift of ",
-# "at a redshift of approximately ", "redshift of the host (so far not
-# catalogued) to be z = ". It ends in a connective or is empty ("redshift 0.3").
-_REDSHIFT_LEAD_RE: Final = re.compile(
-    r"(?:[\s\S]*?(?:=|~|≈|∼|≃|:|\bof|\bat|\bis|\bbe|\bapprox(?:imately|\.)?|\babout|\baround))?"
-    r"\s*$",
-    re.IGNORECASE,
-)
-# Another quantity between the word and the value makes the value part of it.
-_OTHER_QUANTITY_RE: Final = re.compile(r"\d\.\d|±|\+/-|\+/−|\+-|\+−|[<>≤≥]")
-_PARAGRAPH_BREAK_RE: Final = re.compile(r"\n[ \t\r\f\v]*\n")
-_REDSHIFT_LEAD_REACH = 40
 
 _PHOTOMETRY_KEY_RE: Final = re.compile(r"^photometry\[(\d+)\](.*)$", re.DOTALL)
 
@@ -198,57 +160,54 @@ def _reindex_provenance(provenance: dict[str, Span], kept: list[int]) -> dict[st
     return out
 
 
-def _states_the_redshift(body: str, mention: re.Match[str]) -> bool:
-    """Whether `mention` is the value a redshift word just before it is set to."""
-    lo = max(0, mention.start() - _REDSHIFT_LEAD_REACH)
-    lead = body[lo : mention.start()]
-    words = list(_REDSHIFT_WORD_RE.finditer(lead))
-    if not words:
-        return False
-    between = lead[words[-1].end() :]
-    if _PARAGRAPH_BREAK_RE.search(between) or _OTHER_QUANTITY_RE.search(between):
-        return False
-    return _REDSHIFT_LEAD_RE.fullmatch(between) is not None
-
-
 def infer_redshift_measure(body: str, value: float) -> RedshiftMeasure | None:
-    """Spectroscopic or photometric, from the cue nearest a statement of `value`."""
+    """Spectroscopic or photometric, from the cue nearest a statement of `value`.
+
+    Only a number that is the value a redshift word is set to lends its
+    context, so "0.04" in "0.04 mag" lends none to z = 0.04, and in "a
+    photometric redshift = 0.10 +/- 0.07" (GCN 18118) the 0.07 is not the
+    spectroscopic z = 0.07 stated earlier. A cue that describes another
+    redshift counts for that one (see `owns_cue`).
+    """
+    statements = redshift_statements(body)
     best: tuple[int, RedshiftMeasure] | None = None
     for mention in _mentions(body, value):
-        if not _states_the_redshift(body, mention):
+        if not states_the_redshift(body, mention.start()):
             continue
-        offset = max(0, mention.start() - 200)
-        window = context_around(body, mention.start(), mention.end())
-        at = mention.start() - offset
-        cues: list[tuple[re.Pattern[str], RedshiftMeasure]] = [
-            (_PHOTOMETRIC_RE, "photometric"),
-            (_SPECTROSCOPIC_RE, "spectroscopic"),
-            (_EMISSION_RE, "spectroscopic"),
-            (_ABSORPTION_RE, "spectroscopic"),
-        ]
-        for pattern, measure in cues:
-            for cue in pattern.finditer(window):
-                if cue.group(0).lower().startswith("spectr") and _HIGH_ENERGY_SPECTRUM_RE.search(
-                    window,
-                    max(0, cue.start() - _SPECTRUM_CONTEXT),
-                    cue.end() + _SPECTRUM_CONTEXT,
-                ):
-                    continue
-                distance = min(abs(cue.start() - at), abs(cue.end() - at))
-                if best is None or distance < best[0]:
-                    best = (distance, measure)
+        found = measure_at(body, (mention.start(), mention.end(), value), statements)
+        if found is not None and (best is None or found[0] < best[0]):
+            best = found
     return best[1] if best is not None else None
 
 
-def apply_text_guards(extraction: CircularExtraction, body: str) -> CircularExtraction:
+def disclaimed_redshift(body: str, value: float, subject: str = "") -> str | None:
+    """The cue, if every statement of `value` in `body` is disclaimed.
+
+    A field galaxy's redshift (GCN 39473's ESO 340-26 "in the BAT error box"),
+    one the circular rules out, or a nearby object's it doubts is not the
+    transient's, whichever extractor read it. A value the body never states as
+    a redshift may have been converted, so the text cannot speak against it.
+    """
+    mentions = [m for m in _mentions(body, value) if states_the_redshift(body, m.start())]
+    if not mentions:
+        return None
+    cues = [disclaimed_at(body, m.start(), m.end(), subject) for m in mentions]
+    return cues[0] if all(cues) else None
+
+
+def apply_text_guards(
+    extraction: CircularExtraction, body: str, subject: str = ""
+) -> CircularExtraction:
     """`extraction` without the photometry its circular's text cannot support.
 
     Drops a radio row from a circular with no flux-density unit, or whose value
     the circular writes only as a photon or energy flux; drops a magnitude the
-    circular writes only inside a passage about a source it calls unrelated; and
-    names a redshift's measure from the words around it when none was given.
-    Provenance keys follow their rows to the new indices. The input is not
-    modified.
+    circular writes only inside a passage about a source it calls unrelated;
+    takes the redshift the subject announces, where the body states it, over
+    any other; drops a redshift the circular states only for a field galaxy,
+    an object it doubts or an association it rules out; and names a redshift's
+    measure from the words around it when none was given. Provenance keys
+    follow their rows to the new indices. The input is not modified.
     """
     out = extraction.model_copy(deep=True)
     unrelated = unrelated_spans(body)
@@ -270,6 +229,35 @@ def apply_text_guards(extraction: CircularExtraction, body: str) -> CircularExtr
         out.provenance = _reindex_provenance(out.provenance, kept)
 
     redshift = out.redshift
+    headline = headline_reading(body, subject) if subject else None
+    if headline is not None:
+        stated, span = headline
+        if (
+            redshift is None
+            or redshift.redshift is None
+            or not same_redshift(redshift.redshift, stated.redshift or 0.0)
+        ):
+            log.info(
+                "text_guard_took_headline_redshift",
+                reason=f"the subject announces z = {stated.redshift:g}",
+                circular_id=extraction.circular_id,
+            )
+            out.redshift = redshift = stated
+            out.provenance["redshift"] = span
+        elif (measure := subject_measure(subject)) is not None:
+            redshift.redshift_measure = measure
+    elif (
+        redshift is not None
+        and redshift.redshift is not None
+        and (cue := disclaimed_redshift(body, redshift.redshift, subject)) is not None
+    ):
+        log.info(
+            "text_guard_dropped_redshift",
+            reason=f"z = {redshift.redshift:g} stated only where disclaimed ({cue!r})",
+            circular_id=extraction.circular_id,
+        )
+        out.redshift = redshift = None
+        out.provenance.pop("redshift", None)
     if redshift is not None and redshift.redshift is not None and redshift.redshift_measure is None:
         measure = infer_redshift_measure(body, redshift.redshift)
         if measure is not None:

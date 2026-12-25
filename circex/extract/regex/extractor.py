@@ -258,7 +258,7 @@ class RegexExtractor(Extractor):
 
         # ---- redshift (point) ----
         redshift = None
-        z_hit = parse_redshift_with_span(body)
+        z_hit = parse_redshift_with_span(body, subject)
         if z_hit is not None:
             redshift, z_span = z_hit
             provenance["redshift"] = z_span

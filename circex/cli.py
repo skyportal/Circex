@@ -615,7 +615,7 @@ def post(
     # radio point, a source the circular calls unrelated) before anything posts.
     from circex.extract.guards import apply_text_guards
 
-    extraction = apply_text_guards(extraction, circular.body)
+    extraction = apply_text_guards(extraction, circular.body, circular.subject)
 
     # ---- map to SkyPortal actions ----
     imap: dict[str, int] = {}

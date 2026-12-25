@@ -1225,3 +1225,120 @@ def test_the_ddoti_detection_is_posted_at_its_exposure_start() -> None:
     assert point["mag"] == 18.3
     # 2026-02-23 04:26:00 UTC.
     assert point["mjd"] == pytest.approx(61094.0 + (4 + 26 / 60) / 24, abs=1e-6)
+
+
+# ---- GRB 250225B: a galaxy in the BAT error box became the redshift ----------
+
+GRB250225B = {
+    39473: _rec(
+        39473,
+        None,
+        "GRB 250225B: Swift detection of a burst",
+        "At 19:39:13 UT, the Swift Burst Alert Telescope (BAT) triggered and\n"
+        "located GRB 250225B (trigger=1291459).\n"
+        "The BAT on-board calculated location is \n"
+        "RA, Dec 306.145, -41.484 which is \n"
+        "   RA(J2000) = 20h 24m 35s\n"
+        "   Dec(J2000) = -41d 29' 03\"\n"
+        "with an uncertainty of 3 arcmin (radius, 90% containment, including \n"
+        "systematic uncertainty).\n\n"
+        "We note the presence of the Emission-line Galaxy ESO 340-26\n"
+        "in the BAT error box.  This is a bright (B=14.8, R=10.9) extended\n"
+        "(1.4 arcmin) galaxy at z ~ 0.018 .\n",
+    ),
+    39494: _rec(
+        39494,
+        None,
+        "GRB 250225B: VLT/FORS2 candidate optical afterglow",
+        "We observed the location of the Swift/BAT GRB 250225B (Williams et al., GCN 39473) "
+        "with the FORS2 instrument on the VLT UT1.\n\n"
+        "Image subtraction against the z-band template from the Legacy Survey reveals a "
+        "transient source at coordinates:\n\n"
+        "RA(J2000) = 20:24:33.81\n"
+        "DEC(J2000) = -41:28:25.4\n\n"
+        "This source is consistent with a faint, extended object visible in the Legacy "
+        "Survey (with a reported photometric redshift 1.12 +/- 0.18), and photometry "
+        "suggests it has brightened by about 0.6 magnitudes from the time of the Legacy "
+        "Survey observations.\n\n"
+        "Our subtraction shows no sign of any other transients within the BAT error circle, "
+        "including within or close to ESO 340-26. The 5-sigma limiting magnitude for any "
+        "such transient corresponds to z > 22.7 (M_z > -12 at redshift z = 0.018).",
+    ),
+    40024: _rec(
+        40024,
+        None,
+        "GRB 250225B: VLT host galaxy redshift z = 0.950",
+        "We observed with the ESO VLT UT3 (Melipal) the object visible in the Legacy Survey "
+        "underlying the position of the optical/NIR afterglow (Schneider et al., GCN 39494) "
+        "of GRB 250225B (Williams et al., GCN 39473).\n\n"
+        "We obtained two spectra of 1000 s each with the X-shooter instrument.\n\n"
+        "Emission lines are detected in the visible and near-infrared arms, which we identify "
+        "as H-alpha, [O III] 5007 and the [O II] 3726,3729 doublet at a common redshift of z "
+        "= 0.950. This value is consistent with the photometric solution z_phot = 1.12 +/- "
+        "0.18 from the Legacy Survey (Zhou et al. 2021, doi:10.1093/mnras/staa3764). The "
+        "absolute magnitude of the galaxy is M_B ~ -21. Our redshift measurement rules out "
+        "an association between the object in the Legacy Survey and ESO 340-26 at z = "
+        "0.018. Considering the low chance association probability (Schneider et al., GCN "
+        "39494), we consider this to be the likely redshift of GRB 250225B.",
+    ),
+}
+
+
+def test_the_host_galaxys_spectrum_outranks_a_galaxy_in_the_bat_error_box() -> None:
+    """GCN 40024 posted z = 0.018: GCN 39473's ESO 340-26 read as spectroscopic beat the
+    X-shooter value its own "photometric solution z_phot" sentence had made photometric."""
+    records = gather_by_xref(40024, GRB250225B.get)
+    actions = aggregate_event(records, RegexExtractor(), group_ids=[1])
+    assert actions.source is not None and actions.source.id == "GRB250225B"
+    assert actions.redshift == (0.95, None)
+    assert ("PATCH", "/sources/GRB250225B", {"redshift": 0.95, "redshift_error": None}) in (
+        _plan(actions)
+    )
+
+
+def test_before_the_spectrum_the_event_gets_its_hosts_photometric_redshift() -> None:
+    records = gather_by_xref(39494, GRB250225B.get)
+    actions = aggregate_event(records, RegexExtractor(), group_ids=[1])
+    assert actions.redshift == (1.12, None)
+
+
+def test_a_galaxy_in_the_error_box_gives_the_trigger_no_redshift() -> None:
+    actions = aggregate_event([GRB250225B[39473]], RegexExtractor(), group_ids=[1])
+    assert actions.redshift is None
+
+
+# ---- EP261006a: the galaxy in the error circle turned out to be the host ------
+
+EP261006A = {
+    45826: _rec(
+        45826,
+        "EP261006a",
+        "EP261006a: Einstein Probe detection of an X-ray transient",
+        "The Follow-up X-ray Telescope (FXT) on board EP observed the source autonomously. "
+        "The refined on-ground analysis gives an X-ray source position of RA=21.7913 deg, "
+        "DEC=12.8907 deg (J2000) , with an uncertainty of about 10 arcsec in radius (90% "
+        "C.L. statistical and systematic).\n\n"
+        "Within the FXT error circle, there is a galaxy, Gaia DR3 2587044864659595392 "
+        "(Hughes et al. 2022) with a photometric redshift of 0.184 (Duncan et al. 2022). If "
+        "this transient is located within this galaxy, its estimated 0.5-10 keV luminosity "
+        "is 1.12x10^46 erg s^-1.",
+    ),
+    45831: _rec(
+        45831,
+        "EP261006a",
+        "EP261006a: LT and NOT discovery of an optical counterpart",
+        "We observed the field of the fast X-ray transient EP261006a (Lao et al., GCN 45826) "
+        "with the Liverpool Telescope (LT) and the Nordic Optical Telescope (NOT).\n\n"
+        "In image subtractions using Pan-STARRS templates, we identify a clear residual "
+        "spatially consistent with the nucleus of the galaxy Gaia DR3 2587044864659595392. "
+        "The location is also consistent with the EP-FXT localisation of the transient (GCN "
+        "45826).",
+    ),
+}
+
+
+def test_a_galaxy_in_the_error_circle_is_the_host_once_the_counterpart_is_in_it() -> None:
+    assert aggregate_event([EP261006A[45826]], RegexExtractor()).redshift is None
+    records = gather_by_xref(45831, EP261006A.get)
+    actions = aggregate_event(records, RegexExtractor())
+    assert actions.redshift == (0.184, None)

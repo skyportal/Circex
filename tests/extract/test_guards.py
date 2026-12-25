@@ -313,6 +313,69 @@ def test_the_redshift_value_itself_still_lends_its_context(body: str, measure: s
     assert infer_redshift_measure(body, 0.07) == measure
 
 
+# GCN 40024: "photometric" belongs to the catalogue's z_phot, the next value.
+GCN_40024_LINES = (
+    "Emission lines are detected in the visible and near-infrared arms, which we identify "
+    "as H-alpha, [O III] 5007 and the [O II] 3726,3729 doublet at a common redshift of z = "
+    "0.950. This value is consistent with the photometric solution z_phot = 1.12 +/- 0.18 "
+    "from the Legacy Survey."
+)
+
+
+def test_a_cue_describing_the_next_redshift_does_not_name_this_ones_measure() -> None:
+    assert infer_redshift_measure(GCN_40024_LINES, 0.95) == "spectroscopic"
+    assert infer_redshift_measure(GCN_40024_LINES, 1.12) == "photometric"
+
+
+# ---- a redshift that is not the transient's ----
+
+GCN_39473_ESO = (
+    "We note the presence of the Emission-line Galaxy ESO 340-26\n"
+    "in the BAT error box.  This is a bright (B=14.8, R=10.9) extended\n"
+    "(1.4 arcmin) galaxy at z ~ 0.018 .\n"
+)
+
+
+def test_a_field_galaxys_redshift_read_by_any_extractor_is_dropped() -> None:
+    """GCN 39473's emission-line galaxy made 0.018 spectroscopic and outranked GRB
+    250225B's X-shooter redshift."""
+    extraction = _llm(
+        39473,
+        redshift={"redshift": 0.018},
+        provenance={"redshift": _span("z ~ 0.018")},
+    )
+    with capture_logs() as logs:
+        guarded = apply_text_guards(extraction, GCN_39473_ESO)
+    assert guarded.redshift is None
+    assert "redshift" not in guarded.provenance
+    assert any(entry["event"] == "text_guard_dropped_redshift" for entry in logs)
+
+
+GCN_44565_BODY = (
+    "A number of strong metal absorption features are detected, which we interpret as due "
+    "to SII, SiII, SiII*, OI, CII all at a common redshift of 2.006 +/- 0.001, which we "
+    "suggest to be the redshift of GRB 260511B. Multiple intervening systems are also "
+    "detected in the spectrum, including a strong system at z = 1.437 with lines due to "
+    "SiII, CIV, FeII, AlII, AlIII, MgII."
+)
+GCN_44565_SUBJECT = "GRB 260511B: OSIRIS+/GTC redshift z=2.006"
+
+
+def test_the_redshift_the_subject_announces_replaces_an_intervening_absorber() -> None:
+    extraction = _llm(44565, redshift={"redshift": 1.437, "redshift_measure": "spectroscopic"})
+    guarded = apply_text_guards(extraction, GCN_44565_BODY, GCN_44565_SUBJECT)
+    assert guarded.redshift is not None
+    assert guarded.redshift.redshift == 2.006
+    assert guarded.provenance["redshift"].snippet == "redshift of 2.006"
+
+
+def test_the_subject_vouches_for_the_value_the_extraction_already_has() -> None:
+    extraction = _llm(44565, redshift={"redshift": 2.006})
+    guarded = apply_text_guards(extraction, GCN_44565_BODY, GCN_44565_SUBJECT)
+    assert guarded.redshift is not None and guarded.redshift.redshift == 2.006
+    assert apply_text_guards(guarded, GCN_44565_BODY, GCN_44565_SUBJECT) == guarded
+
+
 # ---- contract ----
 
 
