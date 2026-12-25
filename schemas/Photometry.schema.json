@@ -1,7 +1,7 @@
 {
   "$id": "https://gcn.nasa.gov/schema/main/gcn/notices/core/Photometry.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "title": "PhotometryExt",
   "description": "Magnitude-based UV/optical/NIR photometry for one source in one filter (one row).",
   "properties": {
@@ -28,7 +28,7 @@
         }
       ],
       "default": null,
-      "description": "Canonical bandpass name for downstream consumers (sncosmo/SkyPortal vocabulary), derived from `filter` + `mag_system` where possible. Sloan u/g/r/i/z -> sdss{u,g,r,i,z}; y -> ps1::y; Bessel U/B/V/R/I -> bessell{u,b,v,r,i}; NIR J/H/K/Ks -> 2mass{j,h,ks}. Null for unfiltered/clear or when the filter cannot be mapped (the raw `filter` string is always retained).",
+      "description": "Canonical bandpass name for downstream consumers (sncosmo/SkyPortal vocabulary), derived from `filter` + `mag_system` where possible. Sloan u/g/r/i/z -> sdss{u,g,r,i,z}; y -> ps1::y; Bessel U/B/V/R/I -> bessell{ux,b,v,r,i}; NIR J/H/K/Ks -> 2mass{j,h,ks}. Null for unfiltered/clear or when the filter cannot be mapped (the raw `filter` string is always retained).",
       "title": "Bandpass"
     },
     "mag": {
