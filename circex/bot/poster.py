@@ -107,16 +107,18 @@ class SkyPortalPoster:
 
         # An upsert never moves a source that already exists, so a source first
         # created from a coarse position would keep it for good. Move it once a
-        # refined position is in. SkyPortal refuses to move an object that has
-        # candidates or alerts; that is expected, so the request is optional and
-        # its failure never stops the rest.
+        # refined position is in, with the new position's error, so SkyPortal
+        # always holds how good its position is. SkyPortal refuses to move an
+        # object that has candidates or alerts, error included; that is
+        # expected, so the request is optional and its failure never stops the
+        # rest.
         for upsert in sources.values():
             if upsert.refined and upsert.ra is not None and upsert.dec is not None:
                 plan.append(
                     {
                         "method": "PATCH",
                         "path": f"/sources/{upsert.id}",
-                        "payload": {"ra": upsert.ra, "dec": upsert.dec},
+                        "payload": upsert.position_payload(),
                         "optional": True,
                     }
                 )

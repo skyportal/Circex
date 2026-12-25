@@ -15,8 +15,11 @@ from typing import Any
 
 from circex.bot import aggregate_event
 from circex.bot.aggregate import (
+    Placement,
+    StoredLookup,
     gate_position_moves,
     gather_by_xref,
+    locate_sources,
     mark_existing_targets,
     remember_aliases,
     remember_positions,
@@ -217,6 +220,10 @@ def _remember(
     seen.setdefault((obj_id, filter_name), []).append(entry)
 
 
+def _exists_in(stored: StoredLookup) -> Callable[[str], bool]:
+    return lambda obj_id: stored(obj_id) is not None
+
+
 def process_circular(
     record: dict[str, Any],
     *,
@@ -231,7 +238,8 @@ def process_circular(
     primed: set[str] | None = None,
     known_ids: dict[str, str] | None = None,
     exists: Callable[[str], bool] | None = None,
-    placed: dict[str, float] | None = None,
+    placed: dict[str, Placement] | None = None,
+    stored: StoredLookup | None = None,
 ) -> ProcessResult:
     """Reconstruct the circular's event, aggregate it, and post the new photometry.
 
@@ -239,16 +247,24 @@ def process_circular(
     written under) and `exists(obj_id)` asks SkyPortal whether a source is
     already there; with them an event that a circular names by another of its
     designations still lands on the source it already has, and a follow-up
-    with no position of its own still reaches a source placed earlier. `placed` is the
-    run's memory of how good a position each source was given (id -> error in
-    degrees); a source is only moved onto a strictly better one. A source that
-    `exists` says SkyPortal already had is not placed by its upsert, so it is
-    remembered only once a counterpart-grade position moves it.
+    with no position of its own still reaches a source placed earlier.
+    `stored(obj_id)` returns SkyPortal's record of a source, or None when it
+    has none; `exists` is derived from it when not given. `placed` is the
+    run's memory of where it put each source (see remember_positions).
+
+    A source is moved only onto a strictly better position that agrees with
+    the one it has (see gate_position_moves): where it sits and how well comes
+    from its stored record, which outlives a restart, else from `placed`. One
+    SkyPortal holds that neither places stays where it is.
     """
     circular_id = int(record.get("circularId") or 0)
+    if stored is not None:
+        stored = functools.cache(stored)
+        if exists is None:
+            exists = _exists_in(stored)
     if exists is not None:
         # SkyPortal's answer cannot change before this circular posts, and the
-        # position memory below asks again about ids alias resolution looked up.
+        # position gate below asks again about ids alias resolution looked up.
         exists = functools.cache(exists)
     records = gather_by_xref(circular_id, fetch, max_hops=1)
     actions = aggregate_event(
@@ -260,8 +276,9 @@ def process_circular(
     )
     actions = resolve_aliases(actions, known=known_ids, exists=exists)
     actions = mark_existing_targets(actions, known=known_ids, exists=exists)
-    if placed is not None:
-        actions = gate_position_moves(actions, placed)
+    if placed is not None or stored is not None:
+        sitting, absent = locate_sources(actions, stored=stored, exists=exists, placed=placed)
+        actions = gate_position_moves(actions, sitting, absent)
 
     # Postable means a source to write to and something to write to it: a point
     # or a redshift for the event or for one of its candidates. A candidate
@@ -297,8 +314,8 @@ def process_circular(
         # their points are deduped against what SkyPortal already holds as well.
         if prime is not None and primed is not None:
             for planned_id in sorted(planned - primed):
-                for oid, filter_name, stored in prime(planned_id):
-                    _remember(seen, oid, filter_name, stored, stored=True)
+                for oid, filter_name, primed_point in prime(planned_id):
+                    _remember(seen, oid, filter_name, primed_point, stored=True)
                 primed.add(planned_id)
         _claim_stored_rows(seen, actions.photometry)
         fresh = []
@@ -318,21 +335,11 @@ def process_circular(
     # are not deduplicated and would repeat on every circular of the event. The
     # provenance survives in each photometry point's altdata.
     actions = replace(actions, comments=[])
-    # Asked before posting, which creates them: an upsert leaves a source
-    # SkyPortal already had where it was (perhaps on its counterpart), so the
-    # run has not placed it and must not let an X-ray position move it later.
-    held: set[str] = set()
-    if placed is not None and exists is not None:
-        held = {
-            u.id
-            for u in (actions.source, *actions.candidate_sources)
-            if u is not None and u.id not in placed and not u.refined and exists(u.id)
-        }
     poster.post(actions)
     if known_ids is not None:
         remember_aliases(known_ids, actions)
     if placed is not None:
-        remember_positions(placed, actions, held)
+        remember_positions(placed, actions)
     return ProcessResult(circular_id, obj_id, len(actions.photometry), skipped, "posted")
 
 
@@ -348,12 +355,18 @@ def run(
     prime: Callable[[str], Iterable[PrimedPoint]] | None = None,
     on_result: Callable[[ProcessResult], None] | None = None,
     exists: Callable[[str], bool] | None = None,
+    stored: StoredLookup | None = None,
 ) -> list[ProcessResult]:
-    """Drive the consumer over a stream of circulars with session idempotency."""
+    """Drive the consumer over a stream of circulars with session idempotency.
+
+    `exists` and `stored` ask SkyPortal about a source, as process_circular
+    describes; each circular asks afresh, since the one before may have
+    created or moved it.
+    """
     seen: SeenPhotometry = {}
     primed: set[str] = set()
     known_ids: dict[str, str] = {}
-    placed: dict[str, float] = {}
+    placed: dict[str, Placement] = {}
     results: list[ProcessResult] = []
     for record in records:
         result = process_circular(
@@ -370,6 +383,7 @@ def run(
             known_ids=known_ids,
             exists=exists,
             placed=placed,
+            stored=stored,
         )
         results.append(result)
         if on_result is not None:

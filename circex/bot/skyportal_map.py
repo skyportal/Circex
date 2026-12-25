@@ -52,10 +52,9 @@ MAX_SOURCE_POSITION_ERROR_DEG = 0.02
 # A position at least this good is a counterpart's own astrometry. Optical and
 # near-infrared positions are good to an arcsecond or better; the best X-ray
 # positions (Swift/XRT, EP-FXT, SVOM/MXT) are several arcseconds to an
-# arcminute. Only a position this good is allowed to move a source that already
-# exists: moving it onto an X-ray centroid takes it off its counterpart. The
-# exception is a source the consumer itself placed at a coarser X-ray position,
-# which sits on no counterpart (see aggregate.gate_position_moves).
+# arcminute. A source sitting at a position this good is on its counterpart and
+# is moved only onto a better one of the same object; one placed at a coarser
+# X-ray position sits on no counterpart (see aggregate.gate_position_moves).
 OPTICAL_GRADE_ERROR_DEG = 2.0 / 3600
 
 # A decimal number as written, not part of a sexagesimal "12:34:56.7" value.
@@ -184,22 +183,43 @@ class SourceUpsert:
     group_ids: list[int] = field(default_factory=list)
     # Move an existing source here, since an upsert never changes a stored
     # position. Set for a counterpart's own astrometry, good to within
-    # OPTICAL_GRADE_ERROR_DEG. The consumer clears the flag when the session
-    # already placed the source at a position at least as good, so two equally
-    # good positions never trade places, and sets it for a strictly better
-    # position of a source the session placed short of counterpart grade.
+    # OPTICAL_GRADE_ERROR_DEG. The consumer sets or clears it by where the
+    # source already sits (see aggregate.gate_position_moves): only a strictly
+    # better position that agrees with the one in place moves it.
     refined: bool = False
     # How far off the position may be [deg]: the stated error, or the rounding
     # of the written coordinates if coarser, or a stand-in for an unstated one.
-    # None when unknown. Never sent to SkyPortal.
+    # None when unknown. Sent as SkyPortal's ra_err/dec_err with the position,
+    # so a later run, or one after a restart, knows how good the stored one is.
     position_error: float | None = None
+    # Whether a circular stated that error, rather than it standing in for one.
+    error_stated: bool = False
+    # SkyPortal already holds the source. Its upsert then sends no position:
+    # SkyPortal keeps the stored one but re-indexes the object's healpix to
+    # whatever ra/dec is posted, so a different one would misfile it. A move
+    # goes by the PATCH `refined` asks for.
+    exists: bool = False
+    # (ra, dec, error [deg]) of each position the other gathered circulars give
+    # for the object, so the consumer can tell whether they side with where it
+    # already sits when this position disagrees with it. Never sent.
+    witnesses: tuple[tuple[float, float, float], ...] = ()
 
-    def to_payload(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"id": self.id}
+    def position_payload(self) -> dict[str, Any]:
+        """The position fields, with the error as SkyPortal's ra_err/dec_err [deg]."""
+        out: dict[str, Any] = {}
         if self.ra is not None:
             out["ra"] = self.ra
         if self.dec is not None:
             out["dec"] = self.dec
+        if self.position_error is not None and out:
+            out["ra_err"] = self.position_error
+            out["dec_err"] = self.position_error
+        return out
+
+    def to_payload(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"id": self.id}
+        if not self.exists:
+            out.update(self.position_payload())
         if self.group_ids:
             out["group_ids"] = self.group_ids
         return out
@@ -367,6 +387,7 @@ def to_actions(
             group_ids=group_ids,
             refined=effective is not None and effective <= OPTICAL_GRADE_ERROR_DEG,
             position_error=effective,
+            error_stated=effective is not None,
         )
     elif obj_id is not None:
         comments.append(

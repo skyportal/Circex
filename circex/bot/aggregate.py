@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping, MutableMapping
+from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
@@ -211,17 +211,27 @@ def _own_burst_id(body: str, grb: str) -> str | None:
 
     Only a body naming a single burst id and no GRB but `grb` qualifies: with a
     second id or another burst in the text, an id may be the other trigger's,
-    cited ("4.5 h after the false trigger of GRB 261218C (sb26121801)").
+    cited ("4.5 h after the false trigger of GRB 261218C (sb26121801)"). Nor
+    does an id dated another day than the GRB: a burst id is sb + the
+    trigger's YYMMDD + a count, so GCN 44190's "GRB 260402A triggered by
+    SVOM/ECLAIRs (sb26032123, ...)" miswrites GRB 260321A's id, and taking it
+    wrote the circular to that burst's source.
     """
     if len(set(_BURST_ID.findall(body))) != 1:
         return None
     if any(d != grb for d in find_designations(body) if family(d) == "GRB"):
         return None
+    own: str | None = None
     for match in _GRB_BURST_ID.finditer(body):
         if canonical_designation(match.group(1)) == grb:
-            return canonical_designation(match.group(2))
-    own = _OWN_TRIGGER_BURST_ID.search(body)
-    return canonical_designation(own.group(1)) if own else None
+            own = canonical_designation(match.group(2))
+            break
+    else:
+        trigger = _OWN_TRIGGER_BURST_ID.search(body)
+        own = canonical_designation(trigger.group(1)) if trigger else None
+    if own is None or own[2:8] != grb[3:9]:
+        return None
+    return own
 
 
 def _stated_designations(record: dict[str, Any]) -> list[str]:
@@ -618,8 +628,8 @@ class _Position:
 
     @property
     def refined(self) -> bool:
-        # Only a counterpart-grade position may move an existing source the
-        # consumer did not itself place short of counterpart grade (see
+        # Only a counterpart-grade position may move a source nothing is
+        # known about; one whose placement is known moves by its error (see
         # gate_position_moves).
         return self.precise and self.effective <= OPTICAL_GRADE_ERROR_DEG
 
@@ -638,12 +648,18 @@ _COUNTERPART_CUES = re.compile(
     re.IGNORECASE,
 )
 # ...and words saying they are the centre of a region: a field observed around
-# the X-ray position, or where a search looked.
+# the X-ray position, or where a search looked. So is an Einstein Probe source
+# name (EPF_J... for FXT, EPW_J... for WXT): the coordinates listed under one
+# are its X-ray centroid, whatever counterpart a sentence before mentions. GCN
+# 41085 lists five such sources after "the candidate counterpart detected by
+# SVOM/MXT", and GCN 41361 ("EP-FXT counterpart detection") one whose 10-arcsec
+# uncertainty comes further down.
 _REGION_CUES = re.compile(
     r"\berror[\s-]*(?:circle|box|region|radius|ellipse)\b"
     r"|\bcent(?:er|re)d?\s+(?:on|at)\b"
     r"|\b(?:WXT|XRT|FXT|MXT|ECLAIRs|BAT|GBM|LAT|GRM|IPN|Fermi|Swift|SVOM|EP)\b[\w/ -]{0,15}?"
-    r"\b(?:position|localization|localisation)\b",
+    r"\b(?:position|localization|localisation)\b"
+    r"|\bEP[FW]_J\d{4}",
     re.IGNORECASE,
 )
 # How far before the coordinates to look for what they are the position of.
@@ -713,6 +729,18 @@ def _separation_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> floa
     r1, d1, r2, d2 = map(math.radians, (ra1, dec1, ra2, dec2))
     h = math.sin((d2 - d1) / 2) ** 2 + math.cos(d1) * math.cos(d2) * math.sin((r2 - r1) / 2) ** 2
     return math.degrees(2 * math.asin(min(1.0, math.sqrt(h)))) * 3600.0
+
+
+def _witnesses(
+    positions: Iterable[_Position], best: _Position
+) -> tuple[tuple[float, float, float], ...]:
+    """The positions other gathered circulars give for an object, as (ra, dec, error).
+
+    A region is no witness: it agrees with anything inside it.
+    """
+    return tuple(
+        (p.ra, p.dec, p.effective) for p in positions if p.precise and p.order != best.order
+    )
 
 
 def _unique(items: Iterable[str]) -> list[str]:
@@ -911,6 +939,8 @@ def aggregate_event(
                 group_ids=group_ids,
                 refined=best.refined,
                 position_error=best.effective,
+                witnesses=_witnesses(event_positions, best),
+                error_stated=best.error is not None,
             )
     elif event_id is not None:
         comments.append(
@@ -945,6 +975,8 @@ def aggregate_event(
                 group_ids=group_ids,
                 refined=best.refined,
                 position_error=best.effective,
+                witnesses=_witnesses(options, best),
+                error_stated=best.error is not None,
             )
         )
 
@@ -1146,29 +1178,180 @@ def remember_aliases(known: MutableMapping[str, str], actions: SkyPortalActions)
         known.setdefault(obj_id, obj_id)
 
 
-def gate_position_moves(actions: SkyPortalActions, placed: Mapping[str, float]) -> SkyPortalActions:
-    """Move a source only onto a position better than any the session placed it at.
+@dataclass(frozen=True)
+class Placement:
+    """Where SkyPortal holds a source, as far as the consumer knows."""
 
-    `placed` maps each source id to the error of the best position this run
-    has created or moved it at. Every circular of an event re-aggregates its
-    own gather, and two of them can pick different, equally good positions; a
-    move needs a strictly smaller error, so the source never trades places.
+    ra: float | None
+    dec: float | None
+    # How far off that position may be [deg]; None when nothing says.
+    error: float | None
 
-    A source the run placed short of counterpart grade (EP261122a at its
-    20-arcsec FXT position) moves onto any strictly better position, a refined
-    10-arcsec FXT one included: it sits on no counterpart to be pulled off. One
-    the run placed at counterpart grade, or never placed, moves only onto a
-    counterpart-grade position (`refined` as the aggregate set it), since an
-    X-ray centroid would take it off the counterpart it may sit on.
+
+# Where a source SkyPortal holds sits when nothing says: held, but where and
+# how well placed is unknown.
+UNKNOWN_PLACEMENT = Placement(ra=None, dec=None, error=None)
+
+
+def _degrees(value: Any) -> float | None:
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
+def placement_of(record: Mapping[str, Any]) -> Placement:
+    """A source's placement from SkyPortal's record of it (GET /sources/{id}).
+
+    Its ra_err/dec_err are the error circex sent with the position, the
+    larger standing for both; an object created otherwise may have none, and
+    then nothing says how good its position is.
+    """
+    errors = [
+        e for e in map(_degrees, (record.get("ra_err"), record.get("dec_err"))) if e is not None
+    ]
+    return Placement(
+        ra=_degrees(record.get("ra")),
+        dec=_degrees(record.get("dec")),
+        error=max(errors) if errors and min(errors) > 0 else None,
+    )
+
+
+# SkyPortal's record of a source (GET /sources/{id}: at least ra, dec, ra_err,
+# dec_err), or None when it holds none under that id.
+StoredLookup = Callable[[str], Mapping[str, Any] | None]
+
+
+def locate_sources(
+    actions: SkyPortalActions,
+    *,
+    stored: StoredLookup | None = None,
+    exists: Callable[[str], bool] | None = None,
+    placed: Mapping[str, Placement] | None = None,
+) -> tuple[dict[str, Placement], set[str]]:
+    """Where each source the actions upsert sits, and which SkyPortal lacks.
+
+    SkyPortal's own record decides when there is one to ask: it holds the
+    position and error any run, or any restart, last gave the source, and
+    whether a move went through. Otherwise the run's memory decides, then a
+    bare "it exists", which says nothing about where.
+    """
+    sitting: dict[str, Placement] = {}
+    absent: set[str] = set()
+    for upsert in (actions.source, *actions.candidate_sources):
+        if upsert is None:
+            continue
+        if stored is not None:
+            held = stored(upsert.id)
+            if held is None:
+                absent.add(upsert.id)
+            else:
+                sitting[upsert.id] = placement_of(held)
+        elif placed is not None and upsert.id in placed:
+            sitting[upsert.id] = placed[upsert.id]
+        elif exists is not None:
+            if exists(upsert.id):
+                sitting[upsert.id] = UNKNOWN_PLACEMENT
+            else:
+                absent.add(upsert.id)
+    return sitting, absent
+
+
+# How far apart two positions of one object may lie, in multiples of their two
+# errors added, plus SAME_OBJECT_ARCSEC of astrometric offsets. Counterpart
+# positions agree within their errors. An X-ray position is quoted at 90%
+# confidence and onboard ones overshoot it routinely: GCN 40014's 45-arcsec
+# SVOM/MXT position lies 93 arcsec from the VT afterglow of GCN 40015, and GCN
+# 41234's 3.7-arcsec XRT one 7.8 arcsec from GCN 41242's.
+_COUNTERPART_REACH = 1.0
+_COARSE_REACH = 3.0
+
+
+def _agree(a: tuple[float, float, float], b: tuple[float, float, float]) -> bool:
+    """Whether two (ra, dec, error) positions can be one object's."""
+    coarser = max(a[2], b[2])
+    reach = _COUNTERPART_REACH if coarser <= OPTICAL_GRADE_ERROR_DEG else _COARSE_REACH
+    apart = _separation_arcsec(a[0], a[1], b[0], b[1])
+    return apart <= reach * (a[2] + b[2]) * 3600.0 + SAME_OBJECT_ARCSEC
+
+
+def _moves_onto(where: Placement, upsert: SourceUpsert) -> bool:
+    """Whether `upsert`'s position should replace the one the source sits at."""
+    new = upsert.position_error
+    if where.ra is None or where.dec is None or where.error is None:
+        # Held where, or how well, nothing says: perhaps on its counterpart.
+        return False
+    if new is None or upsert.ra is None or upsert.dec is None or not new < where.error:
+        return False
+    if where.error >= MAX_SOURCE_POSITION_ERROR_DEG:
+        # An error at the ceiling is the stand-in for one no circular stated
+        # (see _position): a rank, which says nothing about where the
+        # transient lies, so it bounds no better position. GCN 39043's minor
+        # planet and GCN 39648's GECAM localization centre placed sources
+        # that GCN 39056's and GCN 39649's XRT positions must move.
+        return True
+    current = (where.ra, where.dec, where.error)
+    proposed = (upsert.ra, upsert.dec, new)
+    if _agree(current, proposed):
+        return True
+    # Strictly better and somewhere else: one of the two is wrong, and the
+    # source stays where it is unless the new position wins on the evidence.
+    # An error no circular stated is a stand-in, too weak to overturn a
+    # position it contradicts: GCN 40839's, with none, is 11 arcsec off the
+    # 1.9-arcsec XRT one, and GCN 42251's 20 arcsec off the VT afterglow.
+    # Nor does a position win that another gathered circular contradicts by
+    # putting the object where it sits (GCN 40839's again, against GCN 40825's
+    # XRT position). Otherwise the position in place is the one nothing backs:
+    # GCN 40577's candidate, which GCN 40578 found to be a minor planet, gave
+    # way to GCN 40588's NIR afterglow, and GCN 40361's X-ray source on a known
+    # quasar to GCN 40378's fading one.
+    backing = [w for w in upsert.witnesses if _agree(w, current) and not _agree(w, proposed)]
+    if not upsert.error_stated or backing:
+        log.info(
+            "position_move_refused",
+            obj_id=upsert.id,
+            separation_arcsec=round(_separation_arcsec(*current[:2], *proposed[:2]), 2),
+            error_arcsec=round(where.error * 3600.0, 3),
+            new_error_arcsec=round(new * 3600.0, 3),
+            new_error_stated=upsert.error_stated,
+            backed_by=len(backing),
+        )
+        return False
+    return True
+
+
+def gate_position_moves(
+    actions: SkyPortalActions,
+    sitting: Mapping[str, Placement],
+    absent: Collection[str] = (),
+) -> SkyPortalActions:
+    """Move a source only onto a strictly better position of the same object.
+
+    `sitting` says where each source SkyPortal already holds sits: its stored
+    record, where this run put it, or UNKNOWN_PLACEMENT. `absent` names those
+    it does not hold; their upserts create them in place, so nothing moves. A
+    source in neither is one nothing is known about: it may exist anywhere, so
+    only a counterpart-grade position (`refined` as the aggregate set it) moves
+    it, since an X-ray centroid could take it off a counterpart it sits on.
+
+    A held source moves only onto a position with a strictly smaller error.
+    Every circular of an event re-aggregates its own gather, and two of them
+    can pick different, equally good positions; the source never trades
+    places between them. With no error stored for it, nothing says the new
+    position is better, and it stays put. A better position that agrees with
+    the one in place within their errors refines it (see _agree); one that
+    disagrees would relocate the source, and does only on the evidence (see
+    _moves_onto). The same rules hold after a restart, since SkyPortal keeps
+    the error sent with each position.
+
+    Upserts of held sources are marked `exists`, so they send no position.
     """
 
     def gated(upsert: SourceUpsert) -> SourceUpsert:
-        prior = placed.get(upsert.id)
-        if prior is None:
+        if upsert.id in absent:
+            moves, exists = False, False
+        elif (where := sitting.get(upsert.id)) is not None:
+            moves, exists = _moves_onto(where, upsert), True
+        else:
             return upsert
-        better = upsert.position_error is not None and upsert.position_error < prior
-        moves = better and (upsert.refined or prior > OPTICAL_GRADE_ERROR_DEG)
-        return upsert if moves == upsert.refined else replace(upsert, refined=moves)
+        return replace(upsert, refined=moves, exists=exists)
 
     return replace(
         actions,
@@ -1177,23 +1360,18 @@ def gate_position_moves(actions: SkyPortalActions, placed: Mapping[str, float]) 
     )
 
 
-def remember_positions(
-    placed: MutableMapping[str, float],
-    actions: SkyPortalActions,
-    held: Iterable[str] = (),
-) -> None:
-    """Record the error of the position each posted source now has.
+def remember_positions(placed: MutableMapping[str, Placement], actions: SkyPortalActions) -> None:
+    """Record where each posted source now sits.
 
-    A source first written this run is taken to sit where its upsert put it;
-    one moved by a refined position sits at the new one. An upsert of a source
-    already placed changes nothing on SkyPortal, so nothing here either. Nor
-    does an upsert of a source in `held`, the ones SkyPortal had before this
-    write: it stays wherever it was, which the run does not know, so it is
-    left unrecorded and only a counterpart-grade position may move it.
+    A source its upsert creates sits where the upsert put it, and one a
+    refined position moves sits at the new one. An upsert of a source
+    SkyPortal already held changes nothing there, so nothing here either: if
+    the run does not know where it sits, it stays unknown. A source nothing
+    was known about is taken to sit where its upsert put it, as it would if
+    the upsert created it.
     """
-    unplaced = set(held)
     for upsert in (actions.source, *actions.candidate_sources):
         if upsert is None or upsert.position_error is None:
             continue
-        if upsert.refined or (upsert.id not in placed and upsert.id not in unplaced):
-            placed[upsert.id] = upsert.position_error
+        if upsert.refined or not upsert.exists:
+            placed[upsert.id] = Placement(upsert.ra, upsert.dec, upsert.position_error)

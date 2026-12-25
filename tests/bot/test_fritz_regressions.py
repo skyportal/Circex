@@ -414,6 +414,28 @@ def test_a_burst_id_given_for_another_grb_is_not_the_circulars_own() -> None:
     assert limits == []  # GRB 261218C has no source: its only position is a 9-arcmin box
 
 
+def test_a_burst_id_dated_another_day_is_not_the_grbs_own() -> None:
+    """GCN 44190 gives GRB 260402A the id of GRB 260321A's trigger. Taken as the
+    burst's own, it wrote the circular to GRB260321A's source and moved that 44
+    degrees, onto GRB 260402A's FXT position."""
+    record = _rec(
+        44190,
+        "GRB 260402A",
+        "GRB 260402A / EP260402a: SVOM/VT optical upper limits",
+        "SVOM/VT performed observations with automatic slew to the field of GRB 260402A "
+        "triggered by SVOM/ECLAIRs (sb26032123, Tan et al., GCN 44181), SVOM/GRM (Tan et al., "
+        "GCN 44181) and Einstein Probe (EP260402a, Zhao et al., GCN 44186). The observation "
+        "started at 2026-04-02T10:44:07 UTC, approximately 13.8 minutes post trigger in the "
+        "VT_B (400-650 nm) and VT_R (650-1000 nm) channels simultaneously.",
+    )
+    actions = aggregate_event([record], RegexExtractor(), default_instrument_id=4)
+    assert actions.source_aliases == ("GRB260402A", "EP260402a")
+    # The same sentence dated right is the burst's own id.
+    dated = {**record, "body": record["body"].replace("sb26032123", "sb26040223")}
+    actions = aggregate_event([dated], RegexExtractor(), default_instrument_id=4)
+    assert "sb26040223" in actions.source_aliases
+
+
 def test_a_gathered_circular_giving_the_event_a_second_burst_id_is_left_out() -> None:
     """A subject naming GRB 261218D with sb26121801 contradicts 46496's
     sb26121802; nothing in it can be told to be GRB 261218D's."""

@@ -119,6 +119,33 @@ def test_a_refined_position_is_patched_last_and_optionally() -> None:
     assert "(optional)" in render_plan(plan)
 
 
+def test_a_new_source_and_a_move_carry_the_position_error() -> None:
+    """SkyPortal keeps ra_err/dec_err with the position, so a later run, or one
+    after a restart, knows how good the stored position is."""
+    error = 0.5 / 3600
+    actions = _actions(
+        source=SourceUpsert(
+            id="EP261221a", ra=33.9522, dec=17.7635, refined=True, position_error=error
+        ),
+    )
+    plan = SkyPortalPoster().post(actions)
+    position = {"ra": 33.9522, "dec": 17.7635, "ra_err": error, "dec_err": error}
+    assert plan[0]["payload"] == {"id": "EP261221a", **position}
+    assert plan[-1]["payload"] == position
+
+
+def test_the_upsert_of_a_held_source_sends_no_position() -> None:
+    """SkyPortal re-indexes an existing object's healpix to whatever ra/dec an
+    upsert posts while keeping its stored position."""
+    actions = _actions(
+        source=SourceUpsert(
+            id="EP261221a", ra=33.9522, dec=17.7635, position_error=1 / 3600, exists=True
+        ),
+        photometry=[_point("EP261221a")],
+    )
+    assert SkyPortalPoster().post(actions)[0]["payload"] == {"id": "EP261221a"}
+
+
 class _Resp:
     def __init__(self, status: int, body: dict[str, Any] | None = None) -> None:
         self.status_code = status

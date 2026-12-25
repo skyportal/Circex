@@ -33,11 +33,20 @@ posted to, where that object was placed, and when the point was dated.
   folded into the event.
 - **A retraction withdraws the event.** No source, candidate or photometry is
   posted once any gathered circular retracts the trigger.
-- **Sources move to better positions, never worse.** Positions rank by their
-  effective error. The poster sends an optional ra/dec `PATCH` for a strictly
-  better one. A source sitting at counterpart grade (≤ 2 arcsec) moves only onto
-  a better counterpart-grade position. A source this run placed coarser than that
-  (an X-ray position) can move onto any better position.
+- **Sources move to better positions, never worse, restart or not.** Positions
+  rank by their effective error, which is sent as SkyPortal's `ra_err`/`dec_err`
+  when a source is created and with every move. The consumer reads where a source
+  sits, and how well, from SkyPortal's record (`stored=` on `process_circular` and
+  `run`, the GET `circex consume --live` already made), so a restart no longer
+  forgets it. A source moves only onto a strictly better position that agrees
+  with the one it has within their errors; a better position far off it moves it
+  only when its error is stated and no gathered circular backs the position in
+  place. A source held with no stored error never moves. The upsert of a source
+  SkyPortal holds sends no position, since SkyPortal would re-index its healpix to
+  it. Typographic minute and second marks (′ ″ ’ ”) no longer truncate a
+  declination, a position whose two written forms disagree is good to no better
+  than their disagreement, coordinates listed under an EP source name are an X-ray
+  centroid, and an SVOM burst id dated another day is not the GRB's own.
 - **Epochs.** An observation epoch is never the trigger time. Multi-epoch tables
   keep their epochs in the hybrid. SVOM/VT wide tables and mid-time offset columns
   are read. A date-only epoch is placed at midday with
