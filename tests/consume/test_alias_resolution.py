@@ -112,6 +112,25 @@ def test_a_candidate_the_run_posted_as_the_event_is_written_to_the_event() -> No
     assert actions.candidate_redshifts == ()
 
 
+def test_the_retracted_ids_follow_the_event_to_the_id_it_has() -> None:
+    """A retraction's flags go where the points it withdraws were posted: under
+    the alias the event already has, with no source written here."""
+    actions = replace(
+        _event(("GRB261221A", "EP261221a")),
+        source=None,
+        photometry=[],
+        retracted_ids=("GRB261221A",),
+    )
+    resolved = resolve_aliases(actions, known={"EP261221a": "EP261221a"})
+    assert resolved.retracted_ids == ("EP261221a",)
+
+
+def test_a_retracted_candidate_the_run_posted_as_the_event_is_flagged_as_the_event() -> None:
+    known = {"EP261015a": "EP261015a", "AT2026ahoa": "EP261015a"}
+    actions = replace(_candidate("AT2026ahoa"), retracted_ids=("AT2026ahoa", "EP261015a"))
+    assert resolve_aliases(actions, known=known).retracted_ids == ("EP261015a",)
+
+
 def test_a_candidate_the_run_posted_as_itself_stays_itself() -> None:
     original = _candidate("AT2026alij")
     assert resolve_aliases(original, known={"AT2026alij": "AT2026alij"}) is original

@@ -170,7 +170,8 @@ def test_a_retraction_withdraws_the_event_photometry():
 
     The retraction cross-references the circular it withdraws, so the aggregate
     contains both; posting the withdrawn rows again is the one thing it must not
-    do.
+    do. Naming no report, it withdraws the event's counterpart as reported
+    before it.
     """
     from circex.bot.aggregate import aggregate_event
     from circex.extract.protocol import Circular
@@ -194,7 +195,11 @@ def test_a_retraction_withdraws_the_event_photometry():
                 retraction=retracting,
                 photometry=[]
                 if retracting
-                else [PhotometryExt(filter="r", bandpass="sdssr", mag=17.91, obs_mjd=61286.55)],
+                else [
+                    PhotometryExt(
+                        filter="r", bandpass="sdssr", mag=17.91, mag_error=0.02, obs_mjd=61286.55
+                    )
+                ],
                 extraction_meta=ExtractionMeta(extractor="stub"),
             )
 
@@ -204,7 +209,9 @@ def test_a_retraction_withdraws_the_event_photometry():
     ]
     actions = aggregate_event(records, _Ext(), default_instrument_id=1)
     assert actions.photometry == []
-    assert any("withdraws this counterpart" in c for c in actions.comments)
+    assert actions.source is None
+    assert "GCN 45503 withdraws a counterpart." in actions.comments
+    assert actions.retracted_ids == ("GRB260903A",)
 
 
 def test_aggregate_prefers_a_line_redshift_over_a_host_association() -> None:

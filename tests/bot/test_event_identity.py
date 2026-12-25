@@ -164,15 +164,15 @@ def test_a_counterpart_only_circular_needs_a_tie_to_the_event() -> None:
 
 def test_a_retraction_makes_no_source_and_no_candidates() -> None:
     stub = _Stub(
-        c1={"retraction": True},
-        c2={
+        c2={"retraction": True},
+        c1={
             "localization": _loc(64.4, 81.2),
             "photometry": [_row(19.0, object_name="AT 2026xyz", ra=64.41, dec=81.21)],
         },
     )
     records = [
-        _rec(1, "SVOM trigger sb26121801 is not a GRB", "sb26121801"),
-        _rec(2, "sb26121801: VT candidate", "sb26121801"),
+        _rec(2, "SVOM trigger sb26121801 is not a GRB", "sb26121801"),
+        _rec(1, "sb26121801: VT candidate", "sb26121801"),
     ]
     actions = aggregate_event(records, stub, default_instrument_id=1)
     assert actions.source is None
@@ -180,6 +180,46 @@ def test_a_retraction_makes_no_source_and_no_candidates() -> None:
     assert actions.photometry == []
     assert actions.redshift is None and actions.candidate_redshifts == ()
     assert any("withdraws" in c for c in actions.comments)
+    # Its photometry, posted from GCN 1 already, is the trigger's to flag.
+    assert actions.retracted_ids == ("sb26121801",)
+
+
+def test_a_trigger_retraction_withdraws_what_was_written_after_it_too() -> None:
+    """GCN 42983 reports Swift-XRT observations of sb25120304 after GCN 42981
+    found the trigger a stellar flare; its position founds no GRB source."""
+    stub = _Stub(
+        c42981={"retraction": True},
+        c42983={"localization": _loc(150.1, 20.2, 0.0007), "photometry": [_row(18.0)]},
+    )
+    records = [
+        _rec(42983, "GRB 251203B: Swift-XRT observations", "GRB 251203B"),
+        _rec(42981, "GRB 251203B : SVOM trigger sb25120304 is not a GRB", "GRB 251203B"),
+    ]
+    actions = aggregate_event(records, stub, default_instrument_id=1)
+    assert actions.source is None
+    assert actions.photometry == []
+    assert actions.retracted_ids == ("GRB251203B",)
+
+
+def test_a_redshift_retraction_withdraws_only_the_redshift() -> None:
+    """ "GRB 121011A: NOT redshift retraction" leaves the afterglow standing."""
+    stub = _Stub(
+        c1={
+            "localization": _loc(260.2, 41.1),
+            "photometry": [_row(20.5)],
+            "redshift": Redshift(redshift=0.07, redshift_measure="spectroscopic"),
+        },
+        c2={"retraction": True, "redshift": Redshift(redshift=0.07)},
+    )
+    records = [
+        _rec(2, "GRB 121011A: NOT redshift retraction", "GRB 121011A"),
+        _rec(1, "GRB 121011A: NOT afterglow and redshift", "GRB 121011A"),
+    ]
+    actions = aggregate_event(records, stub, default_instrument_id=1)
+    assert actions.source is not None and actions.source.ra == 260.2
+    assert [p.mag for p in actions.photometry] == [20.5]
+    assert actions.redshift is None
+    assert actions.retracted_ids == ()
 
 
 # ---- B5: candidates are their own sources ----------------------------------

@@ -31,8 +31,16 @@ posted to, where that object was placed, and when the point was dated.
   sources, which it never did before. It posts photometry only to a source it
   creates or knows exists. A candidate sitting on the event's own position is
   folded into the event.
-- **A retraction withdraws the event.** No source, candidate or photometry is
-  posted once any gathered circular retracts the trigger.
+- **A retraction withdraws what it withdraws.** One that withdraws the trigger
+  ("SVOM trigger sb26121801 is not a GRB") leaves no source, candidate or
+  photometry for the event. One that withdraws a counterpart ("Retraction of
+  optical counterpart of GCN 45501") takes back the reports it names, or its own
+  team's report it cites, and keeps the counterpart found instead. A redshift or a
+  position retraction takes back only that value. A subject that only mentions
+  someone else's withdrawal ("inside retracted Fermi error-box") is no retraction,
+  and a trigger retraction that names and cites nothing of the event withdraws
+  only itself. `SkyPortalActions.retracted_ids` lists the ids whose earlier
+  photometry a retraction withdraws, with or without a source written.
 - **Sources move to better positions, never worse, restart or not.** Positions
   rank by their effective error, which is sent as SkyPortal's `ra_err`/`dec_err`
   when a source is created and with every move. The consumer reads where a source

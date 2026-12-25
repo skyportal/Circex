@@ -311,6 +311,11 @@ class SkyPortalActions:
     # no place in the SkyPortal write bundle (event designations, classification)
     # would otherwise have to run the extractor a second time.
     extractions: tuple[CircularExtraction, ...] = ()
+    # Ids whose photometry, posted from earlier circulars, a retraction among
+    # these circulars withdraws: the event's when its trigger or counterpart is
+    # withdrawn, a candidate's when that candidate is. Set whether or not any
+    # source is written here, so a consumer can flag those points.
+    retracted_ids: tuple[str, ...] = ()
 
 
 def _provenance_note(extraction: CircularExtraction, path: str) -> str | None:
@@ -485,8 +490,9 @@ def record_actions(
 def rekey_actions(actions: SkyPortalActions, new_id: str) -> SkyPortalActions:
     """The same actions written under another of the event's ids.
 
-    Moves the event source, every point posted under its old id and, through
-    the source, the redshift patch and the comments. Candidates keep their own.
+    Moves the event source, every point posted under its old id, the event's
+    place among the retracted ids and, through the source, the redshift patch
+    and the comments. Candidates keep their own.
     """
     old_id = actions.source.id if actions.source is not None else None
     if old_id is None and actions.source_aliases:
@@ -501,7 +507,18 @@ def rekey_actions(actions: SkyPortalActions, new_id: str) -> SkyPortalActions:
             for point in actions.photometry
         ],
         source_aliases=(new_id, *(a for a in actions.source_aliases if a != new_id)),
+        retracted_ids=remap_ids(actions.retracted_ids, {old_id: new_id}),
     )
+
+
+def remap_ids(ids: tuple[str, ...], remap: dict[str, str]) -> tuple[str, ...]:
+    """`ids` with each remapped id replaced, once each, in order."""
+    out: list[str] = []
+    for obj_id in ids:
+        target = remap.get(obj_id, obj_id)
+        if target not in out:
+            out.append(target)
+    return tuple(out)
 
 
 # A wide filter only means something alongside its telescope: GOTO's L has a

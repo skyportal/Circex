@@ -26,6 +26,7 @@ from circex.bot.aggregate import (
     resolve_aliases,
 )
 from circex.bot.poster import SkyPortalPoster
+from circex.bot.skyportal_map import MAX_SOURCE_POSITION_ERROR_DEG
 from circex.extract.protocol import Extractor
 
 
@@ -35,7 +36,7 @@ class ProcessResult:
     obj_id: str | None
     photometry_posted: int
     photometry_skipped: int  # idempotent skips (already posted)
-    status: str  # posted | nothing-postable
+    status: str  # posted | retracted | nothing-postable
 
 
 # A photometry point is "already present" if the source already has the same
@@ -278,6 +279,15 @@ def process_circular(
     actions = mark_existing_targets(actions, known=known_ids, exists=exists)
     if placed is not None or stored is not None:
         sitting, absent = locate_sources(actions, stored=stored, exists=exists, placed=placed)
+        if any(e.retraction and e.circular_id == circular_id for e in actions.extractions):
+            # A source whose counterpart this very circular withdraws may sit on
+            # the withdrawn one, so where it sits bounds nothing and the
+            # counterpart found instead can move it (GCN 41696 retracts one
+            # 0.5-arcsec candidate and reports another to the same accuracy).
+            for obj_id in actions.retracted_ids:
+                where = sitting.get(obj_id)
+                if where is not None and where.ra is not None and where.dec is not None:
+                    sitting[obj_id] = replace(where, error=MAX_SOURCE_POSITION_ERROR_DEG)
         actions = gate_position_moves(actions, sitting, absent)
 
     # Postable means a source to write to and something to write to it: a point
@@ -293,7 +303,30 @@ def process_circular(
     has_redshift = (actions.redshift is not None and event_id in planned) or any(
         cid in planned for cid, _, _ in actions.candidate_redshifts
     )
-    if not planned or not (any(p.obj_id in planned for p in actions.photometry) or has_redshift):
+    # So does a move off a withdrawn counterpart onto the one found instead.
+    moves_off_withdrawn = any(
+        u is not None and u.refined and u.id in actions.retracted_ids
+        for u in (actions.source, *actions.candidate_sources)
+    )
+    if not planned or not (
+        any(p.obj_id in planned for p in actions.photometry) or has_redshift or moves_off_withdrawn
+    ):
+        if actions.retracted_ids:
+            # Nothing to write, but the poster still hears what is withdrawn, so
+            # the points already posted to those ids can be flagged.
+            poster.post(
+                replace(
+                    actions,
+                    source=None,
+                    candidate_sources=(),
+                    photometry=[],
+                    redshift=None,
+                    candidate_redshifts=(),
+                    existing_targets=(),
+                    comments=[],
+                )
+            )
+            return ProcessResult(circular_id, None, 0, 0, "retracted")
         return ProcessResult(circular_id, None, 0, 0, "nothing-postable")
     # Only points with a source to go to are posted. The rest must not be
     # remembered as posted either, or a candidate that gains a position in a

@@ -25,10 +25,11 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 
@@ -54,10 +55,12 @@ from circex.bot.skyportal_map import (
     position_error_deg,
     record_actions,
     rekey_actions,
+    remap_ids,
 )
 from circex.extract.guards import apply_text_guards
 from circex.extract.protocol import Circular, Extractor
-from circex.extract.regex.regex_events import extract_gcn_xrefs_with_positions
+from circex.extract.regex.regex_events import extract_gcn_xrefs, extract_gcn_xrefs_with_positions
+from circex.extract.regex.retraction import RetractionScope, retraction_scope
 from circex.schema import CircularExtraction, Span
 
 log = structlog.get_logger(__name__)
@@ -751,6 +754,249 @@ def _unique(items: Iterable[str]) -> list[str]:
     return out
 
 
+# ---- retractions -----------------------------------------------------------
+
+# Where a circular's author list ends: "... report on behalf of ...", or the
+# first blank line.
+_AUTHOR_BLOCK_END = re.compile(r"\breports?\b|\breported\b|\bon\s+behalf\b|\n[ \t]*\n", re.I)
+_AUTHOR_SPLIT = re.compile(r"[,;:&\n]|\band\b")
+_NAME_TOKEN = re.compile(r"[^\W\d_][\w'’.-]*")
+_NOT_A_SURNAME = frozenset({"team", "collaboration", "group", "consortium", "mission", "al"})
+
+
+def _author_surnames(record: dict[str, Any]) -> list[str]:
+    """The surnames of a circular's authors, in order, folded for comparison."""
+    body = str(record.get("body") or "").lstrip()
+    subject = str(record.get("subject") or "").strip()
+    if subject and body.startswith(subject):
+        # Some bodies open by repeating their subject (GCN 45499).
+        body = body[len(subject) :].lstrip()
+    end = _AUTHOR_BLOCK_END.search(body, 0, 3000)
+    block = re.sub(r"\([^)]*\)", " ", body[: end.start() if end else 600])
+    surnames: list[str] = []
+    for chunk in _AUTHOR_SPLIT.split(block):
+        tokens = _NAME_TOKEN.findall(chunk)
+        if not tokens or not tokens[-1][0].isupper():
+            continue
+        # "S.J.Yin" -> "Yin"; "de Ugarte Postigo" -> "Postigo", as "de Ugarte
+        # Postigo et al." is cited.
+        last = [p for p in tokens[-1].split(".") if p][-1]
+        folded = unicodedata.normalize("NFKD", last.replace("’", "'"))
+        name = "".join(c for c in folded if not unicodedata.combining(c)).lower()
+        if len(name) > 1 and name not in _NOT_A_SURNAME:
+            surnames.append(name)
+    return surnames
+
+
+@dataclass(frozen=True)
+class _Retraction:
+    """What one gathered circular withdraws."""
+
+    circular_id: int
+    scope: RetractionScope
+    # The earlier circulars it takes back: the ones its subject names by
+    # number, or else the ones it cites that its own authors wrote, or that are
+    # not gathered here to tell. Empty when it names none.
+    reports: frozenset[int]
+    # Whether it is this event's at all. A trigger retraction naming nothing
+    # and citing nothing can be anyone's: GCN 39810 cites "GCN Circ. 9805" (for
+    # 39805), a 2009 "Fermi GBM trigger 271934815 is not a GRB".
+    tied: bool = True
+
+
+def _retraction(
+    item: _Described,
+    gathered: Mapping[int, dict[str, Any]],
+    kept_ids: set[int],
+    aliases: set[str],
+) -> _Retraction | None:
+    if not item.extraction.retraction:
+        return None
+    subject = str(item.record.get("subject") or "")
+    # An extractor may flag a retraction the subject rule cannot read; the
+    # schema's retraction is the trigger's.
+    scope = retraction_scope(subject) or "trigger"
+    # A circular a subject withdraws by number: "Retraction of optical
+    # counterpart of GCN 45501", "... detection GCN 45431".
+    reports = {c for c in extract_gcn_xrefs(subject) if c < item.circular_id}
+    cited = [c for c in extract_gcn_xrefs(item.body) if c < item.circular_id]
+    if not reports:
+        # A team withdraws its own report: "Further analysis of the optical data
+        # obtained with REM (Brivio et al. GCN Circ. 40938)" in a circular by
+        # Brivio et al. takes back 40938, not "the optical afterglow of GRB
+        # 250704A (Cao et al., GCN Circ. 40934)" (GCN 40944). Citations name the
+        # first author. A cited circular not gathered here may be the report.
+        own = set(_author_surnames(item.record))
+        for cid in cited:
+            record = gathered.get(cid)
+            first = _author_surnames(record)[:1] if record is not None else []
+            if record is None or (first and first[0] in own):
+                reports.add(cid)
+    names_event = bool(item.events & aliases or {*item.opticals} & aliases)
+    tied = not aliases or names_event or bool(set(cited) & kept_ids)
+    return _Retraction(item.circular_id, scope, frozenset(reports), tied)
+
+
+# What a retraction can take back from a circular, and whose it takes: every
+# object's, or only the event's own.
+_Field = Literal["photometry", "position", "redshift"]
+_Whose = Literal["all", "event"]
+_FIELDS: tuple[_Field, ...] = ("photometry", "position", "redshift")
+
+
+def _positions_of(item: _Described) -> list[tuple[float, float]]:
+    """Every position a circular's extraction gives: its own and its rows'."""
+    loc = item.extraction.localization
+    out = (
+        [(loc.ra, loc.dec)]
+        if loc is not None and loc.ra is not None and loc.dec is not None
+        else []
+    )
+    out.extend(
+        (r.ra, r.dec) for r in item.extraction.photometry if r.ra is not None and r.dec is not None
+    )
+    return out
+
+
+def _restating(retractions: Iterable[_Retraction], kept: Iterable[_Described]) -> set[int]:
+    """The counterpart retractions whose own position is one they withdraw.
+
+    Such a retraction restates where the withdrawn object was; one that gives a
+    position elsewhere reports the counterpart found instead (GCN 41696, 13
+    arcsec from the candidate of GCN 41680 it withdraws).
+    """
+    kept = list(kept)
+    by_id = {d.circular_id: d for d in kept}
+    out: set[int] = set()
+    for retraction in retractions:
+        own = by_id.get(retraction.circular_id)
+        if retraction.scope != "counterpart" or own is None:
+            continue
+        if retraction.reports:
+            withdrawn = [by_id[c] for c in retraction.reports if c in by_id]
+        else:
+            withdrawn = [d for d in kept if d.circular_id < retraction.circular_id]
+        there = [p for d in withdrawn for p in _positions_of(d)]
+        if any(
+            _separation_arcsec(*here, *p) <= SAME_OBJECT_ARCSEC
+            for here in _positions_of(own)
+            for p in there
+        ):
+            out.add(retraction.circular_id)
+    return out
+
+
+@dataclass(frozen=True)
+class _Withdrawn:
+    """What the gathered retractions take back from one kept circular."""
+
+    taken: frozenset[tuple[_Field, _Whose]]
+    event_id: str | None
+
+    def takes(self, field: _Field, owner: str | None) -> bool:
+        """Whether `field` of the circular goes, where it belongs to `owner`."""
+        return (field, "all") in self.taken or (
+            (field, "event") in self.taken and owner == self.event_id
+        )
+
+
+def _withdrawn_from(
+    item: _Described,
+    retractions: Iterable[_Retraction],
+    restating: set[int],
+    event_id: str | None,
+) -> _Withdrawn:
+    """What the gathered retractions take back from one kept circular.
+
+    - Withdrawing the trigger takes back everything about the event, the
+      retraction's own restated position and what was written after it
+      included: GCN 42983 reports Swift-XRT observations of sb25120304 after
+      GCN 42981 found it a stellar flare. A trigger retraction that is not the
+      event's takes back only itself.
+    - Withdrawing a counterpart takes back the reports it names (all they
+      said), and of its own report only a redshift and a position restating
+      the withdrawn one: the rest may be the counterpart found instead (GCN
+      41696) or a new limit (GCN 45975). Nor does it take back what was
+      written after it: GCN 45504 and 45505 report the real counterpart of
+      GRB 260903A after GCN 45503 withdrew the minor planet of GCN 45501.
+      Naming no report, it takes back the event's own counterpart as reported
+      before it.
+    - Withdrawing a redshift or a position takes back that value from the
+      reports it names (or the event's, naming none) and from itself, since
+      it quotes the value it withdraws.
+    """
+    out: set[tuple[_Field, _Whose]] = set()
+    for retraction in retractions:
+        cid, n = item.circular_id, retraction.circular_id
+        if retraction.scope == "trigger":
+            if retraction.tied or cid == n:
+                out |= {(f, "all") for f in _FIELDS}
+            continue
+        fields: tuple[_Field, ...] = (
+            _FIELDS if retraction.scope == "counterpart" else (retraction.scope,)
+        )
+        if cid == n:
+            # Its own redshift is the withdrawn object's: GCN 45189 measures
+            # the host-dominated spectrum at the counterpart it finds spurious.
+            own: set[_Field] = {"redshift"} if retraction.scope == "counterpart" else set(fields)
+            if n in restating:
+                own.add("position")
+            out |= {(f, "all") for f in own}
+        elif retraction.reports:
+            if cid in retraction.reports:
+                out |= {(f, "all") for f in fields}
+        elif cid < n:
+            out |= {(f, "event") for f in fields}
+    return _Withdrawn(frozenset(out), event_id)
+
+
+def _retracted_ids(
+    retractions: Iterable[_Retraction], owners: Mapping[int, set[str]], event_id: str | None
+) -> tuple[str, ...]:
+    """The ids whose already-posted photometry the gathered retractions withdraw.
+
+    The event's when its trigger is withdrawn, or its counterpart by a report
+    that names no other object; a candidate's when the withdrawn report was
+    about that candidate. A report withdrawn but not gathered here, or none
+    named, was the event's counterpart. A withdrawn redshift or position
+    withdraws no photometry. Nor is an id flagged that a circular written
+    after the counterpart retraction still reports on: what was posted to it
+    since stands, and the retraction's own gather flagged it before then.
+    """
+    out: list[str] = []
+    event = {event_id} if event_id is not None else set()
+    for retraction in retractions:
+        ids: set[str]
+        if retraction.scope == "trigger" and retraction.tied:
+            ids = event
+        elif retraction.scope == "counterpart":
+            gathered = [owners[c] for c in sorted(retraction.reports) if c in owners]
+            ids = set().union(*gathered) if gathered else event
+            later = [o for c, o in owners.items() if c > retraction.circular_id]
+            ids -= set().union(*later)
+        else:
+            continue
+        out.extend(i for i in sorted(ids) if i not in out)
+    return tuple(out)
+
+
+def _retraction_comment(retraction: _Retraction) -> str:
+    if not retraction.tied:
+        return (
+            f"GCN {retraction.circular_id} withdraws a trigger it does not tie to this "
+            f"event; only its own report is left out."
+        )
+    what = {
+        "trigger": "the trigger; nothing reported about it is posted",
+        "counterpart": "a counterpart",
+        "redshift": "a redshift",
+        "position": "a position",
+    }[retraction.scope]
+    reports = ", ".join(f"GCN {c}" for c in sorted(retraction.reports))
+    named = f" (as reported in {reports})" if reports and retraction.scope != "trigger" else ""
+    return f"GCN {retraction.circular_id} withdraws {what}{named}."
+
+
 def aggregate_event(
     records: Iterable[dict[str, Any]],
     extractor: Extractor,
@@ -795,11 +1041,22 @@ def aggregate_event(
             f"{len(dropped_records)} gathered circular(s) about other objects left out: {listed}."
         )
 
-    # A circular retracting the trigger retracts the whole event, not just its
-    # own rows: the rest were reported in response to what it withdraws. Without
-    # this the retraction re-posts what it takes back, and the circulars it
-    # gathered would still found a source for an event that never happened.
-    retracted = [d.circular_id for d in kept if d.extraction.retraction]
+    # A retraction takes back what it withdraws and no more: the trigger and
+    # everything reported in response to it, or one report of a counterpart,
+    # or a redshift or a position. Without this the retraction re-posts what it
+    # takes back, and the circulars it gathered would still found a source for
+    # an event that never happened.
+    gathered = {int(r.get("circularId") or 0): r for r in records}
+    kept_ids = {d.circular_id for d in kept}
+    retractions = [
+        r
+        for d in kept
+        if (r := _retraction(d, gathered, kept_ids - {d.circular_id}, set(identity.aliases)))
+        is not None
+    ]
+    restating = _restating(retractions, kept)
+    # Every object each kept circular's measurements went to, or would have.
+    owners: dict[int, set[str]] = {}
 
     photometry: list[PhotometryPoint] = []
     skipped_reasons: list[str] = []
@@ -814,12 +1071,17 @@ def aggregate_event(
             candidate_order.append(cid)
 
     for item in kept:
-        extraction = item.extraction
+        withdrawn = _withdrawn_from(item, retractions, restating, event_id)
+        # The retraction decides here what it takes back of its own report.
+        extraction = item.extraction.model_copy(update={"retraction": False})
         attribution = _attribute(item, identity)
         loc = extraction.localization
         error = position_error_deg(extraction)
         view = extraction
         target = attribution.about or (None if attribution.multi else event_id)
+        owned = owners.setdefault(item.circular_id, set())
+        if target is not None:
+            owned.add(target)
         loc_owner: str | None = attribution.about
         z_owner: str | None = attribution.about
         unattributed = 0
@@ -838,7 +1100,10 @@ def aggregate_event(
             view = extraction.model_copy(update={"photometry": rows})
             loc_owner = _paragraph_object(item, identity, extraction.provenance.get("localization"))
             z_owner = _paragraph_object(item, identity, extraction.provenance.get("redshift"))
-        if attribution.about is not None:
+            owned |= {o for o in (loc_owner, z_owner) if o is not None}
+        if attribution.about is not None and not all(
+            withdrawn.takes(f, attribution.about) for f in _FIELDS
+        ):
             note_candidate(attribution.about)
 
         part = record_actions(
@@ -853,11 +1118,18 @@ def aggregate_event(
             # A row naming the event by another of its names is the event's,
             # not a candidate of its own beside it.
             oid = identity.named(point.obj_id)
+            owned.add(oid)
+            if withdrawn.takes("photometry", oid):
+                skipped_reasons.append("retraction")
+                continue
             if kind(oid) == "optical":
                 note_candidate(oid)
             photometry.append(point if oid == point.obj_id else replace(point, obj_id=oid))
         for candidate in part.candidate_sources:
             cid = identity.named(candidate.id)
+            owned.add(cid)
+            if withdrawn.takes("position", cid):
+                continue
             # A row's own position is where the object it names was measured.
             pos = _position(item, candidate.ra, candidate.dec, None, transient=True)
             if cid == event_id:
@@ -882,7 +1154,7 @@ def aggregate_event(
                 f"photometry row(s) naming none of them were not posted."
             )
 
-        if loc is not None:
+        if loc is not None and not withdrawn.takes("position", loc_owner or event_id):
             pos = _position(
                 item,
                 loc.ra,
@@ -898,7 +1170,7 @@ def aggregate_event(
             elif pos is not None and not attribution.multi:
                 event_positions.append(pos)
 
-        if part.redshift is not None:
+        if part.redshift is not None and not withdrawn.takes("redshift", z_owner or event_id):
             rank = _redshift_rank(extraction.redshift)
             if z_owner is not None and z_owner != event_id:
                 note_candidate(z_owner)
@@ -906,15 +1178,12 @@ def aggregate_event(
             elif not attribution.multi:
                 event_redshifts.append((rank, part.redshift))
 
+    comments.extend(_retraction_comment(r) for r in retractions)
+    retracted_ids = _retracted_ids(retractions, owners, event_id)
+
     # ---- the event's own source ----
     source: SourceUpsert | None = None
-    if retracted:
-        comments.append(
-            "A circular withdraws this counterpart "
-            f"({', '.join(f'GCN {c}' for c in retracted)}); no source created and "
-            "no photometry posted."
-        )
-    elif gw_event:
+    if gw_event:
         # Every position a GW circular quotes is something else's: a satellite's
         # pointing (GCN 41443), a telescope's field, an IceCube track (GCN 39198),
         # a galaxy, a trigger inside the sky map. Its counterpart candidates
@@ -942,7 +1211,7 @@ def aggregate_event(
                 witnesses=_witnesses(event_positions, best),
                 error_stated=best.error is not None,
             )
-    elif event_id is not None:
+    elif event_id is not None and event_id not in retracted_ids:
         comments.append(
             f"Source {event_id} not created: none of the gathered circulars gives "
             f"the event's own RA/Dec."
@@ -958,7 +1227,7 @@ def aggregate_event(
     joined = _joined_in_subject(kept, identity) if source is not None else set()
     subject_folded: set[str] = set()
     candidates: list[SourceUpsert] = []
-    for cid in [] if retracted else candidate_order:
+    for cid in candidate_order:
         options = candidate_positions.get(cid)
         if not options:
             if cid in joined:
@@ -1016,18 +1285,17 @@ def aggregate_event(
     # take the best redshift rather than the first. `max` is stable, so equally
     # good ones keep the order the circulars arrived in.
     redshift = None
-    if event_redshifts and not retracted:
+    if event_redshifts:
         redshift = max(event_redshifts, key=lambda candidate: candidate[0])[1]
     candidate_z = tuple(
         (cid, *max(options, key=lambda candidate: candidate[0])[1])
         for cid, options in candidate_redshifts.items()
-        if not retracted
     )
 
     # Dedup photometry (idempotent re-runs; overlapping reports).
     seen: set[tuple[Any, ...]] = set()
     deduped: list[PhotometryPoint] = []
-    for point in [] if retracted else photometry:
+    for point in photometry:
         key = _dedup_key(point)
         if key not in seen:
             seen.add(key)
@@ -1044,6 +1312,7 @@ def aggregate_event(
         source_aliases=aliases,
         candidate_redshifts=candidate_z,
         extractions=tuple(d.extraction for d in kept),
+        retracted_ids=retracted_ids,
     )
 
 
@@ -1108,6 +1377,7 @@ def _remap_candidates(actions: SkyPortalActions, known: Mapping[str, str]) -> Sk
     ids = {c.id for c in actions.candidate_sources}
     ids |= {cid for cid, _, _ in actions.candidate_redshifts}
     ids |= {p.obj_id for p in actions.photometry}
+    ids |= set(actions.retracted_ids)
     remap = {i: known[i] for i in ids if i != event_id and known.get(i, i) != i}
     if not remap:
         return actions
@@ -1130,6 +1400,7 @@ def _remap_candidates(actions: SkyPortalActions, known: Mapping[str, str]) -> Sk
         ],
         redshift=redshift,
         candidate_redshifts=tuple(candidate_z),
+        retracted_ids=remap_ids(actions.retracted_ids, remap),
     )
 
 
