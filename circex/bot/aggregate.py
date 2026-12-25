@@ -26,9 +26,10 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 
 import structlog
@@ -45,6 +46,9 @@ from circex.bot.designations import (
     is_gw_superevent,
     is_tns,
     kind,
+    lacks_letter,
+    slip,
+    trigger_date,
 )
 from circex.bot.skyportal_map import (
     MAX_SOURCE_POSITION_ERROR_DEG,
@@ -211,6 +215,10 @@ class _Described:
     opticals: tuple[str, ...]
     # Whether `opticals` were stated rather than taken from the extraction.
     opticals_stated: bool = True
+    # Whether `events` were stated rather than taken from the extraction.
+    events_stated: bool = True
+    # Einstein Probe WXT trigger numbers its subject or body quotes.
+    triggers: frozenset[str] = frozenset()
 
     @property
     def circular_id(self) -> int:
@@ -244,6 +252,18 @@ _OWN_TRIGGER_BURST_ID = re.compile(
     r"(?i:\bafter\s+the\s+trigger\s+by\s+SVOM(?:/\s?ECLAIRs)?\s*\(\s*"
     r"|\bthe\s+SVOM\s+burst[-\s]?id\s+is\s+)"
     r"(sb\d{8})(?![A-Za-z0-9])"
+)
+
+
+# An Einstein Probe WXT trigger number, quoted beside the EP name or instead of
+# it: "EP-WXT trigger 01709259209" (GCN 44140's subject), "(Trigger ID:
+# 01709259209)", "EP/WXT 01709247295" (GCN 42387), "EP251102a (WXT
+# 11900459650)", "(ID=11900459650)" (GCN 42544). Swift's eleven-digit ObsIDs
+# ("observation ID: 00016698001", "Obs. ID") are not trigger numbers.
+_EP_TRIGGER = re.compile(
+    r"(?:\bEP|WXT|#|(?i:\btriggers?|\balert|(?<!observation\s)(?<!obs\.\s)(?<!obs\.)\bID))"
+    r"(?:[^\w\n]{0,4}(?i:triggers?|ID|number|alert))*"
+    r"[^\w\n]{0,4}(?<![\d.])(\d{11})(?!\.?\d)"
 )
 
 
@@ -309,6 +329,7 @@ def _describe(index: int, record: dict[str, Any], extraction: CircularExtraction
     extracted = _extraction_designations(extraction)
     events = [d for d in stated if kind(d) == "event"]
     opticals = [d for d in stated if kind(d) == "optical"]
+    events_stated = bool(events)
     if not stated:
         # Nothing stated: fall back to the extractor's event names. Only the
         # first trigger among them counts, because an extractor reading the body
@@ -318,9 +339,166 @@ def _describe(index: int, record: dict[str, Any], extraction: CircularExtraction
     opticals_stated = bool(opticals)
     if not opticals:
         opticals = [d for d in extracted if kind(d) == "optical"]
+    text = f"{record.get('subject') or ''}\n{record.get('body') or ''}"
     return _Described(
-        index, record, extraction, frozenset(events), tuple(opticals), opticals_stated
+        index,
+        record,
+        extraction,
+        frozenset(events),
+        tuple(opticals),
+        opticals_stated,
+        events_stated,
+        frozenset(_EP_TRIGGER.findall(text)),
     )
+
+
+def _issued(record: Mapping[str, Any]) -> date | None:
+    """The day a circular was issued, from its createdOn (ms since the epoch)."""
+    value = record.get("createdOn")
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return None
+    return datetime.fromtimestamp(value / 1000, tz=UTC).date()
+
+
+def _slips(item: _Described, written: str, meant: str) -> bool:
+    """Whether `item` writes `written` by mistake for `meant`, a name its gather backs.
+
+    A name missing its letter can only be a slip. One digit off, or the other
+    mission's prefix, is one only when the body names `meant` and never
+    `written`; for a digit, `written` must also date the trigger after the
+    circular was issued, or further from that day than `meant` does. GCN 41112
+    (issued 2025-07-17) is "GRB 270713A" only in its subject and eventId and
+    observes "the field of GRB 250713A", while a first circular on a burst
+    citing the one of the day before is about its own burst.
+    """
+    how = slip(written, meant)
+    if how is None:
+        return False
+    if how == "letter":
+        return True
+    in_body = find_designations(item.body)
+    if meant not in in_body or written in in_body:
+        return False
+    if how == "prefix":
+        return True
+    issued, meant_on, written_on = _issued(item.record), trigger_date(meant), trigger_date(written)
+    if meant_on is None:
+        return False
+    if written_on is None:
+        return True
+    if issued is None or meant_on > issued + timedelta(days=1):
+        return False
+    return written_on > issued + timedelta(days=1) or abs(written_on - issued) > abs(
+        meant_on - issued
+    )
+
+
+# A guess at the EP name a trigger number has: "EP01709266106 (EP260526a?)"
+# (GCN 44706, whose eventId GCN set to EP260526a), "EP#01709250693 (likely
+# EP251230a)". GCN 44709 then found trigger 01709266106 no real source, while
+# EP260526a was another detection (GCN 44712, notice ID 06800001478).
+_HEDGE_BEFORE = re.compile(r"\b(?:likely|possibl[ey]|probabl[ey]|perhaps|maybe)\W*$", re.I)
+
+
+def _hedged(text: str, designation: str) -> bool:
+    """Whether `text` names `designation` only as a guess, anywhere it names it."""
+    for start, end, name in find_designation_spans(text):
+        if name == designation and (
+            "?" in text[end : end + 2] or _HEDGE_BEFORE.search(text[max(0, start - 20) : start])
+        ):
+            return True
+    return False
+
+
+def _reconcile(described: list[_Described]) -> list[_Described]:
+    """The gathered circulars, each naming its event as the others do.
+
+    Taken as written, a slip in a circular's event name makes it a separate
+    event: every circular about the real one is left out of its gather, and it
+    of theirs. GCN 41112 is "GRB 270713A" for GRB 250713A, 44732's eventId
+    EP260626a contradicts its subject's EP260526a, 39969's eventId is "GRB
+    202503". A circular naming its event only by EP-WXT trigger number (GCN
+    42387, "EP/WXT 01709247295") names nothing a gather can match, and GCN 44140
+    observed "EP260329a ... (Trigger ID: 01709259209)", the number GCN 44142
+    gives EP260329b. A trigger number outranks a name read from the body; a
+    name another gathered circular also states is otherwise never changed.
+    """
+    count = Counter(d for item in described for d in item.events)
+    # Trigger number -> the EP name the circulars that state one pair it with.
+    paired: dict[str, set[str]] = {}
+    for item in described:
+        eps = [d for d in item.events if family(d) == "EP"]
+        text = f"{item.record.get('subject') or ''}\n{item.body}"
+        if (
+            item.events_stated
+            and len(eps) == 1
+            and len(item.triggers) == 1
+            and not _hedged(text, eps[0])
+        ):
+            paired.setdefault(next(iter(item.triggers)), set()).add(eps[0])
+    by_trigger = {t: next(iter(eps)) for t, eps in paired.items() if len(eps) == 1}
+
+    out: list[_Described] = []
+    for item in described:
+        numbered = {by_trigger[t] for t in item.triggers if t in by_trigger}
+        events = set(item.events)
+        if not item.events_stated and len(numbered) == 1:
+            # The number outranks a name read from the body.
+            events = numbered
+        else:
+            event_id = str(item.record.get("eventId") or "").strip()
+            from_event_id = set(designations_of_names([event_id])) if event_id else set()
+            in_subject = find_designations(str(item.record.get("subject") or ""))
+            for written in item.events:
+                if count[written] > 1:
+                    continue
+                rival = [d for d in in_subject if family(d) == family(written)]
+                if written in from_event_id and len(rival) == 1 and count[rival[0]] > 1:
+                    # The eventId against a subject the gather backs (GCN 44732).
+                    events.discard(written)
+                    continue
+                meant = [d for d in count if d not in item.events and _slips(item, written, d)]
+                # A name missing its letter beside one the circular states with
+                # it is none in particular: "GRB250702 B,D,E / EP250702a" (GCN
+                # 41044, eventId GRB 250702B) beside a gathered GRB250702D.
+                own = [d for d in item.events if slip(written, d) == "letter"]
+                if len(meant) == 1 and not own:
+                    events = (events - {written}) | set(meant)
+        if events != item.events:
+            log.info(
+                "aggregate_event_name_corrected",
+                circular_id=item.circular_id,
+                written=sorted(item.events - events),
+                read=sorted(events - item.events),
+            )
+            item = replace(item, events=frozenset(events))
+        out.append(item)
+    return out
+
+
+def _same_day_svom_ids(
+    item: _Described, aliases: set[str], described: Iterable[_Described]
+) -> set[str]:
+    """Another SVOM burst id an item gives one of the event's GRBs, or nothing.
+
+    SVOM numbers its ECLAIRs and GRM triggers and its broker alerts separately,
+    so one burst can have two ids of the same day: GCN 42534 has "GRB 251103A
+    (SVOM burst-id sb25110301)" and GCN 42552 "GRB 251103A (SVOM trigger
+    reference: sb25110302)". An id the gather also gives another GRB, or states
+    without this one, may belong to another trigger of that day (GRB 261218C's
+    sb26121801 beside GRB 261218D's sb26121802) and is left alone.
+    """
+    grbs = [a for a in item.events & aliases if family(a) == "GRB"]
+    new = set(item.events - aliases)
+    if len(grbs) != 1 or not new or _repeated_families(item.events - aliases):
+        return set()
+    grb = grbs[0]
+    if any(family(n) != "sb" or n[2:8] != grb[3:9] for n in new):
+        return set()
+    for other in described:
+        if other is not item and other.events & new and grb not in other.events:
+            return set()
+    return new
 
 
 def _repeated_families(designations: Iterable[str]) -> set[str]:
@@ -511,12 +689,15 @@ def _identify(
                     continue
                 # Only another name of this event grows it: never from a
                 # circular naming two triggers of one family, and never a
-                # second name in a family the event already has a name in.
+                # second name in a family the event already has a name in but
+                # another SVOM id the circular gives one of the event's GRBs.
                 # Otherwise a joint note on two bursts merges them for good.
                 if _repeated_families(item.events) or {family(n) for n in new} & {
                     family(a) for a in aliases if family(a) != "other"
                 }:
-                    continue
+                    new = _same_day_svom_ids(item, aliases, described)
+                    if not new:
+                        continue
                 aliases |= new
                 grown = True
     elif seed.opticals:
@@ -1211,10 +1392,12 @@ def aggregate_event(
     circulars = [_record_to_circular(r, trigger_time) for r in records]
     seed = circulars[0].circular_id
     extractions = [apply_text_guards(extractor.extract(c), c.body, c.subject) for c in circulars]
-    described = [
-        _describe(i, rec, ext)
-        for i, (rec, ext) in enumerate(zip(records, extractions, strict=True))
-    ]
+    described = _reconcile(
+        [
+            _describe(i, rec, ext)
+            for i, (rec, ext) in enumerate(zip(records, extractions, strict=True))
+        ]
+    )
     identity, kept_indices, dropped_records = _identify(described, event_name)
     kept = _with_tied_field_redshifts([d for d in described if d.index in kept_indices])
     event_id = identity.event_id
@@ -1407,6 +1590,11 @@ def aggregate_event(
                 f"Position is an error region ({best.error:.3f} deg), not a counterpart; "
                 f"no source created."
             )
+        elif event_id is not None and lacks_letter(event_id):
+            # GCN 42544's "EP251102.890" alert label read as "EP251102": a source
+            # under it stays a duplicate of EP251102a, which the circulars citing
+            # 42544 give its detection and position to.
+            comments.append(f"Source {event_id} not created: an EP name without its letter.")
         elif event_id is not None:
             source = SourceUpsert(
                 id=event_id,

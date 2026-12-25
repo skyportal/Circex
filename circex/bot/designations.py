@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
+from datetime import date
 from typing import Final, Literal
 
 Kind = Literal["event", "optical"]
+Slip = Literal["digit", "letter", "prefix"]
 
 # Names whose letters are not part of the designation proper: SkyPortal keys on
 # the compact form ("AT 2026abfp" -> "AT2026abfp").
@@ -43,16 +45,28 @@ def _tns(match: re.Match[str]) -> str:
     return f"{prefix}{year}{suffix}"
 
 
+def _frb(match: re.Match[str]) -> str:
+    # TNS names an FRB by its full date ("FRB 20250316A"); circulars also write
+    # it YYMMDD ("FRB 250316A", GCN 39853), which is the same burst.
+    digits = match.group(1)
+    if len(digits) == 6:
+        digits = f"{_two_digit_year(digits[:2])}{digits[2:]}"
+    return f"FRB{digits}{match.group(2).upper()}"
+
+
 # (pattern over the compact name, canonical spelling, family). Families order
 # the choice of one canonical id among aliases; see FAMILY_PRIORITY.
 _RULES: Final[tuple[tuple[re.Pattern[str], Callable[[re.Match[str]], str], str], ...]] = (
+    # A GRB or EP name dates its trigger YYMMDD; a circular that writes the
+    # century too ("GRB20250327B", GCN 39969; "EP20250416a", GCN 40163) names
+    # the same trigger.
     (
-        re.compile(r"^GRB(\d{6})([A-Z]?)$", re.I),
+        re.compile(r"^GRB(?:19|20)?(\d{6})([A-Z]?)$", re.I),
         lambda m: f"GRB{m.group(1)}{m.group(2).upper()}",
         "GRB",
     ),
     (
-        re.compile(r"^EP(\d{6})([A-Z]{1,3})$", re.I),
+        re.compile(r"^EP(?:20)?(\d{6})([A-Z]{1,3})$", re.I),
         lambda m: f"EP{m.group(1)}{m.group(2).lower()}",
         "EP",
     ),
@@ -77,11 +91,7 @@ _RULES: Final[tuple[tuple[re.Pattern[str], Callable[[re.Match[str]], str], str],
         lambda m: f"GW{m.group(1)}{m.group(2) or ''}",
         "GW",
     ),
-    (
-        re.compile(r"^FRB(\d{8}|\d{6})([A-Z]{0,3})$", re.I),
-        lambda m: f"FRB{m.group(1)}{m.group(2).upper()}",
-        "FRB",
-    ),
+    (re.compile(r"^FRB(\d{8}|\d{6})([A-Z]{0,3})$", re.I), _frb, "FRB"),
     (re.compile(r"^(AT|SN)(\d{4})([A-Z]+)$", re.I), _tns, "AT"),
     (
         re.compile(r"^ZTF(\d{2})([A-Z]{7})$", re.I),
@@ -221,9 +231,57 @@ def designation_year(designation: str) -> int | None:
     if digits is None or name == "other":
         return None
     value = digits.group(0)
-    if name == "AT" or (name == "FRB" and len(value) == 8):
+    if name in {"AT", "FRB"}:
         return int(value[:4])
     return _two_digit_year(value[:2])
+
+
+# A GRB or EP name as mission prefix, YYMMDD date and letters. The letters may
+# be missing: "EP251102" (GCN 42544) is EP251102a without its letter.
+_DATED_TRIGGER: Final = re.compile(r"^(GRB|EP)(\d{6})([A-Za-z]*)$")
+
+
+def slip(written: str, meant: str) -> Slip | None:
+    """How a GRB or EP name could be a slip of the pen for another one, if it could.
+
+    "digit": one digit of the date differs ("GRB 270713A" for GRB 250713A, GCN
+    41112); "letter": the trailing letter is missing ("EP251102" for EP251102a,
+    GCN 42544); "prefix": the other mission's prefix on the same date and letter
+    ("EP 250317B" for GRB 250317B, GCN 39759). Whether it is one is for the
+    caller to judge: two bursts a day apart also differ by one digit.
+    """
+    w = _DATED_TRIGGER.match(canonical_designation(written))
+    m = _DATED_TRIGGER.match(canonical_designation(meant))
+    if w is None or m is None or not m.group(3) or w.group(0) == m.group(0):
+        return None
+    (w_prefix, w_date, w_letters), (m_prefix, m_date, m_letters) = w.groups(), m.groups()
+    if w_prefix == m_prefix:
+        if w_letters == m_letters and sum(a != b for a, b in zip(w_date, m_date, strict=True)) == 1:
+            return "digit"
+        if w_date == m_date and not w_letters:
+            return "letter"
+    elif w_date == m_date and w_letters.upper() == m_letters.upper():
+        return "prefix"
+    return None
+
+
+def lacks_letter(designation: str) -> bool:
+    """An EP name without the letter EP designates every transient with."""
+    match = _DATED_TRIGGER.match(canonical_designation(designation))
+    return match is not None and match.group(1) == "EP" and not match.group(3)
+
+
+def trigger_date(designation: str) -> date | None:
+    """The date a GRB or EP name encodes (YYMMDD), or None if it is no date at all."""
+    match = _DATED_TRIGGER.match(canonical_designation(designation))
+    if match is None:
+        return None
+    digits = match.group(2)
+    try:
+        return date(_two_digit_year(digits[:2]), int(digits[2:4]), int(digits[4:6]))
+    except ValueError:
+        # "GRB 202503" (GCN 39969's eventId, cut from "GRB20250327B").
+        return None
 
 
 # Designations as they appear in running text. Case matters for the prefixes:
@@ -232,8 +290,8 @@ def designation_year(designation: str) -> int | None:
 # decimal ("GRB261113.60") is a provisional SVOM/MASTER label, not GRB 261113A.
 _FIND_RE: Final = re.compile(
     r"(?<![A-Za-z0-9])(?:"
-    r"GRB\s?\d{6}[A-Za-z]?(?![\d.])"
-    r"|EP\s?\d{6}[A-Za-z]{1,2}"
+    r"GRB\s?(?:19|20)?\d{6}[A-Za-z]?(?![\d.])"
+    r"|EP\s?(?:20)?\d{6}[A-Za-z]{1,2}"
     r"|sb\d{8}"
     r"|(?i:IceCube)[-\s]?(?:(?i:Cascade)[-\s]?)?\d{6}[A-Za-z]"
     r"|S\d{6}[a-z]{1,3}"

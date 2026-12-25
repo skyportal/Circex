@@ -567,6 +567,355 @@ def test_designations_that_share_a_subject_are_one_event() -> None:
     assert actions.source_aliases == ("GRB261216B", "EP261216a")
 
 
+# ---- event names a circular mistypes, or gives only as a trigger number -----
+# createdOn is GCN's issue time (ms since the epoch); a typo's date is judged
+# against it.
+
+GRB250713A = {
+    41112: {
+        **_rec(
+            41112,
+            "GRB 270713A",
+            "GRB 270713A: Kitab and AbAO Optical Observations",
+            "We observed the field of GRB 250713A detected by SVOM/ECLAIRs (Maggi et. al, GCN "
+            "41078) using the RC-36 telescope of the ISON-Kitab Observatory and the AS-32 "
+            "telescope of the Abastumani Observatory (AbAO).",
+        ),
+        "createdOn": 1752782669055,  # 2025-07-17
+    },
+    41078: _rec(
+        41078,
+        "GRB 250713A",
+        "GRB 250713A: SVOM detection of a long burst",
+        "At 2025-07-13T17:06:26 UTC (T0), SVOM/ECLAIRs triggered and located the gamma-ray "
+        "burst GRB 250713A (SVOM burst-id sb25071320).",
+    ),
+}
+
+
+def test_a_mistyped_event_name_is_read_as_the_one_its_gather_backs() -> None:
+    """GCN 41112's subject and eventId say "GRB 270713A", a date after it was
+    issued, while its body observes GRB 250713A; taken as written, it was
+    another event, and every GRB 250713A circular it cites was left out."""
+    actions = aggregate_event(
+        gather_by_xref(41112, _fetch_from(GRB250713A)), RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source_aliases == ("GRB250713A", "sb25071320")
+    assert [e.circular_id for e in actions.extractions] == [41112, 41078]
+    assert not any("left out" in c for c in actions.comments)
+
+
+def test_a_burst_a_day_after_the_one_it_cites_keeps_its_own_name() -> None:
+    """One digit off is also the next day's burst: a first circular on GRB
+    250714A, issued that day, that names only GRB 250713A in its body is still
+    about GRB 250714A."""
+    db = {
+        **GRB250713A,
+        41120: {
+            **_rec(
+                41120,
+                "GRB 250714A",
+                "GRB 250714A: optical upper limits",
+                "Unlike GRB 250713A (Maggi et al., GCN 41078), no optical source is detected.",
+            ),
+            "createdOn": 1752501600000,  # 2025-07-14
+        },
+    }
+    actions = aggregate_event(
+        gather_by_xref(41120, _fetch_from(db)), RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source_aliases == ("GRB250714A",)
+    assert any("GCN 41078 (GRB250713A, sb25071320)" in c for c in actions.comments)
+
+
+def test_an_event_id_the_gather_contradicts_gives_way_to_the_subject() -> None:
+    """GCN 44732: eventId EP260626a (a later, real EP event), subject and body
+    EP260526a. Its VT limits went nowhere, and every EP260526a circular it
+    cites was left out as about other objects."""
+    db = {
+        44732: {
+            **_rec(
+                44732,
+                "EP260626a",
+                "EP260526a: SVOM/VT optical upper limits",
+                "SVOM/VT performed ToO observations to the field of EP260526a triggered by "
+                "Einstein Probe (Yang et al., GCN 44712). The observation started at "
+                "2026-05-27T05:44:54 UTC, 20.022 hours post trigger.\n\n"
+                "Mid time | Band | Exposure Time | 3 sigma upper limit\n"
+                "21.53 h    VT_B       57*50 s        > 23.5 mag\n"
+                "21.53 h    VT_R       57*50 s        > 23.3 mag\n",
+            ),
+            "createdOn": 1780023128846,  # 2026-05-29
+        },
+        44712: _rec(
+            44712,
+            "EP260526a",
+            "EP260526a: Einstein Probe detection of a fast X-ray transient",
+            "We report on the detection of a fast X-ray transient by the Wide-field X-ray "
+            "Telescope (WXT) on board the Einstein Probe (EP) mission, designated EP260526a.",
+        ),
+    }
+    actions = aggregate_event(
+        gather_by_xref(44732, _fetch_from(db)), RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source_aliases == ("EP260526a",)
+    assert [e.circular_id for e in actions.extractions] == [44732, 44712]
+    assert {p.obj_id for p in actions.photometry} == {"EP260526a"}
+
+
+def test_the_other_missions_prefix_on_the_bursts_date_is_the_burst() -> None:
+    """GCN 39759, "EP 250317B: Fading optical counterpart detection by LCO",
+    observes GRB 250317B; its r = 19.48 never reached the burst."""
+    db = {
+        39759: _rec(
+            39759,
+            "EP250317B",
+            "EP 250317B: Fading optical counterpart detection by LCO",
+            "We observed the field of the GRB 250317B triggered by SVOM/ECLAIRs (Zhao et al., GCN "
+            "circ. 39752) in r filter of the 0.4-m SCICAM QHY600 at the Las Cumbres "
+            "Observatory.\n\n"
+            "|Date|\t\t|UTstart|\t|t-T0 (hours)|\t|Exp (sec)|\t|Filter|\t|Magnitude|\n"
+            "2025-03-17\t08:39:27.93\t6.46\t\t2 x 300 \tr\t\tr = 19.48 +/- 0.11\n",
+        ),
+        39752: _rec(
+            39752,
+            "GRB 250317B",
+            "GRB 250317B: SVOM detection of a burst",
+            "At 2025-03-17T02:12:08 UTC (Tb) SVOM/ECLAIRs triggered on the gamma-ray burst GRB "
+            "250317B (SVOM burst-id sb25031701).",
+        ),
+    }
+    actions = aggregate_event(
+        gather_by_xref(39759, _fetch_from(db)), RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source_aliases == ("GRB250317B", "sb25031701")
+    assert [(p.obj_id, p.mag) for p in actions.photometry] == [("GRB250317B", 19.48)]
+
+
+def test_a_century_written_into_a_grb_name_is_the_same_burst() -> None:
+    """GCN 39969: subject "GRB20250327B", eventId cut to "GRB 202503"; the
+    redshift went to a source GRB202503."""
+    db = {
+        39969: _rec(
+            39969,
+            "GRB 202503",
+            "GRB20250327B: 45th Parallel Observatory upper limit ",
+            "We imaged the field of GRB 250327B detected by SVOM (burst-id sb25032706, GCN "
+            "Circular 39888).",
+        ),
+        39888: _rec(
+            39888,
+            "GRB 250327B",
+            "GRB 250327B: SVOM detection of a burst",
+            "SVOM/ECLAIRs triggered on the gamma-ray burst GRB 250327B (SVOM burst-id sb25032706) "
+            "starting at 2025-03-27T21:11:27 UTC (Tb).",
+        ),
+    }
+    actions = aggregate_event(
+        gather_by_xref(39969, _fetch_from(db)), RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source_aliases == ("GRB250327B", "sb25032706")
+    assert [e.circular_id for e in actions.extractions] == [39969, 39888]
+
+
+def test_the_short_and_tns_forms_of_an_frb_name_are_one_burst() -> None:
+    """ "FRB 250316A" (GCN 39853) and "FRB 20250316A" (GCN 39839) made two
+    sources at one position, and each left the other's circulars out."""
+    db = {
+        39853: _rec(
+            39853,
+            None,
+            "FRB 250316A: DDOTI Continued Optical Observations (Third Epoch)",
+            "We observed the field of FRB 250316A (ID=439373176) detected by CHIME/FRB (Mason, "
+            "ATel #17081). This non-detection is consistent with Aryan et al. 2025, Circ. GCN "
+            "39839.",
+        ),
+        39839: _rec(
+            39839,
+            "FRB 20250316A",
+            "FRB 20250316A: Kinder optical upper limits of the Einstein Probe candidate X-ray "
+            "source  EP J120944.2+585060 ",
+            "We observed the field of the fast radio burst 20250316A (Ng et al., ATel#17081).",
+        ),
+    }
+    actions = aggregate_event(
+        gather_by_xref(39853, _fetch_from(db)), RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source_aliases == ("FRB20250316A",)
+    assert [e.circular_id for e in actions.extractions] == [39853, 39839]
+
+
+EP251102A = {
+    42546: _rec(
+        42546,
+        "EP251102a",
+        "EP251102a (WXT 11900459650): LCO observations confirm COLIBRÍ candidate",
+        "We observed the field of the new transient event EP251102a (Trigger ID: 11900459650) "
+        "detected by the Einstein Probe Wide-field X-ray Telescope (EP-WXT). The candidate "
+        "counterpart identified by Schneider et al. (GCN 42544) is faintly detected in our "
+        "subtraction.",
+    ),
+    42544: _rec(
+        42544,
+        None,
+        "EP251102.890: COLIBRÍ optical counterpart candidate",
+        "We imaged the field of the EP251102.890 (ID=11900459650) using the DDRAGO two-channel "
+        "wide-field imager on the COLIBRÍ telescope. We observed from 2025-11-03T08:25:56 to "
+        "08:45:03 UTC.\n\n"
+        "We detect an uncatalogued source consistent with the WXT 2.46 arcmin error circle at:\n\n"
+        "RA(J2000) = 7:32:39.05 = 113.1627 degrees\n"
+        "Dec(J2000) = +7:19:21.3 = +7.3226 degrees\n"
+        "with an uncertainty of 0.5 arcsec.\n\n"
+        "The preliminary magnitudes for this source are:\n\n"
+        "r = 20.03 +/- 0.07\n"
+        "z = 19.80 +/- 0.12\n",
+    ),
+}
+
+
+def test_a_trigger_number_ties_a_circular_naming_no_ep_letter_to_its_event() -> None:
+    """GCN 42544 names "EP251102.890 (ID=11900459650)", the number 42546 gives
+    EP251102a; read as a letterless "EP251102", it was left out of every
+    EP251102a gather and its detection and position went to a source of its own."""
+    actions = aggregate_event(
+        gather_by_xref(42546, _fetch_from(EP251102A)), RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source_aliases == ("EP251102a",)
+    assert [e.circular_id for e in actions.extractions] == [42546, 42544]
+    assert actions.source is not None and actions.source.id == "EP251102a"
+    assert (actions.source.ra, actions.source.dec) == pytest.approx((113.16271, 7.32258), abs=1e-4)
+    assert {p.obj_id for p in actions.photometry} == {"EP251102a"}
+
+
+def test_a_letterless_ep_name_alone_makes_no_source() -> None:
+    """Seeded alone, GCN 42544 made a source "EP251102" that stayed a duplicate
+    of EP251102a once the circulars citing it gave the detection to EP251102a."""
+    actions = aggregate_event([EP251102A[42544]], RegexExtractor(), default_instrument_id=4)
+    assert actions.source is None
+    assert _source_ids(_plan(actions)) == []
+
+
+def test_without_the_number_a_letterless_ep_name_takes_its_gathers_letter() -> None:
+    db = {
+        **EP251102A,
+        42597: _rec(
+            42597,
+            "EP251102a",
+            "EP251102a: Xinglong 2.16-m clear-band observations of the optical counterpart",
+            "We observed the field of the X-ray transient EP251102a, detected by EP/WXT. This "
+            "position is consistent with the candidate counterpart identified by Schneider et "
+            "al. (GCN 42544).",
+        ),
+    }
+    db[42544] = {**db[42544], "body": db[42544]["body"].replace(" (ID=11900459650)", "")}
+    actions = aggregate_event(
+        gather_by_xref(42597, _fetch_from(db)), RegexExtractor(), default_instrument_id=4
+    )
+    assert [e.circular_id for e in actions.extractions] == [42597, 42544]
+    assert {p.obj_id for p in actions.photometry} == {"EP251102a"}
+
+
+EP260329B = {
+    44142: _rec(
+        44142,
+        "EP260329b",
+        "EP260329b: Einstein Probe detection of an X-ray transient",
+        "We report on the detection of an X-ray transient by the Wide-field X-ray Telescope "
+        "(WXT) on board the Einstein Probe (EP) mission, designated EP260329b. The transient "
+        "triggered EP-WXT (ID: 01709259209) at 2026-03-29T10:36:00 (UTC). The FXT position is "
+        "consistent with the optical counterpart reported by Zhu et al. (GCN 44140).",
+    ),
+    44140: _rec(
+        44140,
+        None,
+        "EP-WXT trigger 01709259209: TRT optical counterpart detection",
+        "We observed the field of EP260329a detected by the Einstein Probe (EP) (Trigger ID: "
+        "01709259209 ), using the 0.7-m telescope of the Thai Robotic Telescope network (TRT).\n\n"
+        "The uncatalogued source is located at:\n\n"
+        "R.A. (J2000) = 12:05:14.95 \n"
+        "Dec.( J2000) = +4:21:05.8\n\n"
+        "with an uncertainty of ~ 0.8 arcsec.\n\n"
+        "The optical counterpart is clearly detected in the stacked image with the measured "
+        "brightness of R = 18.4 +/- 0.1 at a mid-time of 10:47:20 UTC on 2026-03-29.",
+    ),
+}
+
+
+def test_a_trigger_number_outranks_a_mistaken_ep_name_in_the_body() -> None:
+    """GCN 44140 observed "EP260329a ... (Trigger ID: 01709259209)", the trigger
+    GCN 44142 designates EP260329b: its R = 18.4 went to EP260329a, which has no
+    source, and 44142 left it out."""
+    actions = aggregate_event(
+        gather_by_xref(44142, _fetch_from(EP260329B)), RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source_aliases == ("EP260329b",)
+    assert [e.circular_id for e in actions.extractions] == [44142, 44140]
+    assert [(p.obj_id, p.mag) for p in actions.photometry] == [("EP260329b", 18.4)]
+
+
+def test_a_circular_naming_only_the_trigger_number_is_the_events() -> None:
+    """GCN 42387, "EP/WXT 01709247295: GOTO optical afterglow candidate", names
+    no event; GCN 42388 designates trigger 01709247295 EP251023a. GOTO25ixt
+    stays a candidate of its own, now of EP251023a."""
+    db = {
+        42388: _rec(
+            42388,
+            "EP251023a",
+            "EP251023a: Einstein Probe detection of an X-ray transient",
+            "We report on the detection of an X-ray transient by the Wide-field X-ray Telescope "
+            "(WXT) on board the Einstein Probe (EP) mission, designated EP251023a. The transient "
+            "triggered EP-WXT (ID: 01709247295) at 2025-10-23T02:31:09 (UTC). The source is "
+            "spatially consistent with the counterpart reported in optical bands (Wortley et al. "
+            "GCN 42387).",
+        ),
+        42387: _rec(
+            42387,
+            None,
+            "EP/WXT 01709247295: GOTO optical afterglow candidate.",
+            "We report on optical observations with the Gravitational-wave Optical Transient "
+            "Observer (GOTO) in response to Einstein Probe alert 01709247295.\n\n"
+            "A new optical source, GOTO25ixt, is identified within the WXT 90% localisation "
+            "region with coordinates:\n\n"
+            "RA,DEC (J2000) =127.134217, 20.86431 | 08:28:32.21, +20:51:51.51\n\n"
+            "The source was initially detected with magnitude L = 18.57 ± 0.06 AB mag (+2.9h) "
+            "at 2025-10-23 05:25:22.\n",
+        ),
+    }
+    actions = aggregate_event(
+        gather_by_xref(42388, _fetch_from(db)), RegexExtractor(), default_instrument_id=4
+    )
+    assert actions.source_aliases == ("EP251023a",)
+    assert [e.circular_id for e in actions.extractions] == [42388, 42387]
+    assert [c.id for c in actions.candidate_sources] == ["GOTO25ixt"]
+    assert not any("left out" in c for c in actions.comments)
+
+
+def test_a_second_svom_id_for_the_events_grb_is_another_of_its_names() -> None:
+    """SVOM numbers its ECLAIRs and GRM triggers apart: GCN 42534 gives "GRB
+    251103A (SVOM burst-id sb25110301)", GCN 42552 "GRB 251103A (SVOM trigger
+    reference: sb25110302)", and 42552 was left out as about another object."""
+    eclairs = _rec(
+        42534,
+        "GRB 251103A",
+        "GRB 251103A: SVOM detection of a bright burst",
+        "At 2025-11-03T04:46:21 UTC (T0), SVOM/ECLAIRs triggered and located the gamma-ray "
+        "burst GRB 251103A (SVOM burst-id sb25110301).",
+    )
+    grm = _rec(
+        42552,
+        "GRB 251103A",
+        "GRB 251103A: SVOM/GRM observation",
+        "SVOM/GRM was triggered in-flight by a burst GRB 251103A (SVOM trigger reference: "
+        "sb25110302) at 2025-11-03T04:46:28.000 UTC (T0), which is also detected by "
+        "SVOM/ECLAIRs (Hu et al., GCN#42534).",
+    )
+    for records in ([eclairs, grm], [grm, eclairs]):
+        actions = aggregate_event(records, RegexExtractor(), default_instrument_id=4)
+        assert actions.source_aliases == ("GRB251103A", "sb25110301", "sb25110302")
+        assert len(actions.extractions) == 2
+        assert not any("left out" in c for c in actions.comments)
+
+
 # ---- GRB 261201A: two candidates in a 15-degree GBM box --------------------
 
 GRB261201A = {

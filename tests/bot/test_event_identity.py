@@ -630,6 +630,39 @@ def test_a_second_name_in_a_family_the_event_already_has_is_not_an_alias() -> No
     assert actions.source_aliases == ("GRB261221A", "EP261221a")
 
 
+def test_a_trigger_number_names_the_ep_event_another_circular_pairs_it_with() -> None:
+    # Circular 3's body names the wrong EP event beside the right trigger number
+    # (GCN 44140); only a circular that states the EP name pairs the number.
+    stub = _Stub(c3={"event": Event(event_name="EP261219b")})
+    pairing = _rec(
+        1,
+        "EP261220a: Einstein Probe detection",
+        "EP261220a",
+        "designated EP261220a. The transient triggered EP-WXT (ID: 01709323380).",
+    )
+    numbered = _rec(
+        3,
+        "EP-WXT trigger 01709323380: NOT upper limits",
+        None,
+        "We observed the field of EP261219b (Trigger ID: 01709323380).",
+    )
+    actions = aggregate_event([pairing, numbered], stub)
+    assert actions.source_aliases == ("EP261220a",)
+    assert [e.circular_id for e in actions.extractions] == [1, 3]
+
+    # A guess pairs nothing: GCN 44706's "EP01709266106 (EP260526a?)" was wrong,
+    # GCN 44709 found that trigger no real source.
+    guess = _rec(
+        1,
+        "EP-WXT trigger 01709323380 (EP261220a?): LCO upper limits",
+        "EP261220a",
+        "We observed the field of EP-WXT trigger 01709323380 (EP261220a?).",
+    )
+    actions = aggregate_event([guess, numbered], stub)
+    assert [e.circular_id for e in actions.extractions] == [1]
+    assert any("GCN 3 (EP261219b)" in c for c in actions.comments)
+
+
 def test_a_seed_naming_two_bursts_is_about_the_one_its_event_id_names() -> None:
     actions = aggregate_event(
         [_rec(1, "IPN triangulation of GRB 261219E and GRB 261219F", "GRB 261219F")], _Stub()

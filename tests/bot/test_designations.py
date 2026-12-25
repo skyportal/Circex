@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
 
 from circex.bot.designations import (
@@ -13,6 +15,9 @@ from circex.bot.designations import (
     is_designation,
     is_gw_superevent,
     kind,
+    lacks_letter,
+    slip,
+    trigger_date,
 )
 from circex.bot.skyportal_map import _as_source_id
 
@@ -27,6 +32,10 @@ from circex.bot.skyportal_map import _as_source_id
         ("GRB 261221a", "GRB261221A"),
         ("grb261221A", "GRB261221A"),
         ("GRB 970228", "GRB970228"),
+        # The century written in (GCN 39969, GCN 40163) names the same trigger.
+        ("GRB20250327B", "GRB250327B"),
+        ("GRB 201221A", "GRB201221A"),
+        ("EP20250416a", "EP250416a"),
         # SVOM burst ids.
         ("SB26121801", "sb26121801"),
         # TNS: one letter upper, several lower, and SN -> AT from 2016 on.
@@ -45,6 +54,8 @@ from circex.bot.skyportal_map import _as_source_id
         ("IceCube 261123A", "IceCube-261123A"),
         ("GW170817", "GW170817"),
         ("FRB 20190520b", "FRB20190520B"),
+        # TNS names an FRB by its full date; "FRB 250316A" (GCN 39853) is FRB 20250316A.
+        ("FRB 250316A", "FRB20250316A"),
         # Anything else is only compacted.
         ("GRB 261218.48", "GRB261218.48"),
         ("Swift J1644+57", "SwiftJ1644+57"),
@@ -77,6 +88,11 @@ def test_running_text_needs_a_real_designation() -> None:
         "AT2016hgs",
     ]
     assert find_designations("SVOM trigger sb26121801 is not a GRB") == ["sb26121801"]
+    assert find_designations("GRB20250327B: 45th Parallel Observatory upper limit") == [
+        "GRB250327B"
+    ]
+    assert find_designations("EP20250416a: Swift/XRT counterpart detection") == ["EP250416a"]
+    assert find_designations("FRB 250316A and FRB 20250316A") == ["FRB20250316A"]
 
 
 def test_kinds() -> None:
@@ -150,3 +166,34 @@ def test_a_name_needs_letters_and_digits() -> None:
 )
 def test_gw_superevents_are_told_from_other_triggers(designation: str, gw: bool) -> None:
     assert is_gw_superevent(designation) is gw
+
+
+@pytest.mark.parametrize(
+    ("written", "meant", "how"),
+    [
+        ("GRB 270713A", "GRB 250713A", "digit"),  # GCN 41112
+        ("EP260626a", "EP260526a", "digit"),  # GCN 44732's eventId
+        ("EP251102", "EP251102a", "letter"),  # GCN 42544
+        ("EP 250317B", "GRB 250317B", "prefix"),  # GCN 39759
+        # Not slips: another burst of the day, another counter, no date at all.
+        ("GRB 261221B", "GRB 261221A", None),
+        ("sb25110302", "sb25110301", None),
+        ("GRB 202503", "GRB 250327B", None),
+        ("GRB250713A", "GRB250713A", None),
+    ],
+)
+def test_slips_of_the_pen(written: str, meant: str, how: str | None) -> None:
+    assert slip(written, meant) == how
+
+
+def test_trigger_date() -> None:
+    assert trigger_date("GRB 250713A") == date(2025, 7, 13)
+    assert trigger_date("EP251102") == date(2025, 11, 2)
+    assert trigger_date("GRB 202503") is None  # no month 25
+    assert trigger_date("AT2026alij") is None
+
+
+def test_an_ep_name_needs_its_letter() -> None:
+    assert lacks_letter("EP251102")  # GCN 42544's "EP251102.890", cut short
+    assert not lacks_letter("EP251102a")
+    assert not lacks_letter("GRB 970228")  # a GRB needed no letter before 2010
