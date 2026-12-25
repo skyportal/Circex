@@ -1043,7 +1043,9 @@ def test_the_gbm_centroid_is_not_a_source() -> None:
 def test_each_candidate_becomes_its_own_source() -> None:
     actions = _grb261201a_actions()
     candidates = {c.id: (round(c.ra, 4), round(c.dec, 4)) for c in actions.candidate_sources}
-    assert candidates == {"AT2026alij": (2.7626, -51.0537), "AT2026alhu": (14.297, -36.5905)}
+    # AT2026alhu is where GCN 46404 places it after its name, which T80S restates
+    # to the same 0.3 arcsec (GCN 46425); the earlier statement holds the tie.
+    assert candidates == {"AT2026alij": (2.7626, -51.0537), "AT2026alhu": (14.2971, -36.5905)}
 
 
 def test_each_candidate_carries_its_own_photometry() -> None:
@@ -1080,18 +1082,21 @@ def test_a_multi_candidate_report_seeded_alone_still_splits_by_paragraph() -> No
     """GCN 46404 is the first circular naming the candidates; the stream sees it
     with only the GBM circular behind it.
 
-    The extractor reads one position from it, in AT2026alij's paragraph, so only
-    that candidate can be created yet. AT2026alhu's points are still its own and
-    wait for a position rather than landing on the GRB.
+    The extractor reads one position from it, in AT2026alij's paragraph; the
+    other, "GOTO26nca/AT2026alhu (RA,Dec = 14.297061, -36.5905)", places
+    AT2026alhu by its name. Each candidate is created with its own points, and
+    none land on the GRB.
     """
     actions = aggregate_event(
         [GRB261201A[46404], GRB261201A[46395]], _StatedError(), default_instrument_id=4
     )
     assert actions.source is None
-    assert [c.id for c in actions.candidate_sources] == ["AT2026alij"]
+    assert [(c.id, c.ra) for c in actions.candidate_sources] == [
+        ("AT2026alij", 2.762596),
+        ("AT2026alhu", 14.297061),
+    ]
     assert {p.obj_id for p in actions.photometry} == {"AT2026alij", "AT2026alhu"}
-    assert any("Candidate AT2026alhu not created" in c for c in actions.comments)
-    assert _photometry_ids(_plan(actions)) == {"AT2026alij"}
+    assert _photometry_ids(_plan(actions)) == {"AT2026alij", "AT2026alhu"}
 
 
 # ---- IceCube-261123A: the candidate's point is not the neutrino's -------------
@@ -1562,8 +1567,22 @@ GRB250818B = {
     ),
 }
 
+GRB250818B_XRT = _rec(
+    41407,
+    "GRB 250818B",
+    "GRB 250818B: Swift-XRT afterglow detection",
+    "Swift-XRT has performed follow-up observations of GRB 250818B.\n\n"
+    "An uncatalogued X-ray source is detected and is above the RASS 3-sigma upper limit at "
+    "this position, and is therefore likely the GRB afterglow.  The position of this source "
+    "is RA, Dec=46.0552, -3.1251 which is equivalent to:\n\n"
+    "RA (J2000): 03h 04m 13.24s\nDec(J2000): -03d 07' 30.24\"\n\n"
+    "with an uncertainty of 3.6 arcsec (radius, 90% confidence). The position is also "
+    "consistent with the fading optical counterpart candidate GOTO25fzq/AT 2025ukm reported "
+    "by GOTO (GCN Circ. 41406).",
+)
+
 # The seed: its subject and its first sentence name the afterglow GOTO25fzq,
-# whose only position (GOTO's table) the extractor does not read.
+# which GOTO's table places 4 arcsec from the X-ray position.
 GRB250818B_SEED = _rec(
     41431,
     "GRB 250818B",
@@ -1584,8 +1603,8 @@ GRB250818B_SEED = _rec(
 
 
 def test_the_afterglows_rows_go_to_the_event_not_to_a_name_with_no_source() -> None:
-    """GCN 41431's g' and r' points went to GOTO25fzq, which no circular gives a
-    position the extractor reads, so nothing was created for them."""
+    """GCN 41431's g' and r' points went to GOTO25fzq, a name with no source of
+    its own; the circulars call it the burst's afterglow, so they are the burst's."""
     actions = aggregate_event(
         [GRB250818B_SEED, *GRB250818B.values()], RegexExtractor(), default_instrument_id=4
     )
@@ -1593,22 +1612,91 @@ def test_the_afterglows_rows_go_to_the_event_not_to_a_name_with_no_source() -> N
     assert actions.candidate_sources == ()
     mags = {(p.obj_id, p.altdata["circex_circular_id"], p.mag) for p in actions.photometry}
     assert {("GRB250818B", 41431, 21.39), ("GRB250818B", 41431, 21.58)} <= mags
-    # GOTO's own discovery point goes with them.
-    assert ("GRB250818B", 41406, 18.71) in mags
+    # GOTO's own discovery points go with them, its second epoch included.
+    assert {("GRB250818B", 41406, 18.71), ("GRB250818B", 41406, 19.49)} <= mags
     assert "GOTO25fzq" in actions.source_aliases
     assert _photometry_ids(_plan(actions)) == {"GRB250818B"}
 
 
+def test_an_afterglow_placed_off_the_x_ray_position_is_still_the_event() -> None:
+    """GOTO's table places GOTO25fzq 4 arcsec from the XRT position (GCN 41407),
+    too far for the same-position fold. Called the afterglow outright (GCN
+    41431), it stayed a source of its own that took the burst's light curve;
+    its position is the event's, and the better one."""
+    actions = aggregate_event(
+        [GRB250818B_SEED, GRB250818B[41405], GRB250818B[41406], GRB250818B_XRT],
+        RegexExtractor(),
+        default_instrument_id=4,
+    )
+    assert actions.candidate_sources == ()
+    assert actions.source is not None and actions.source.id == "GRB250818B"
+    assert (round(actions.source.ra, 5), round(actions.source.dec, 5)) == (46.05633, -3.12523)
+    assert {p.obj_id for p in actions.photometry} == {"GRB250818B"}
+
+
 def test_a_candidate_counterpart_alone_stays_a_candidate() -> None:
     """GOTO's own circular calls GOTO25fzq a candidate; seeded alone, nothing ties
-    its point to the burst."""
+    its points to the burst, and its table places it as a source of its own."""
     actions = aggregate_event(
         [GRB250818B[41406], GRB250818B[41405]], RegexExtractor(), default_instrument_id=4
     )
     assert actions.source is None
-    assert {p.obj_id for p in actions.photometry} == {"GOTO25fzq"}
+    assert [(c.id, round(c.ra, 5), round(c.dec, 5)) for c in actions.candidate_sources] == [
+        ("GOTO25fzq", 46.05633, -3.12523)
+    ]
+    assert sorted((p.obj_id, p.mag) for p in actions.photometry) == [
+        ("GOTO25fzq", 18.71),
+        ("GOTO25fzq", 19.49),
+    ]
     assert actions.event_counterparts == ()
     assert "GOTO25fzq" not in actions.source_aliases
+
+
+# ---- GRB 260607A: a candidate placed only by its table -----------------------
+
+GRB260607A = {
+    44855: _rec(
+        44855,
+        "GRB 260607A",
+        "GRB 260607A: Fermi GBM Final Real-time Localization",
+        "At 12:49:18 UT on 7 Jun 2026, the Fermi Gamma-ray Burst Monitor (GBM) triggered and "
+        "located GRB 260607A (trigger 802529363.702736 / 260607534).\n\n"
+        "The on-ground calculated location, using the Fermi GBM trigger data, is RA = 304.2, "
+        "Dec = 36.5 (J2000 degrees, equivalent to J2000 20h 16m, 36d 30'), with a statistical "
+        "uncertainty of 7.3 degrees.",
+    ),
+    44864: _rec(
+        44864,
+        "GRB 260607A",
+        "GRB 260607A: GOTO tentative optical counterpart candidate GOTO26fqf / AT2026ong",
+        "Targeted observations from GOTO-N covering the localisation area began at 2026-06-07 "
+        "23:38:04 UT, (+10.81h post trigger) and continued through to 2026-06-08 03:49:33 UT "
+        "(+15.0h post trigger).\n\n"
+        "We identify one candidate optical counterpart contained within the 90% probability "
+        "contour:\n\n\n"
+        "+--------------------------------------------------------------------------+\n\n"
+        "|  Internal name |  IAU name  | RA (J2000) |  dec (J2000) |       AB mag      |\n\n"
+        "+--------------------------------------------------------------------------+\n\n\n"
+        "|    GOTO26fqf   |  AT2026ong | 314.468601 |  34.277287  | 19.54 ± 0.10 |\n\n\n"
+        "+--------------------------------------------------------------------------+\n\n\n"
+        "GOTO26fqf / AT2026ong was detected in 3 epochs with magnitudes of L = 19.54 ± 0.10 "
+        "(t0 + 12.1h), L = 19.83 ± 0.14 (t0 + 13.4h) and L = 19.84 ± 0.14 (t0 + 14.7h).",
+    ),
+}
+
+
+def test_a_candidate_placed_only_by_its_table_gets_its_own_source() -> None:
+    """GCN 44864's table names no band, so AT2026ong's light curve is read from
+    the prose and its position only from the table, which nothing carried. Its
+    points and its host redshift (GCN 44876) waited on a source that never came."""
+    actions = aggregate_event(
+        [GRB260607A[44864], GRB260607A[44855]], _StatedError(), default_instrument_id=4
+    )
+    assert actions.source is None
+    assert [(c.id, c.ra, c.dec) for c in actions.candidate_sources] == [
+        ("AT2026ong", 314.468601, 34.277287)
+    ]
+    assert _photometry_ids(_plan(actions)) == {"AT2026ong"}
 
 
 # ---- GRB 260310A: a counterpart's rows after a restart ------------------------

@@ -13,6 +13,7 @@ Mag-system inference rules (matching docs/labeling_spec.md):
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Final
@@ -838,6 +839,8 @@ def _classify_pipe_columns(cells: list[str]) -> dict[int, str]:
         t = tok.lower()
         if "filter" in t or t == "band":
             roles[i] = "filter"
+        elif re.fullmatch(r"filt\.?", t):
+            roles[i] = "filt"
         elif re.search(r"mag[\s_.-]*err|(?<![a-z])err", t):
             # Checked BEFORE "mag": a "MagErr" column would otherwise classify as
             # a second mag column and overwrite the real one (ZTF/GROWTH template).
@@ -850,12 +853,15 @@ def _classify_pipe_columns(cells: list[str]) -> dict[int, str]:
             roles[i] = "mag"
         elif re.search(r"\bra\b", t):
             roles[i] = "ra"
-        elif re.search(r"\bdec\b", t):
+        elif re.search(r"\bdecl?\b", t):
             roles[i] = "dec"
         elif "name" in t and not re.search(r"telescope|instrument|observatory|facility", t):
             # The IAU designation is the object's name; a survey's internal one
-            # is an alias for it, so the two columns are kept apart.
-            roles[i] = "iau_name" if re.search(r"\biau\b|\btns\b", t) else "name"
+            # is an alias for it, so the two columns are kept apart. DECam heads
+            # the TNS one "ATNAME" and Rubin "tnsName" (GCN 39934, 43257).
+            roles[i] = "iau_name" if re.search(r"\biau\b|\btns|\bat[\s_]*name\b", t) else "name"
+        elif re.fullmatch(r"(?:internal[\s_]*|source[\s_]*)?id(?:[\s_].*)?", t):
+            roles[i] = "id"
         elif re.fullmatch(r"m?jd(\s*[\(\[].*)?", t):
             # A bare number rather than a written date: Swope heads it JD, the
             # Kinder tables MJD. Which of the two it is comes from the value.
@@ -878,6 +884,21 @@ def _classify_pipe_columns(cells: list[str]) -> dict[int, str]:
             roles[i] = "rel_mid"
         elif re.search(r"mid-?time|date|\but\b|utc", t):
             roles[i] = "abs_time"
+    # Two headers mean one thing only in a candidate table, one naming its
+    # objects or placing them. An "id" beside a TNS name or a position is the
+    # survey's own name for the row's object ("ZTF25aaffzpx | AT 2025baz", GCN
+    # 39228); elsewhere it numbers the observations. ZTF heads each candidate's
+    # band "Filt" (GCN 42677), and read as no filter at all every row took the
+    # band the prose names last. MASTER heads its logs "Filt." too, but those
+    # list a limit per field tiled across an error box (2230 of them for
+    # S250206dm, GCN 39259), not measurements of the transient, and stay unread.
+    candidate_table = "iau_name" in roles.values() or {"ra", "dec"} <= set(roles.values())
+    for i, role in list(roles.items()):
+        if role in ("id", "filt"):
+            if candidate_table:
+                roles[i] = "name" if role == "id" else "filter"
+            else:
+                del roles[i]
     return roles
 
 
@@ -916,48 +937,195 @@ def _offset_epoch(
     return epoch_from_offset(trigger_time, float(m.group("value")), unit)
 
 
-# "VT_B mag(AB)", "r-band mag", "Vmag": a column holding one band's magnitudes,
-# in a wide table that gives each band its own column instead of a filter
-# column. The band is whatever the header names before "mag".
+# "VT_B mag(AB)", "r-band mag", "Vmag", "R (AB mag)": a column holding one
+# band's magnitudes, in a wide table that gives each band its own column
+# instead of a filter column. The band is whatever the header names before "mag".
 _BAND_MAG_HEADER_RE = re.compile(
-    r"(?P<band>[^\s*|]+?)[\s_-]*(?:band[\s_-]*)?mag(?:nitude)?s?\b(?P<rest>.*)",
+    r"(?P<band>[^\s*|]+?)[\s_-]*(?:band[\s_-]*)?(?:\(\s*(?P<system>AB|Vega)\s+)?"
+    r"mag(?:nitude)?s?\b(?P<rest>.*)",
     re.IGNORECASE,
 )
+# "MAG_R" (DECam, GCN 39934), "mag_g" (GCN 39462), "mag_J" (GCN 41734): the band
+# after "mag". A colour column, "mag_r-mag_i", names two bands and no magnitude.
+_MAG_BAND_HEADER_RE = re.compile(
+    r"mag(?:nitude)?[\s_-]+(?P<band>[A-Za-z][A-Za-z']?)(?P<rest>\s*[(\[].*)?",
+    re.IGNORECASE,
+)
+# "g", "i": a bare band, which Rubin writes beside its "unc_g" (GCN 42707). Only
+# a band with an uncertainty column of its own is taken: a lone "z" heads a
+# redshift as often as a band.
+_BARE_BAND_HEADER_RE = re.compile(r"(?P<band>[A-Za-z][A-Za-z']?)(?P<rest>\s*[(\[].*)?")
+# An uncertainty column that names no band: it belongs to the band column before it.
+_GENERIC_ERROR_HEADER_RE = re.compile(
+    r"(?:mag(?:nitude)?[\s_.-]*)?(?:err(?:or)?|unc(?:ertainty)?)\.?|magerr|±|\+/-",
+    re.IGNORECASE,
+)
+# A capitalised header ("MAG_G | MAG_R | MAG_I | MAG_Z") does not say a band's
+# case. G and Z exist only as Sloan bands, so a table naming either uses Sloan's
+# r and i too, never Bessell's R and I.
+_SLOAN_ONLY_CAPITALS = frozenset({"G", "Z"})
 
 
-def _band_mag_columns(cells: list[str]) -> dict[int, tuple[str, MagSystem | None]]:
-    """Columns that each hold one band's magnitudes: index -> (filter, stated system)."""
-    columns: dict[int, tuple[str, MagSystem | None]] = {}
+@dataclass(frozen=True)
+class _BandColumn:
+    """One band's magnitudes in a wide table, with the columns that go with them."""
+
+    band: str
+    system: MagSystem | None
+    # Its own uncertainty column: "MAG_R_ERR", "unc_g", or a bare "Err" after it.
+    error_col: int | None = None
+    # Its own epoch column: Rubin times each band apart, "mjd_g" (GCN 43257).
+    epoch_col: int | None = None
+
+
+def _band_companion(cells: list[str], idx: int, band: str, pattern: str) -> int | None:
+    """The column whose header `pattern` names as `band`'s own, if any."""
+    b = re.escape(band)
+    own = re.compile(pattern.format(b=b), re.IGNORECASE)
+    return next(
+        (k for k, cell in enumerate(cells) if k != idx and own.fullmatch(cell.strip())),
+        None,
+    )
+
+
+_OWN_ERROR_HEADER = (
+    r"(?:mag(?:nitude)?[\s_-]*)?{b}[\s_-]*(?:mag[\s_-]*)?(?:err(?:or)?|unc(?:ertainty)?)"
+    r"|(?:unc(?:ertainty)?|err(?:or)?|e|sigma)[\s_-]*(?:mag[\s_-]*)?{b}"
+)
+_OWN_EPOCH_HEADER = r"m?jd[\s_-]*{b}|{b}[\s_-]*m?jd"
+
+
+def _error_column(cells: list[str], idx: int, band: str) -> int | None:
+    """The uncertainty column of the band column at `idx`: its own, or a bare one after it."""
+    own = _band_companion(cells, idx, band, _OWN_ERROR_HEADER)
+    if own is not None:
+        return own
+    following = cells[idx + 1].strip() if idx + 1 < len(cells) else ""
+    return idx + 1 if _GENERIC_ERROR_HEADER_RE.fullmatch(following) else None
+
+
+def _band_mag_columns(cells: list[str]) -> dict[int, _BandColumn]:
+    """Columns that each hold one band's magnitudes, by index."""
+    found: dict[int, tuple[str, MagSystem | None]] = {}
     for i, cell in enumerate(cells):
-        m = _BAND_MAG_HEADER_RE.fullmatch(cell.strip().strip("*").strip())
+        text = cell.strip().strip("*").strip()
+        m = _BAND_MAG_HEADER_RE.fullmatch(text) or _MAG_BAND_HEADER_RE.fullmatch(text)
+        bare = m is None and (m := _BARE_BAND_HEADER_RE.fullmatch(text)) is not None
         if m is None:
             continue
-        band = normalize_filter(m.group("band"))
-        if band not in _KNOWN_FILTERS:
+        raw = m.group("band")
+        if bare and _error_column(cells, i, raw) is None:
             continue
-        rest = m.group("rest")
+        stated = (m.groupdict().get("system") or "") + " " + (m.group("rest") or "")
         system: MagSystem | None = (
             "AB"
-            if re.search(r"\bAB\b", rest)
+            if re.search(r"\bAB\b", stated)
             else "Vega"
-            if re.search(r"\bVega\b", rest, re.I)
+            if re.search(r"\bVega\b", stated, re.I)
             else None
         )
-        columns[i] = (band, system)
+        found[i] = (raw, system)
+    capitals = [raw for i, (raw, _) in found.items() if cells[i] == cells[i].upper()]
+    sloan = bool(_SLOAN_ONLY_CAPITALS & set(capitals))
+    columns: dict[int, _BandColumn] = {}
+    for i, (raw, system) in found.items():
+        band = normalize_filter(raw.lower() if sloan and raw in capitals and len(raw) == 1 else raw)
+        if band not in _KNOWN_FILTERS:
+            continue
+        epoch_col = _band_companion(cells, i, raw, _OWN_EPOCH_HEADER)
+        columns[i] = _BandColumn(band, system, _error_column(cells, i, raw), epoch_col)
     return columns
 
 
 # "+----+" / "+===+" frame lines of ASCII-boxed tables (no "|" in them), which
 # would otherwise terminate the data-row scan before the first row is reached.
 _PIPE_FRAME_RE = re.compile(r"^\s*\+[-=+\s]*\+?\s*$")
+# The same frame after a word processor: ZTF's "±–––––-+" (GCN 39639), whose
+# "+-" became a plus-minus sign and whose hyphens became en dashes.
+_TYPESET_FRAME_RE = re.compile(r"^\s*[+±][-=+\s–—]*[+±]?\s*$")
 
 
-def _decimal_degrees(cell: str | None) -> float | None:
-    """A coordinate cell as decimal degrees, or None when it is not one."""
-    if not cell:
+def _is_frame(line: str) -> bool:
+    """A box-drawing line inside a pipe table, which neither ends it nor is a row.
+
+    parse_pipe_candidate_with_span keeps to the plain frame. It makes its one row
+    the circular's own position, and the typeset tables are the ZTF neutrino
+    template's, whose lone row is as often a quasar the circular rules out
+    ("IceCube-250309A: No candidates", GCN 39638); a row read here places only
+    the candidate it names.
+    """
+    return bool(_PIPE_FRAME_RE.match(line) or _TYPESET_FRAME_RE.match(line))
+
+
+# "03:04:13.52", "-03:07:30.82" (GOTO, GCN 41406), "03h 47m 22.56s", "-74d 14' 45.7\""
+# (Swift-XRT), "11 09 55.90": a sexagesimal cell, hours for RA and degrees for Dec.
+_SEXAGESIMAL_CELL_RE = re.compile(
+    r"(?P<sign>[+\-−]?)\s*(?P<a>\d{1,3})\s*(?:[hd°:]\s*|\s+)"
+    r"(?P<b>\d{1,2})\s*(?:[m'′’:]\s*|\s+)"
+    r"(?P<c>\d{1,2}(?:\.\d+)?)\s*[s\"″”]?"
+)
+
+
+def _cell_degrees(cell: str | None, *, ra: bool) -> float | None:
+    """A coordinate cell as decimal degrees, decimal or sexagesimal, or None.
+
+    Read only as decimal, every GOTO candidate table, which writes its
+    positions sexagesimal, left its candidates with no position and their
+    photometry with nowhere to go (GCN 41406).
+    """
+    text = (cell or "").strip()
+    if (decimal := re.fullmatch(r"[+\-]?\d{1,3}(?:\.\d+)?", text)) is not None:
+        value = float(decimal.group())
+    elif (m := _SEXAGESIMAL_CELL_RE.fullmatch(text)) is not None:
+        whole, minutes, seconds = int(m.group("a")), int(m.group("b")), float(m.group("c"))
+        if minutes >= 60 or seconds >= 60 or (ra and (whole >= 24 or m.group("sign"))):
+            return None
+        value = (whole + minutes / 60 + seconds / 3600) * (15 if ra else 1)
+        if m.group("sign") in ("-", "−"):
+            value = -value
+    else:
         return None
-    m = re.fullmatch(r"([+-]?\d{1,3}(?:\.\d+)?)", cell.strip())
-    return float(m.group(1)) if m else None
+    return value if (0 <= value < 360 if ra else -90 <= value <= 90) else None
+
+
+def _cell_position(by: dict[str, str]) -> tuple[float, float] | None:
+    """A row's own position from its RA and Dec cells, both or neither."""
+    ra = _cell_degrees(by.get("ra"), ra=True)
+    dec = _cell_degrees(by.get("dec"), ra=False)
+    return (ra, dec) if ra is not None and dec is not None else None
+
+
+# The columns that say which object a candidate table's row is.
+_IDENTITY_ROLES = frozenset({"iau_name", "name", "ra", "dec"})
+
+
+def _row_identity(
+    cells: list[str], roles: dict[int, str]
+) -> tuple[str | None, list[str], tuple[float, float] | None]:
+    """(object name, its other names, its position) from a candidate table's row.
+
+    A table listing several candidates gives each row its own object; without
+    carrying that, two candidates' magnitudes would land on one light curve.
+    A row may carry both an internal and an IAU designation, in separate
+    columns, and either may be blank. The IAU name is the object's; a survey's
+    internal name becomes an alias for it, and stands in when there is no IAU
+    name yet, which is common for a fresh candidate. A cell of dashes ("--",
+    "–––-") holds no name, and a footnote mark is not part of one
+    ("ZTF25aceekrn*", GCN 42677).
+    """
+
+    def _named(role: str) -> list[str]:
+        return [
+            cells[idx].strip().rstrip("*†‡").strip()
+            for idx in sorted(roles)
+            if roles[idx] == role and idx < len(cells) and re.search(r"\w", cells[idx])
+        ]
+
+    named = _named("iau_name") + _named("name")
+    object_name = named[0] if named else None
+    aliases = [n for n in named if n != object_name]
+    by = {role: cells[idx] for idx, role in roles.items() if idx < len(cells)}
+    return object_name, aliases, _cell_position(by)
 
 
 # A Julian Date is about 2.4 million; a Modified one is five figures. Nothing
@@ -1076,18 +1244,31 @@ def _row_times(cells: list[str], roles: dict[int, str], clock: _TableClock) -> d
     return by
 
 
+def _cell_number(cells: list[str], idx: int) -> float | None:
+    """The bare number a cell holds ("0.03"), or None ("N/A", "-", a missing cell)."""
+    stated = re.fullmatch(r"\d+(?:\.\d+)?", cells[idx].strip()) if idx < len(cells) else None
+    return float(stated.group()) if stated else None
+
+
 def _parse_wide_row(
     cells: list[str],
     roles: dict[int, str],
-    bands: dict[int, tuple[str, MagSystem | None]],
+    bands: dict[int, _BandColumn],
     clock: _TableClock,
 ) -> list[PhotometryExt]:
-    """One row per band column of a wide table line, all at the line's epoch."""
-    epoch = _pipe_row_epoch(_row_times(cells, roles, clock), clock)
+    """One row per band column of a wide table line, each under its own band.
+
+    Rows are at the line's epoch unless the band has an epoch column of its
+    own. Read as one magnitude column, KMTNet's "R (AB mag) | I (AB mag)"
+    posted each candidate's I value as its R (GCN 42867).
+    """
+    line_epoch = _pipe_row_epoch(_row_times(cells, roles, clock), clock)
+    object_name, aliases, position = _row_identity(cells, roles)
     rows: list[PhotometryExt] = []
-    for idx, (band, system) in bands.items():
+    for idx, column in bands.items():
         if idx >= len(cells):
             continue
+        band = column.band
         # Some circulars arrive with the plus-minus sign lost to U+FFFD, and
         # some type it "+/" with the minus dropped ("17.51 +/0.01").
         cell = re.sub(r"\+/(?![-\u2212])", "\u00b1", cells[idx].replace("\ufffd", "\u00b1"))
@@ -1097,16 +1278,25 @@ def _parse_wide_row(
         mag, err, limit = parsed
         if any(v is not None and not _plausible_mag(band, v) for v in (mag, limit)):
             continue
+        if err is None and mag is not None and column.error_col is not None:
+            err = _cell_number(cells, column.error_col)
+        epoch = line_epoch
+        if column.epoch_col is not None and column.epoch_col < len(cells):
+            epoch = _epoch_from_number(cells[column.epoch_col]) or line_epoch
         rows.append(
             PhotometryExt(
                 filter=band,
                 mag=mag,
                 mag_error=err,
                 limiting_mag=limit,
-                mag_system=system or infer_mag_system(band),
+                mag_system=column.system or infer_mag_system(band),
                 bandpass=infer_bandpass(band),
                 obs_mjd=epoch[0] if epoch else None,
                 obs_time=epoch[1] if epoch else None,
+                object_name=object_name,
+                object_aliases=aliases,
+                ra=position[0] if position else None,
+                dec=position[1] if position else None,
             )
         )
     return rows
@@ -1146,25 +1336,7 @@ def _parse_pipe_row(
     if mag is None and limit is None:
         return None
 
-    # A table listing several candidates gives each row its own object; without
-    # carrying that, two candidates' magnitudes would land on one light curve.
-    # A row may carry both an internal and an IAU designation, in separate
-    # columns, and either may be blank. The IAU name is the object's; a survey's
-    # internal name becomes an alias for it, and stands in when there is no IAU
-    # name yet, which is common for a fresh candidate.
-    def _named(role: str) -> list[str]:
-        return [
-            cells[idx].strip()
-            for idx in sorted(roles)
-            if roles[idx] == role and idx < len(cells) and cells[idx].strip()
-        ]
-
-    iau, internal = _named("iau_name"), _named("name")
-    named = iau + internal
-    object_name: str | None = named[0] if named else None
-    object_aliases = [n for n in named if n != object_name]
-    row_ra = _decimal_degrees(by.get("ra"))
-    row_dec = _decimal_degrees(by.get("dec"))
+    object_name, object_aliases, position = _row_identity(cells, roles)
     # Filter: "Rc (Vega)" -> "Rc" -> R. Require a recognized, mappable filter.
     # A candidate table names no band per row -- it states one in prose for the
     # whole circular -- so that is accepted in place of a column.
@@ -1192,9 +1364,105 @@ def _parse_pipe_row(
         obs_time=obs_time,
         object_name=object_name,
         object_aliases=object_aliases,
-        ra=row_ra,
-        dec=row_dec,
+        ra=position[0] if position else None,
+        dec=position[1] if position else None,
     )
+
+
+def _table_end(lines: list[str], header: int) -> int:
+    """The index just past the last line of the pipe table headed at `header`."""
+    j = header + 1
+    while j < len(lines):
+        if not lines[j].strip():
+            # Some templates space their rows out. A blank run only ends the
+            # table when nothing table-shaped follows it.
+            k = j
+            while k < len(lines) and not lines[k].strip():
+                k += 1
+            if k < len(lines) and ("|" in lines[k] or _is_frame(lines[k])):
+                j = k
+                continue
+            break
+        if "|" not in lines[j] and not _is_frame(lines[j]):
+            break
+        j += 1
+    return j
+
+
+def _aligned_cells(line: str, header_line: str, width: int) -> list[str]:
+    """A row's cells under the header's columns.
+
+    GOTO's template gives a candidate's later epoch a row of its own whose
+    name and coordinates are left blank by indenting it to its first filled
+    column (GCN 41406):
+
+        Name       | RA(J2000)   | Dec(J2000)   |  T-T0 (h) |  Filter | Mag (AB)
+        GOTO25fzq  | 03:04:13.52 | -03:07:30.82 |    0.54   |  L      | 18.71 ± 0.14
+                                                |    1.67   |  L      | 19.49 ± 0.18
+
+    Split on "|" alone, its offset, filter and magnitude fall under Name, RA and
+    Dec and the row is lost. The header's bars up to the row's first one count
+    the columns it leaves blank.
+    """
+    cells = _pipe_cells(line)
+    if (
+        len(cells) >= width
+        or header_line.lstrip().startswith("|")
+        or not re.match(r"[ \t]+\|", line)
+    ):
+        return cells
+    bar = line.expandtabs().index("|")
+    skipped = sum(1 for at, ch in enumerate(header_line.expandtabs()) if ch == "|" and at <= bar)
+    return [""] * min(skipped, width - len(cells)) + cells
+
+
+def _split_position_cell(cells: list[str], roles: dict[int, str], width: int) -> list[str]:
+    """Cells with an RA cell that holds both coordinates split under RA and Dec.
+
+    GOTO's "| GOTO25aeb | AT2025bar | 11:22:43.66, -45:34:28.58 | 20.32 +/- 0.15 |"
+    (GCN 39215) puts Dec in the RA column, which shifts the magnitude under Dec.
+    """
+    ra = next((k for k, role in roles.items() if role == "ra"), None)
+    if ra is None or roles.get(ra + 1) != "dec" or len(cells) != width - 1 or ra >= len(cells):
+        return cells
+    parts = [p for p in re.split(r"\s*,\s*", cells[ra].strip()) if p]
+    if (
+        len(parts) == 2
+        and _cell_degrees(parts[0], ra=True) is not None
+        and _cell_degrees(parts[1], ra=False) is not None
+    ):
+        return [*cells[:ra], *parts, *cells[ra + 1 :]]
+    return cells
+
+
+def _table_rows(
+    lines: list[str], header: int, end: int, roles: dict[int, str]
+) -> Iterator[tuple[int, list[str]]]:
+    """(line index, cells) for each data row of the pipe table headed at `header`.
+
+    A candidate table leaves a row's name and position blank when it is a
+    further measurement of the object above it (GCN 41406's second GOTO epoch):
+    those cells are carried down, so the row stays that object's.
+    """
+    width = len(_pipe_cells(lines[header]))
+    identity = [k for k, role in roles.items() if role in _IDENTITY_ROLES]
+    named = any(roles[k] in ("iau_name", "name") for k in identity)
+    above: list[str] | None = None
+    for j in range(header + 1, end):
+        # Blank lines and ASCII box frames sit inside a table without "|".
+        if "|" not in lines[j]:
+            continue
+        cells = _pipe_cells(lines[j])
+        if _is_separator_row(cells):
+            continue
+        cells = _split_position_cell(_aligned_cells(lines[j], lines[header], width), roles, width)
+        if named and above is not None and not any(k < len(cells) and cells[k] for k in identity):
+            cells = [
+                above[k] if k in identity and k < len(above) else cell
+                for k, cell in enumerate(cells)
+            ]
+        above = cells
+        yield j, cells
 
 
 def parse_pipe_table_with_spans(
@@ -1219,20 +1487,14 @@ def parse_pipe_table_with_spans(
         return t0[0]
 
     def table_rows(
-        start: int,
+        header: int,
         end: int,
         roles: dict[int, str],
-        bands: dict[int, tuple[str, MagSystem | None]],
+        bands: dict[int, _BandColumn],
         clock: _TableClock,
     ) -> list[tuple[PhotometryExt, Span]]:
         out: list[tuple[PhotometryExt, Span]] = []
-        for j in range(start, end):
-            # Blank lines and ASCII box frames sit inside a table without "|".
-            if "|" not in lines[j]:
-                continue
-            cells = _pipe_cells(lines[j])
-            if _is_separator_row(cells):
-                continue
+        for j, cells in _table_rows(lines, header, end, roles):
             if bands:
                 parsed = _parse_wide_row(cells, roles, bands, clock)
             else:
@@ -1256,12 +1518,13 @@ def parse_pipe_table_with_spans(
             continue
         header = _pipe_cells(lines[i])
         roles = _classify_pipe_columns(header)
+        bands = {} if "filter" in roles.values() else _band_mag_columns(header)
         # Header needs a mag or limit column plus at least one more recognized column
-        # (filter / time) — guards against a stray prose line with a "|".
-        if not {"mag", "limit"} & set(roles.values()) or len(roles) < 2:
+        # (filter / time) — guards against a stray prose line with a "|". A band
+        # column is a magnitude column: Rubin heads its own "g | unc_g" (GCN 42707).
+        if not ({"mag", "limit"} & set(roles.values()) or bands) or len(roles) + len(bands) < 2:
             i += 1
             continue
-        bands = {} if "filter" in roles.values() else _band_mag_columns(header)
         rel_unit = next((_header_unit(header[k]) for k, r in roles.items() if r == "rel_mid"), None)
         relative = bool({"rel_mid", "rel_hours"} & set(roles.values()))
         exposure_col = next(
@@ -1280,24 +1543,10 @@ def parse_pipe_table_with_spans(
             exposure_unit=_header_unit(header[exposure_col]) if exposure_col is not None else None,
             corroborated=relative and _corroborated(text, t0_here),
         )
-        j = i + 1
-        while j < len(lines):
-            if not lines[j].strip():
-                # Some templates space their rows out. A blank run only ends the
-                # table when nothing table-shaped follows it.
-                k = j
-                while k < len(lines) and not lines[k].strip():
-                    k += 1
-                if k < len(lines) and ("|" in lines[k] or _PIPE_FRAME_RE.match(lines[k])):
-                    j = k
-                    continue
-                break
-            if "|" not in lines[j] and not _PIPE_FRAME_RE.match(lines[j]):
-                break
-            j += 1
-        table = table_rows(i + 1, j, roles, bands, clock)
+        j = _table_end(lines, i)
+        table = table_rows(i, j, roles, bands, clock)
         if relative and trigger_time is None and clock.trigger_time is not None:
-            untied = table_rows(i + 1, j, roles, bands, replace(clock, trigger_time=None))
+            untied = table_rows(i, j, roles, bands, replace(clock, trigger_time=None))
             if _offsets_precede_the_observations(
                 text, offsets[i], clock.trigger_time, table, untied
             ):
@@ -1421,6 +1670,45 @@ def parse_pipe_candidate_with_span(text: str) -> tuple[list[str], float, float, 
             return hits[0]
         i = max(j, i + 1)
     return None
+
+
+def parse_table_positions_with_spans(text: str) -> list[tuple[list[str], float, float, Span]]:
+    """(names, ra, dec, span of row) for each candidate a pipe table names and places.
+
+    Every name the row gives is kept, the IAU one first, and positions are read
+    decimal or sexagesimal. A row is read whether or not its magnitude can be:
+    GOTO's "| GOTO26fqf | AT2026ong | 314.468601 | 34.277287 | 19.54 ± 0.10 |"
+    (GCN 44864) names no band, which only the prose gives, so the candidate's
+    light curve comes from the prose and its position only from here.
+    """
+    lines = text.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    found: list[tuple[list[str], float, float, Span]] = []
+    i = 0
+    while i < len(lines):
+        if "|" not in lines[i]:
+            i += 1
+            continue
+        roles = _classify_pipe_columns(_pipe_cells(lines[i]))
+        values = set(roles.values())
+        if not ({"ra", "dec"} <= values and {"iau_name", "name"} & values):
+            i += 1
+            continue
+        j = _table_end(lines, i)
+        for k, cells in _table_rows(lines, i, j, roles):
+            name, aliases, position = _row_identity(cells, roles)
+            if name is None or position is None:
+                continue
+            names = [name, *aliases]
+            if any(seen == names and (ra, dec) == position for seen, ra, dec, _ in found):
+                continue  # a further epoch of the row above
+            row_text = lines[k].rstrip("\r\n")
+            span = Span(start=offsets[k], end=offsets[k] + len(row_text), snippet=row_text)
+            found.append((names, position[0], position[1], span))
+        i = max(j, i + 1)
+    return found
 
 
 # ---- Fixed-width "Date UTstart t-T0 Exp. Filter Mag Err. UL" tables ----

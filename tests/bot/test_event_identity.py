@@ -315,9 +315,13 @@ def test_a_multi_candidate_report_lends_nothing_to_the_event() -> None:
         _rec(2, "GRB 261201A: XRT afterglow position", "GRB 261201A"),
     ]
     actions = aggregate_event(records, stub, default_instrument_id=1)
-    # The event's position comes from the other circular, not the report.
+    # The event's position comes from the other circular, not the report. Each
+    # candidate is placed by the coordinates after its own name (GCN 46404).
     assert actions.source is not None and actions.source.ra == 150.0
-    assert [(c.id, c.ra) for c in actions.candidate_sources] == [("AT2026aaa", 10.0)]
+    assert [(c.id, c.ra) for c in actions.candidate_sources] == [
+        ("AT2026aaa", 10.0),
+        ("AT2026bbb", 12.0),
+    ]
     by_object = {p.obj_id: p.mag for p in actions.photometry}
     assert by_object == {"AT2026aaa": 19.5, "AT2026bbb": 19.8}
     assert any("naming none of them were not posted" in c for c in actions.comments)
@@ -787,12 +791,15 @@ def test_a_named_counterpart_within_both_errors_places_the_event() -> None:
     assert "GOTO25ixt" in actions.source_aliases
 
 
-def test_a_named_counterpart_outside_both_errors_stays_its_own_source() -> None:
+def test_a_named_counterpart_outside_both_errors_still_places_the_event() -> None:
+    """Called the afterglow outright, the candidate is the event wherever the X-ray
+    circle put it: those understate the offset (GCN 39754's fading counterpart lies
+    83 arcsec from GCN 39752's 25-arcsec SVOM/MXT position)."""
     actions = _fxt_and_candidate(
         30.0, "We observed the optical afterglow GOTO25ixt of the X-ray transient EP251023a."
     )
-    assert [c.id for c in actions.candidate_sources] == ["GOTO25ixt"]
-    assert actions.source is not None and actions.source.dec == 20.8634
+    assert actions.candidate_sources == ()
+    assert actions.source is not None and actions.source.dec == 20.8634 + 30.0 / 3600
 
 
 def test_an_unnamed_candidate_inside_the_x_ray_error_stays_its_own_source() -> None:

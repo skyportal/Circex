@@ -82,6 +82,16 @@ def test_a_single_alias_is_left_alone_without_session_memory() -> None:
     assert asked == []
 
 
+def test_a_counterpart_posted_as_a_candidate_first_does_not_take_the_events_id() -> None:
+    """GOTO25fzq was its own source at GCN 41406, GRB 250818B's from 41407; folded
+    into the burst once called its afterglow (41409), it is an alias, and the
+    burst's rows stay under the burst's id."""
+    known = {"GOTO25fzq": "GOTO25fzq", "GRB250818B": "GRB250818B", "sb25081801": "GRB250818B"}
+    actions = resolve_aliases(_event(("GRB250818B", "sb25081801", "GOTO25fzq")), known=known)
+    assert actions.source is not None and actions.source.id == "GRB250818B"
+    assert [p.obj_id for p in actions.photometry] == ["GRB250818B"]
+
+
 def test_session_memory_carries_an_alias_learned_earlier() -> None:
     """Posted as GRB261221A by an aggregate that knew both names; a later one
     knowing only the EP name follows it."""

@@ -65,6 +65,8 @@ from circex.bot.skyportal_map import (
 )
 from circex.extract.guards import apply_text_guards
 from circex.extract.protocol import Circular, Extractor
+from circex.extract.regex.coords import parse_later_coords_with_spans
+from circex.extract.regex.mag_table import parse_table_positions_with_spans
 from circex.extract.regex.redshift import (
     field_galaxy_redshifts,
     galaxy_tied,
@@ -1243,6 +1245,44 @@ def _paragraph_candidate(item: _Described, identity: _Identity, span: Span | Non
     return identity.one_object(d for d in find_designations(paragraph) if kind(d) == "optical")
 
 
+# How far before its coordinates a candidate's name may end and still be the
+# object they place: "GOTO26nca/AT2026alhu (RA,Dec = 14.297061, -36.5905)" (GCN
+# 46404), "AT2025adgq is located at RA,Dec (ICRS) = 00:29:31.8, -39:30:51.6"
+# (GCN 42663).
+_NAME_TO_POSITION_REACH = 40
+
+
+def _named_positions(item: _Described, identity: _Identity) -> dict[str, tuple[float, float, Span]]:
+    """Positions a circular states for candidates by name, by candidate.
+
+    The extraction carries a position for the circular and one per photometry
+    row it reads from a table, which leaves a candidate without one when its
+    light curve is read from the prose: the second of GCN 46404's two GOTO
+    candidates, whose position follows its name, and GOTO's AT2026ong, whose
+    one-row table names no band (GCN 44864). A candidate table's row places
+    the object it names, and so do coordinates written straight after a name.
+    """
+    found: dict[str, tuple[float, float, Span]] = {}
+
+    def note(names: Iterable[str], ra: float, dec: float, span: Span) -> None:
+        one = identity.one_object(d for d in names if kind(d) == "optical")
+        if one is not None:
+            found.setdefault(identity.named(one), (ra, dec, span))
+
+    for names, ra, dec, span in parse_table_positions_with_spans(item.body):
+        note(designations_of_names(names), ra, dec, span)
+    chains = _name_chains(item.body)
+    for (ra, dec), span in parse_later_coords_with_spans(item.body, 0):
+        before = [chain for chain in chains if chain[1] <= span.start]
+        if not before:
+            continue
+        _, end, names = before[-1]
+        gap = item.body[end : span.start]
+        if len(gap) <= _NAME_TO_POSITION_REACH and not re.search(r"\n\s*\n|\.\s", gap):
+            note(names, ra, dec, span)
+    return found
+
+
 @dataclass(frozen=True)
 class _Position:
     precise: bool  # no stated error, or one within MAX_SOURCE_POSITION_ERROR_DEG
@@ -2249,6 +2289,23 @@ def aggregate_event(
                 if near is not None and near not in disowned and pos.refined:
                     credited.append((near, pos))
 
+        # A candidate the circular reports on, placed by name in its text but by
+        # nothing it extracted: only candidates this circular gives something
+        # to, so a name merely listed with coordinates makes no source.
+        unplaced = {
+            cid
+            for cid in owned - {event_id}
+            if not any(p.order == -item.index for p in candidate_positions.get(cid, []))
+        }
+        if unplaced:
+            for cid, (ra, dec, span) in _named_positions(item, identity).items():
+                if cid not in unplaced or cid in disowned or withdrawn.takes("position", cid):
+                    continue
+                pos = _position(item, ra, dec, None, span, transient=True)
+                if pos is not None and pos.precise:
+                    note_candidate(cid)
+                    candidate_positions.setdefault(cid, []).append(pos)
+
         if part.redshift is not None and part.redshift[0] in ruled_out:
             log.info(
                 "aggregate_redshift_ruled_out",
@@ -2278,6 +2335,22 @@ def aggregate_event(
 
     comments.extend(_retraction_comment(r) for r in retractions)
     retracted_ids = _retracted_ids(retractions, owners, event_id)
+
+    # A candidate the circulars call the event's afterglow or optical counterpart
+    # outright ("the optical afterglow GOTO25fzq", GCN 41431) is the event, so
+    # where it was measured places the event too. Placed by GCN 41406's table,
+    # GOTO25fzq otherwise stays a source of its own 4 arcsec from GRB 250818B's
+    # X-ray position, too far for the same-position fold, and the afterglow's
+    # light curve and redshift go to it instead of the burst. A GW candidate
+    # has no source to take them.
+    named = set() if identity.orphan else _named_counterparts(kept, identity)
+    unrelated = _declared_unrelated(kept, identity)
+    named -= unrelated
+    afterglows: set[str] = set()
+    if event_id is not None and not gw_event:
+        afterglows = {cid for cid in named if cid in candidate_positions}
+        for cid in sorted(afterglows):
+            event_positions.extend(candidate_positions[cid])
 
     # ---- the event's own source ----
     source: SourceUpsert | None = None
@@ -2335,10 +2408,8 @@ def aggregate_event(
     # no event source here, the consumer sends them to the one the event
     # already has, if it has one and they have none of their own. A candidate
     # that has a position of its own here is its own source unless it is found
-    # on the event's (below), and none a circular declares unrelated is tied.
-    named = set() if identity.orphan else _named_counterparts(kept, identity)
-    unrelated = _declared_unrelated(kept, identity)
-    named -= unrelated
+    # on the event's (below) or the circulars call it the afterglow (above);
+    # none a circular declares unrelated is tied.
     tied = (_joined_in_subject(kept, identity) | named) - unrelated
     # A candidate tied to the event joins it already, folded here or routed to
     # its source by the consumer; a position lent from the event's circular
@@ -2349,9 +2420,13 @@ def aggregate_event(
             note_candidate(cid)
             candidate_positions.setdefault(cid, []).append(pos)
     tied_folded: set[str] = set()
+    afterglow_folded: set[str] = set()
     counterparts: list[str] = []
     candidates: list[SourceUpsert] = []
     for cid in candidate_order:
+        if cid in afterglows and source is not None:
+            afterglow_folded.add(cid)
+            continue
         options = candidate_positions.get(cid)
         if not options:
             if cid in tied and source is not None:
@@ -2421,7 +2496,7 @@ def aggregate_event(
             [*event_positions, *(p for cid in sorted(by_name) for p in candidate_positions[cid])],
             group_ids,
         )
-    folded = on_position | by_name | tied_folded
+    folded = on_position | by_name | tied_folded | afterglow_folded
     aliases = identity.aliases
     if folded and event_id is not None:
         candidates = [c for c in candidates if c.id not in folded]
@@ -2444,6 +2519,11 @@ def aggregate_event(
         comments.append(
             f"{', '.join(sorted(tied_folded))} is named as {event_id}'s counterpart "
             f"and has no position of its own here; posted as {event_id}."
+        )
+    if afterglow_folded:
+        comments.append(
+            f"{', '.join(sorted(afterglow_folded))} is called {event_id}'s afterglow "
+            f"or optical counterpart; posted as {event_id}, its position among the event's."
         )
 
     # A later circular routinely improves on the discovery circular's guess, so
@@ -2520,6 +2600,11 @@ def _resolve_event_id(
     if not aliases:
         return actions
     remembered = [a for a in aliases if a in known]
+    # A counterpart folded into the event may have been posted as a candidate of
+    # its own before the circulars called it the afterglow: GOTO25fzq at GCN
+    # 41406, GRB 250818B from 41407. That source is the candidate's, so a trigger
+    # name the run posted the event under goes first.
+    remembered = [a for a in remembered if kind(a) == "event"] or remembered
     if remembered:
         # A trigger name the run posted outranks a counterpart's: GCN 42387
         # posts GOTO25ixt as a candidate before GCN 42388 creates EP251023a,

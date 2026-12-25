@@ -811,6 +811,222 @@ def test_a_row_whose_magnitude_column_is_misread_is_dropped():
     assert parse_pipe_table_with_spans(body) == []
 
 
+def test_a_sexagesimal_candidate_row_and_its_indented_second_epoch_are_read():
+    """GCN 41406: GOTO writes its positions sexagesimal and leaves a later
+    epoch's name and coordinates blank by indenting the row."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "Name       | RA(J2000)   | Dec(J2000)   |  T-T0 (h) |  Filter | Mag (AB) \n"
+        "GOTO25fzq  | 03:04:13.52 | -03:07:30.82 |    0.54   |  L      | 18.71 ± 0.14\n"
+        "                                        |    1.67   |  L      | 19.49 ± 0.18\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert [(r.object_name, r.filter, r.mag, r.mag_error) for r in rows] == [
+        ("GOTO25fzq", "L", 18.71, 0.14),
+        ("GOTO25fzq", "L", 19.49, 0.18),
+    ]
+    assert {(round(r.ra, 5), round(r.dec, 5)) for r in rows} == {(46.05633, -3.12523)}
+
+
+def test_a_candidate_table_in_typeset_frames_is_read():
+    """GCN 39639: ZTF's "+---+" frames arrive as "±–––-+" and ended the table
+    before its one row, leaving AT2025dws with no position."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "we identified the following candidate optical afterglow:\n\n"
+        "±–––––––––––––––––––––––––––––––––––––––-+\n"
+        "| ZTF Name | IAU Name | RA (deg) | DEC (deg) | Filter | Mag | MagErr |\n"
+        "±–––––––––––––––––––––––––––––––––––––––-+\n"
+        "| ZTF25aaitvjt | AT2025dws | 210.801761 | -8.502842 | r | 18.48| 0.107 |\n"
+        "±–––––––––––––––––––––––––––––––––––––––-+\n"
+    )
+    (row,) = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert (row.object_name, row.object_aliases) == ("AT2025dws", ["ZTF25aaitvjt"])
+    assert (row.ra, row.dec) == (210.801761, -8.502842)
+    assert (row.filter, row.mag, row.mag_error) == ("r", 18.48, 0.107)
+
+
+def test_a_candidate_tables_filt_column_gives_each_row_its_band():
+    """GCN 42677: ZTF heads its per-row band "Filt"; unread, all eight rows took
+    the r the prose names, six of them g-band."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "Candidates were observed in the g- and r-band.\n\n"
+        "| ZTF Name      | RA (deg)   | DEC (deg) | MJD      | Filt | Mag   | MagErr |\n"
+        "| ------------- | ---------- | --------- | -------- | ---- | ----- | ------ |\n"
+        "| ZTF25aceekrn* | 180.101460 | 49.047764 | 60992.43 | g    | 21.04 | 0.22   |\n"
+        "| ZTF25aceemla  | 185.395940 | 56.586290 | 60992.46 | r    | 21.25 | 0.23   |\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    # the footnote mark is not part of the name
+    assert [(r.object_name, r.filter, r.bandpass, r.mag) for r in rows] == [
+        ("ZTF25aceekrn", "g", "sdssg", 21.04),
+        ("ZTF25aceemla", "r", "sdssr", 21.25),
+    ]
+
+
+def test_a_master_log_headed_filt_stays_unread():
+    """MASTER heads its logs "Filt." too, but they list a limit per field tiled
+    across the error box (GCN 39316), not measurements of the transient."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "We obtain a following upper limits.\n\n"
+        "Tmid-T0  |      Date Time      |          Site       |             Coord (J2000)"
+        "          |Filt.| Expt. | Limit| Comment\n"
+        "  143466 | 2025-02-13 23:34:42 |   MASTER-Kislovodsk | (07h 38m 18.21s , +60d 29m 46.9s)"
+        " |   C |    60 | 15.6 |        \n"
+    )
+    assert parse_pipe_table_with_spans(body) == []
+
+
+def test_each_band_column_gives_its_own_rows():
+    """GCN 42867: KMTNet's "R (AB mag) | I (AB mag)" read as one magnitude column
+    posted each candidate's I value as its R."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "Name | RA (deg) | Dec (deg) | R (AB mag) | I (AB mag) | Date-Obs (UTC) | Redshift\n"
+        "-----|----------|-----------|------------|------------|-------------------|---------\n"
+        "AT2025aebs   | 354.16948 | -33.01666 | 20.42 ± 0.05 | 20.66 ± 0.07 "
+        "| 2025-11-16T12:24:50 | 0.1642\n"
+        "AT2025adbw   | 3.31215   | -36.40843 | 19.07 ± 0.02 | —            "
+        "| 2025-11-14T14:23:37 | —\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert [(r.object_name, r.filter, r.bandpass, r.mag, r.mag_system) for r in rows] == [
+        ("AT2025aebs", "R", "bessellr", 20.42, "AB"),
+        ("AT2025aebs", "I", "besselli", 20.66, "AB"),
+        ("AT2025adbw", "R", "bessellr", 19.07, "AB"),
+    ]
+    assert rows[0].ra == 354.16948 and rows[2].ra == 3.31215
+
+
+def test_a_capitalised_band_header_naming_g_or_z_is_sloan():
+    """GCN 39934: DECam's "MAG_R | MAG_R_ERR | MAG_I | ..." names Sloan bands in
+    capitals, and each band has its own error column."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "| TYPE | ID | ATNAME | RA | DEC | MAG_R | MAG_R_ERR | MAG_I | MAG_I_ERR | MAG_Z "
+        "| MAG_Z_ERR |\n"
+        "| -------- | ------- | --------- | ---------- | ---------- | ----- | ---- | ----- "
+        "| ---- | ----- | ---- |\n"
+        "| SN_LIKE | 2290892 | AT2025gei | 143.636743 | 9.980209 | N/A | N/A | 20.59 | 0.03 "
+        "| N/A | N/A |\n"
+        "| AGN_LIKE | 2290036 | AT2025gek | 145.199481 | 10.828527 | 20.77 | 0.04 | 20.62 "
+        "| 0.03 | 20.69 | 0.1 |\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert [(r.object_name, r.filter, r.mag, r.mag_error) for r in rows] == [
+        ("AT2025gei", "i", 20.59, 0.03),
+        ("AT2025gek", "r", 20.77, 0.04),
+        ("AT2025gek", "i", 20.62, 0.03),
+        ("AT2025gek", "z", 20.69, 0.1),
+    ]
+    assert rows[0].object_aliases == ["2290892"]
+
+
+def test_a_colour_column_is_no_band_and_an_id_is_an_alias():
+    """GCN 39318: DECam GW-MMADS gives "mag_i | mag_i_err | mag_r-mag_i"; the
+    colour was read as the magnitude, and the survey's id was dropped."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "| id | AT name | ra | dec | discovery_date (UT) | mag_i | mag_i_err | mag_r-mag_i |\n"
+        "| ------------------------ | ---------- | ---------- | ---------- "
+        "| ----------------------- | ------ | ----- | ----- |\n"
+        "| T202502131633495m700257* | AT 2025bnt | 248.456112 | -70.049160 "
+        "| 2025-02-13 06:52:20.818 | 21.359 | 0.062 | 0.886 |\n"
+    )
+    (row,) = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert (row.filter, row.mag, row.mag_error) == ("i", 21.359, 0.062)
+    assert (row.object_name, row.object_aliases) == ("AT 2025bnt", ["T202502131633495m700257"])
+    assert row.obs_time is not None and row.obs_time.startswith("2025-02-13T06:52")
+
+
+def test_a_bare_band_beside_its_uncertainty_is_a_magnitude_column():
+    """GCN 42707 (Rubin): "g | unc_g | i | unc_i", and a dash for a band not seen."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "| AT Name    | Observation Date [UTC] | RA      | Dec      | g     | unc_g | i     "
+        "| unc_i |\n"
+        "|------------|------------------------|---------|----------|-------|-------|-------"
+        "|-------|\n"
+        "| AT2025adhf | 2025-11-15             | 40.9351 | -55.3184 | -     | -     | 19.21 "
+        "| 0.004 |\n"
+    )
+    (row,) = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert (row.object_name, row.filter, row.mag) == ("AT2025adhf", "i", 19.21)
+    assert row.mag_error == 0.004
+
+
+def test_a_band_with_an_epoch_column_of_its_own_is_dated_by_it():
+    """GCN 43257 (Rubin): each band is timed apart, "mjd_g | g | unc_g | mjd_i | ..."."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "|tnsName|ra|dec|mjd_g|g|unc_g|mjd_i|i|unc_i|photoz|notes|\n"
+        "|-------|--|---|-----|-|-----|-----|-|-----|------|-----|\n"
+        "|AT2025aill|38.7231|-57.9901|60994.10|23.88|0.09|60994.16|22.12|0.05|-|transient|\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert [(r.object_name, r.filter, r.mag, round(r.obs_mjd or 0, 2)) for r in rows] == [
+        ("AT2025aill", "g", 23.88, 60994.10),
+        ("AT2025aill", "i", 22.12, 60994.16),
+    ]
+
+
+def test_an_ra_cell_holding_both_coordinates_is_split():
+    """GCN 39215: GOTO put "RA, Dec" in the RA column, so the magnitude sat under Dec."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "Observations used the GOTO L-band filter.\n\n"
+        "|  Internal name |  IAU name  |  RA(J2000) |  Dec(J2000)  |     Mag(AB)    |\n"
+        "|    GOTO25aeb | AT2025bar | 11:22:43.66, -45:34:28.58 | 20.32 +/- 0.15 |\n"
+    )
+    (row,) = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert (row.object_name, row.mag) == ("AT2025bar", 20.32)
+    assert (round(row.ra, 5), round(row.dec, 5)) == (170.68192, -45.57461)
+
+
+def test_an_id_column_outside_a_candidate_table_names_nothing():
+    """An observation number is no object's name: the row stays the circular's."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = "| ID | Date | Filter | Mag |\n| obs1 | 2025-11-15 | r | 20.1 |\n"
+    (row,) = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert row.object_name is None and row.mag == 20.1
+
+
+def test_a_candidate_table_places_its_object_even_when_no_band_is_named():
+    """GCN 44864: GOTO's one-row table, ruled and spaced, gives AT2026ong's
+    position; its band is named only in prose, so its light curve is read there."""
+    from circex.extract.regex.mag_table import (
+        parse_pipe_table_with_spans,
+        parse_table_positions_with_spans,
+    )
+
+    body = (
+        "We identify one candidate optical counterpart:\n\n\n"
+        "+--------------------------------------------------------------------------+\n\n"
+        "|  Internal name |  IAU name  | RA (J2000) |  dec (J2000) |       AB mag      |\n\n"
+        "+--------------------------------------------------------------------------+\n\n\n"
+        "|    GOTO26fqf   |  AT2026ong | 314.468601 |  34.277287  | 19.54 ± 0.10 |\n\n\n"
+        "+--------------------------------------------------------------------------+\n"
+    )
+    assert parse_pipe_table_with_spans(body) == []
+    ((names, ra, dec, span),) = parse_table_positions_with_spans(body)
+    assert names == ["AT2026ong", "GOTO26fqf"]
+    assert (ra, dec) == (314.468601, 34.277287)
+    assert "GOTO26fqf" in span.snippet
+
+
 def test_unfiltered_light_records_that_no_filter_was_used():
     """ps1::open is the open-filter response, the honest home for clear light."""
     from circex.extract.regex.mag_table import infer_bandpass
