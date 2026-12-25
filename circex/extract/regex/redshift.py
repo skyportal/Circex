@@ -321,6 +321,12 @@ _ERROR_REGION_RE: Final = re.compile(
 _FINE_REGION_RE: Final = re.compile(
     r"\b(?:XRT|UVOT|Chandra|optical|radio|VLA|ATCA|enhanced)\b[^.;]{0,20}$", re.IGNORECASE
 )
+# ...or one named after the noun: "several faint sources in the uncertainty
+# circle of the XRT (GCN 3752)" (GCN 3758, whose star-forming galaxy at z = 0.422
+# is the burst's host).
+_FINE_REGION_AFTER_RE: Final = re.compile(
+    r"\s+(?:of|from)\s+(?:the\s+)?(?:Swift[/ -]?)?(?:XRT|UVOT|Chandra|VLA|ATCA)\b", re.IGNORECASE
+)
 # A catalogued active galaxy: whatever an X-ray source matched to it is, its
 # redshift is the quasar's ("XRT source #2 is consistent with SDSS
 # J223038.66-003108.3, a known QSO at z = 1.32", GCN 43047).
@@ -412,6 +418,7 @@ def _coarse_region(text: str, lo: int, hi: int) -> bool:
     """Whether text[lo:hi] names an error region wider than a fine X-ray position."""
     return any(
         _FINE_REGION_RE.search(text[max(lo, m.start() - 30) : m.start()]) is None
+        and _FINE_REGION_AFTER_RE.match(text, m.end()) is None
         for m in _ERROR_REGION_RE.finditer(text[:hi], lo)
     )
 

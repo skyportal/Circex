@@ -318,6 +318,18 @@ def test_a_galaxy_inside_a_fine_x_ray_error_circle_is_the_likely_host() -> None:
     assert result is not None and result.redshift == 0.345
 
 
+def test_a_galaxy_in_the_uncertainty_circle_of_the_xrt_is_the_likely_host() -> None:
+    """GCN 3758 names the XRT after the circle; its z = 0.422 galaxy is GRB 050803's host."""
+    text = (
+        "Imaging of the field of GRB 050803 (GCN 3748; 3757) with ESI/Keck II shows several "
+        "faint sources in the uncertainty circle of the XRT (GCN 3752), including the extended "
+        "object noted in GCN 3753. Spectroscopy of this source reveals it to be a star forming "
+        "galaxy at z=0.422, based upon redshifted [OII], [OIII], and H-beta emission lines."
+    )
+    result = parse_redshift(text)
+    assert result is not None and result.redshift == 0.422
+
+
 def test_a_subject_naming_the_host_ties_the_galaxy_in_the_error_box() -> None:
     """GCN 7152: "VLT probable redshift of the candidate host galaxy"."""
     from circex.extract.regex.redshift import parse_redshift_with_span
