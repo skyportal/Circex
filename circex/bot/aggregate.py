@@ -804,9 +804,16 @@ class _Attribution:
     # The single candidate the circular is about, or None for the event itself.
     about: str | None
     # It reports several candidates without being about one of them, or its
-    # event is a GW candidate, which gets no source to hold measurements;
-    # whatever it does not tie to one candidate by paragraph belongs to none.
+    # event is a GW candidate or a neutrino alert, which gets no source to hold
+    # measurements; whatever it does not tie to one candidate by paragraph
+    # belongs to none.
     multi: bool
+
+
+def _sourceless_event(event_id: str | None) -> bool:
+    """Whether the event is localized by a region only and so never gets a
+    source of its own: a GW candidate's sky map, a neutrino's track."""
+    return event_id is not None and (is_gw_superevent(event_id) or is_neutrino(event_id))
 
 
 def _attribute(item: _Described, identity: _Identity) -> _Attribution:
@@ -816,9 +823,14 @@ def _attribute(item: _Described, identity: _Identity) -> _Attribution:
     if about is not None and about != identity.event_id:
         return _Attribution(about=about, multi=False)
     # "LIGO/Virgo/KAGRA S250818k: GOTO counterpart search and upper limits" gives
-    # its limit on AT 2025ulz in the paragraph naming it (GCN 41468).
-    gw = identity.event_id is not None and is_gw_superevent(identity.event_id)
-    return _Attribution(about=None, multi=gw or len(identity.tns_objects_in(item.body)) >= 2)
+    # its limit on AT 2025ulz in the paragraph naming it (GCN 41468). A neutrino
+    # alert is no different: GCN 40242's z = 2.41 is the FSRQ CGRaBS
+    # J1605+3001's, GCN 45695's z = 2.109 the blazar 5BZQ J0403+2600's, and both
+    # reached the IceCube source an earlier run had made.
+    sourceless = _sourceless_event(identity.event_id)
+    return _Attribution(
+        about=None, multi=sourceless or len(identity.tns_objects_in(item.body)) >= 2
+    )
 
 
 def _joined_in_subject(kept: Iterable[_Described], identity: _Identity) -> set[str]:
@@ -1078,39 +1090,135 @@ def _opticals_in(text: str) -> list[str]:
     return [d for d in find_designations(text) if kind(d) == "optical"]
 
 
+# A sentence bringing in an object of its own: "We detect a new fading source,
+# the optical afterglow, at RA = ..." places that source, not a candidate the
+# sentence before it named.
+_NEW_OBJECT = re.compile(
+    r"\b(?:an?|one|another)\s+(?:[\w-]+\s+){0,3}?"
+    r"(?:source|object|transient|candidate|counterpart|afterglow)s?\b",
+    re.IGNORECASE,
+)
+# Words before a candidate's name placing the coordinates away from it: "lies
+# 8 arcsec from the candidate ...", "offset from".
+_AWAY_FROM = re.compile(
+    r"(?:\barc\s?(?:sec|min)\w*|\bdeg(?:rees?)?\b|[\"″′]|\boffset|\baway|\bseparat\w*|\bdistan\w*)"
+    r"[^.;\n]{0,30}?\b(?:from|of|to)\s+(?:the\s+)?(?:[\w-]+\s+){0,3}$",
+    re.IGNORECASE,
+)
+# ...or saying the candidate is not what was seen there: "which we do not
+# detect", "is not related to", "unrelated".
+_NOT_THE_ONE_SEEN = re.compile(
+    r"\b(?:not|never|nor|no)\s+(?:[\w-]+\s+){0,2}?(?:detect\w*|see|seen|visible|found"
+    r"|related|associated|connected|coincident|consistent)\b"
+    r"|n['’]t\s+(?:[\w-]+\s+){0,2}?(?:detect\w*|see|find)\b|\bunrelated\b|\bundetected\b",
+    re.IGNORECASE,
+)
+
+
+def _lead_sentences(text: str) -> list[str]:
+    """The sentences of `text`, split as the sentence leading into coordinates is."""
+    cuts = [0, *(m.end() for m in _LEAD_SENTENCE_END.finditer(text)), len(text)]
+    return [text[a:b] for a, b in zip(cuts, cuts[1:], strict=False) if text[a:b].strip()]
+
+
 def _candidate_near(
     item: _Described, identity: _Identity, span: Span | None
 ) -> tuple[str | None, bool]:
-    """The one candidate, under any of its names, that a value's paragraph names
-    (or, naming none, the paragraph introducing it), and whether the
-    introducing paragraph named it. Never one of the event's names."""
+    """The one candidate, under any of its names, that the text leading into a
+    value's coordinates places at them, and whether a paragraph introducing
+    them with a colon named it. Never one of the event's names.
+
+    The sentence leading into the coordinates decides: "We detect a new optical
+    source, GOTO25iym, with coordinates:" (GCN 42386), "we identify a new
+    transient, GOTO26acv (AT 2026bjf), lying on the 20th percentile contour of
+    the GBM localisation map at coordinates:" (GCN 43514, the paragraph before
+    them). Naming nothing and bringing in no object of its own, it refers back
+    to the sentence before: "We found one new optical transient candidate,
+    reported as AT 2025kze to TNS, ... The candidate coordinates are" (GCN
+    40520), "A new optical source GOTO26emi is identified near the edge of the
+    ECLAIRS localisation region ... The source coordinates:" (GCN 44505). A
+    candidate named only after the coordinates, or placed away from them
+    ("lies 8 arcsec from the candidate ...", "which we do not detect"), gets
+    nothing: its own position is elsewhere, and credited with the event's it
+    folded into the event. Written straight after its name, the coordinates
+    are its own whatever else the sentence says.
+    """
     if span is None:
         return None, False
-    for depth, paragraph in enumerate(_value_paragraphs(item.body, span.start)):
-        opticals = _opticals_in(paragraph)
-        if opticals:
-            one = identity.one_object(opticals)
-            if one is None or identity.named(one) == identity.event_id:
-                return None, False
-            return one, depth > 0
-    return None, False
+    body = item.body
+    lo, _ = _paragraph_bounds(body, span.start)
+    intro = _introducing_paragraph(body, span.start)
+    sentences = [
+        *((s, True) for s in (_lead_sentences(intro) if intro is not None else [])),
+        *((s, False) for s in _lead_sentences(body[lo : span.start])),
+    ]
+    if not sentences:
+        return None, False
+    at = len(sentences) - 1
+    if not find_designations(sentences[at][0]):
+        if at == 0 or _NEW_OBJECT.search(sentences[at][0]):
+            return None, False
+        at -= 1
+    deciding, introduced = sentences[at]
+    opticals = _opticals_in(deciding)
+    one = identity.one_object(opticals) if opticals else None
+    if one is None or identity.named(one) == identity.event_id:
+        return None, False
+    chains = [
+        (start, end)
+        for start, end, names in _name_chains(deciding)
+        if one in identity.objects(n for n in names if kind(n) == "optical")
+    ]
+    if not chains:
+        return None, False
+    start, end = chains[-1]
+    gap = deciding[end:]
+    if at == len(sentences) - 1 and len(gap) <= _NAME_TO_POSITION_REACH and "." not in gap:
+        return one, introduced
+    if (
+        _AWAY_FROM.search(deciding[max(0, start - 80) : start])
+        or _NOT_THE_ONE_SEEN.search(deciding)
+        or _NEW_OBJECT.search(gap)
+    ):
+        return None, False
+    return one, introduced
 
 
-# Where a sentence ends: a stop followed by space, but not the stop of "et al."
-# or "e.g." ("AT2026fgk (Hinds et al. 2026) has z = 0.11").
-_SENTENCE_END = re.compile(
-    r"(?<!\bal)(?<!\be\.g)(?<!\bi\.e)(?<!\bcf)(?<!\bvs)(?<!\bapprox)[.!?][\"')\]]*(?=\s|$)"
+# Where the sentence a value or a verdict is read from ends: a stop, "!" or "?"
+# followed by space, whatever comes next, but not the stop of "et al." (or of
+# "et. al.", as GCN 44866 writes it), "e.g." ("AT2026fgk (Hinds et al. 2026)
+# has z = 0.11"), "Dec." or a capital initial. A lower-case letter is a band,
+# so "... imaged the transient in filter r. Our spectrum of the afterglow shows
+# ... z = 1.234" ends at "r.": the redshift is not the transient's. The
+# sentence leading into coordinates is read with _LEAD_SENTENCE_END instead.
+_VALUE_SENTENCE_END = re.compile(
+    r"(?<!\bal)(?<!\bet)(?<!\be\.g)(?<!\bi\.e)(?<!\bcf)(?<!\bvs)(?<!\bapprox)(?<!\bDec)"
+    r"(?<!\b[A-Z])[.!?][\"')\]]*(?=\s|$)"
 )
+
+
+def _sentence_bounds(body: str, offset: int) -> tuple[int, int]:
+    """Where the sentence of `body` holding `offset` lies, within its paragraph."""
+    lo, hi = _paragraph_bounds(body, offset)
+    start = lo
+    for end in _VALUE_SENTENCE_END.finditer(body, lo, offset):
+        start = end.end()
+    stop = _VALUE_SENTENCE_END.search(body, offset, hi)
+    return start, stop.end() if stop is not None else hi
 
 
 def _sentence_at(body: str, offset: int) -> str:
     """The sentence of `body` holding `offset`, within its paragraph."""
-    lo, hi = _paragraph_bounds(body, offset)
-    start = lo
-    for end in _SENTENCE_END.finditer(body, lo, offset):
-        start = end.end()
-    stop = _SENTENCE_END.search(body, offset, hi)
-    return body[start : stop.end() if stop is not None else hi]
+    start, stop = _sentence_bounds(body, offset)
+    return body[start:stop]
+
+
+# A sentence opening on the object the sentence before it named: "ZTF21abaytuk
+# has a decay rate of 0.36 mag/day ... This transient was discovered in a galaxy
+# host with an SDSS photometric redshift of 0.221" (GCN 30005).
+_BACK_REFERENCE = re.compile(
+    r"\s*(?:(?:This|The)\s+(?:transient|candidate|source|object)|Its)\b", re.IGNORECASE
+)
 
 
 def _sentence_candidate(item: _Described, identity: _Identity, span: Span | None) -> str | None:
@@ -1118,11 +1226,18 @@ def _sentence_candidate(item: _Described, identity: _Identity, span: Span | None
 
     GCN 43975, about GRB 260310A, writes "AT2026fgk has a photometric redshift
     measurement of z = 0.11": the value is the candidate's whoever the
-    circular is about.
+    circular is about. So is one in a sentence that refers back to the
+    candidate the sentence before it names (see _BACK_REFERENCE).
     """
     if span is None:
         return None
-    opticals = _opticals_in(_sentence_at(item.body, span.start))
+    body = item.body
+    start, stop = _sentence_bounds(body, span.start)
+    opticals = _opticals_in(body[start:stop])
+    if not opticals and _BACK_REFERENCE.match(body, start) is not None:
+        lo, _ = _paragraph_bounds(body, span.start)
+        if start > lo:
+            opticals = _opticals_in(_sentence_at(body, start - 1))
     one = identity.one_object(opticals) if opticals else None
     return one if one is not None and identity.named(one) != identity.event_id else None
 
@@ -1138,16 +1253,41 @@ _NO_CANDIDATES_SUBJECT = re.compile(
 # conclude that ZTF23aabbszx is an AGN" and "a spectrum in DESI, with a
 # redshift of z=0.3860 and clear AGN signatures" (GCN 40421), "ZTF25abanmjp
 # likely arises from AGN variability" (GCN 41055), "Its position is coincident
-# with a quasar listed in MILLIQUAS" (GCN 43079).
+# with a quasar listed in MILLIQUAS" (GCN 43079), "this object is very likely
+# to be an AGN" (GCN 37739), "securing its classification as a quasar" (GCN
+# 41741). Only a verdict stated as one: "may be an AGN" (GCN 30005) and "We
+# disfavor this counterpart as an AGN" (GCN 45105) leave the object a
+# candidate, and so does any verdict its clause doubts (see _AGN_DOUBT).
+_AGN_NOUN = r"an?\s+(?:known\s+)?(?:AGN|quasar|QSO|blazar)\b"
 _AGN_VERDICT = re.compile(
-    r"\b(?:is|as|be)\s+(?:(?:most\s+|very\s+|highly\s+)?(?:likely|probably)\s+)?"
-    r"an?\s+(?:known\s+)?(?:AGN|quasar|QSO|blazar)\b"
-    r"|\barises?\s+from\s+AGN\s+variability\b"
+    r"\b(?:is|was)\s+(?:(?:most\s+|very\s+|highly\s+)?(?:likely|probably)\s+(?:to\s+be\s+)?)?"
+    + _AGN_NOUN
+    + r"|\b(?:found|confirmed|shown)\s+to\s+be\s+"
+    + _AGN_NOUN
+    + r"|\b(?:classified|classification|identified|confirmed|catalog(?:u)?ed)\s+as\s+"
+    + _AGN_NOUN
+    + r"|\barises?\s+from\s+AGN\s+variability\b"
     r"|\bclear\s+AGN\s+signatures?\b"
-    r"|\bcoincident\s+with\s+an?\s+(?:known\s+)?(?:quasar|QSO|AGN)\b"
-    r"|\bclassification\s+as\s+an?\s+AGN\b",
+    r"|\bcoincident\s+with\s+an?\s+(?:known\s+)?(?:quasar|QSO|AGN)\b",
     re.IGNORECASE,
 )
+# Words before a verdict, in its clause, that negate or hedge it: "it is
+# unlikely that the source is an AGN", "we cannot exclude that ... is a
+# quasar", "shows no clear AGN signatures" (GCN 39270 has "unlikely to be an AGN").
+_AGN_DOUBT = re.compile(
+    r"\b(?:not|no|unlikely|whether|if|cannot|could|may|might|perhaps|maybe|possibl[ey]"
+    r"|disfavou?r\w*|exclud\w*|rul(?:e[sd]?|ing)\s+out)\b|n['’]t\b",
+    re.IGNORECASE,
+)
+# Where the clause leading into a verdict starts.
+_CLAUSE_BREAK = re.compile(r"[,;:()]|\.\s|\n[ \t]*\n")
+
+
+def _doubted_verdict(body: str, start: int) -> bool:
+    """Whether the clause leading into the AGN verdict at `start` negates or hedges it."""
+    lead = body[max(0, start - 160) : start]
+    clause = _CLAUSE_BREAK.split(lead)[-1]
+    return _AGN_DOUBT.search(clause) is not None
 
 
 def _disowned(item: _Described, identity: _Identity, rows: Iterable[str]) -> set[str]:
@@ -1173,6 +1313,8 @@ def _disowned(item: _Described, identity: _Identity, rows: Iterable[str]) -> set
         out = objects(body) | {identity.named(r) for r in rows if kind(r) == "optical"}
     else:
         for verdict in _AGN_VERDICT.finditer(body):
+            if _doubted_verdict(body, verdict.start()):
+                continue
             named = objects(_sentence_at(body, verdict.start()))
             if not named:
                 around = objects(_paragraph_at(body, verdict.start()))
@@ -1200,11 +1342,13 @@ def _sole_candidates_row(
     span: Span | None,
 ) -> bool:
     """Whether a row an event circular wrote to the event can be the one candidate
-    its body names: its paragraph (or the paragraph introducing it) names that
-    candidate, or names nothing and the row is a detection. A limit set out
-    under a paragraph naming nothing is the field's depth: GCN 40211 detects SN
-    2025cbj, then finds "No other uncatalogued sources within the observed
-    field to an average 10-sigma limiting AB magnitude of: w > 20.7".
+    its body names: its paragraph, or the paragraph introducing it, names that
+    candidate and no other. GCN 41655 "clearly detect[s] a source consistent
+    with AT 2025wkm ... and measure[s] r' = 19.97". A row whose paragraphs name
+    nothing is the event's or the field's, whatever another paragraph mentions
+    or calls unrelated: GCN 40211 detects SN 2025cbj, then finds "No other
+    uncatalogued sources within the observed field to an average 10-sigma
+    limiting AB magnitude of: w > 20.7".
     """
     if row is None or span is None:
         return False
@@ -1212,7 +1356,7 @@ def _sole_candidates_row(
         opticals = _opticals_in(paragraph)
         if opticals:
             return identity.one_object(opticals) == candidate
-    return row.mag is not None or row.flux_density is not None
+    return False
 
 
 def _names_only(
@@ -1382,9 +1526,10 @@ def _x_ray_position(item: _Described, span: Span | None, error: float | None) ->
     return bool(_X_RAY_CUES.search(before) or _X_RAY_CUES.search(paragraph))
 
 
-# A sentence ends at a full stop before a capital or a bracket, or at a blank
-# line; an initial, "et al." or "Dec." ends none.
-_SENTENCE_END = re.compile(
+# Where the sentence leading into coordinates ends: a full stop before a
+# capital or a bracket, or a blank line; an initial, "et al." or "Dec." ends
+# none.
+_LEAD_SENTENCE_END = re.compile(
     r"(?<!\b[A-Za-z])(?<!\bal)(?<!\bDec)(?<!\bDecl)\.(?=\s+[A-Z(\[])|\n[ \t]*\n"
 )
 # How far back the sentence leading into coordinates is read.
@@ -1449,9 +1594,9 @@ def _sentence_around(body: str, span: Span) -> tuple[str, str]:
     what follows them up to its end."""
     lead = body[: span.start].rstrip()
     start = max(0, len(lead) - _SENTENCE_REACH)
-    for brk in _SENTENCE_END.finditer(lead, start):
+    for brk in _LEAD_SENTENCE_END.finditer(lead, start):
         start = brk.end()
-    end = _SENTENCE_END.search(body, span.end, span.end + _SENTENCE_REACH)
+    end = _LEAD_SENTENCE_END.search(body, span.end, span.end + _SENTENCE_REACH)
     return lead[start:], body[span.end : end.start() if end else span.end + _SENTENCE_REACH]
 
 
@@ -1719,7 +1864,8 @@ def _event_anchor(
 ) -> tuple[float, float, float] | None:
     """Where the event sits, as (ra, dec, error [deg]): its source here, else
     the source SkyPortal holds under one of its names. `sourceless` events (a GW
-    candidate, a retracted trigger) sit nowhere."""
+    candidate, a neutrino alert, an EP name without its letter, a retracted
+    trigger) sit nowhere."""
     if source is not None:
         if source.ra is None or source.dec is None:
             return None
@@ -2057,6 +2203,7 @@ def aggregate_event(
     event_id = identity.event_id
     gw_event = event_id is not None and is_gw_superevent(event_id)
     neutrino_event = event_id is not None and is_neutrino(event_id)
+    sourceless_event = _sourceless_event(event_id)
 
     comments: list[str] = []
     if dropped_records:
@@ -2110,6 +2257,11 @@ def aggregate_event(
     # Positions an event-addressed circular gives for the one candidate its
     # paragraph names.
     credited: list[tuple[str, _Position]] = []
+    # Candidates a kept circular declares not the event's counterpart: never
+    # folded into the event, nor given its points (see _declared_unrelated).
+    unrelated = _declared_unrelated(kept, identity)
+    # Objects any kept circular disowns (see _disowned).
+    disowned_any: set[str] = set()
 
     for item in kept:
         withdrawn = _withdrawn_from(item, retractions, restating, event_id)
@@ -2167,7 +2319,11 @@ def aggregate_event(
             identity,
             [*(p.obj_id for p in part.photometry), *(c.id for c in part.candidate_sources)],
         )
-        if single in disowned:
+        disowned_any |= disowned
+        # A candidate the circulars call unrelated ("SN 2025absf is not the
+        # optical counterpart to GRB 251026B", GCN 42519) takes none of the
+        # event's detections, though it be the only one the circular names.
+        if single in disowned or single in unrelated:
             single = None
 
         if (
@@ -2238,9 +2394,10 @@ def aggregate_event(
 
         prefix = f"{attribution.about}: " if attribution.about is not None else ""
         comments.extend(prefix + c for c in part.comments)
-        if attribution.multi and unattributed and gw_event:
+        if attribution.multi and unattributed and (gw_event or neutrino_event):
+            alert = "GW candidate" if gw_event else "neutrino alert"
             comments.append(
-                f"GCN {item.circular_id} is about the GW candidate {event_id}; {unattributed} "
+                f"GCN {item.circular_id} is about the {alert} {event_id}; {unattributed} "
                 f"photometry row(s) tied to no candidate were not posted."
             )
         elif attribution.multi and unattributed:
@@ -2346,12 +2503,11 @@ def aggregate_event(
     # GOTO25fzq otherwise stays a source of its own 4 arcsec from GRB 250818B's
     # X-ray position, too far for the same-position fold, and the afterglow's
     # light curve and redshift go to it instead of the burst. A GW candidate
-    # has no source to take them.
+    # or a neutrino alert has no source to take them.
     named = set() if identity.orphan else _named_counterparts(kept, identity)
-    unrelated = _declared_unrelated(kept, identity)
     named -= unrelated
     afterglows: set[str] = set()
-    if event_id is not None and not gw_event:
+    if event_id is not None and not sourceless_event:
         afterglows = {cid for cid in named if cid in candidate_positions}
         for cid in sorted(afterglows):
             event_positions.extend(candidate_positions[cid])
@@ -2410,7 +2566,8 @@ def aggregate_event(
     # GOTO25fzq", GCN 41431) is the event's counterpart: its redshift and light
     # curve go to the event's source rather than waiting for a position. With
     # no event source here, the consumer sends them to the one the event
-    # already has, if it has one and they have none of their own. A candidate
+    # already has, if it has one and they have none of their own, unless the
+    # event is a GW candidate or a neutrino alert, which take none. A candidate
     # that has a position of its own here is its own source unless it is found
     # on the event's (below) or the circulars call it the afterglow (above);
     # none a circular declares unrelated is tied.
@@ -2418,9 +2575,13 @@ def aggregate_event(
     # A candidate tied to the event joins it already, folded here or routed to
     # its source by the consumer; a position lent from the event's circular
     # would only let the gather's astrometric scatter split one object in two:
-    # GCN 46139 puts GRB 261029A 7.5 arcsec from GCN 46073's AT2026ahaw.
+    # GCN 46139 puts GRB 261029A 7.5 arcsec from GCN 46073's AT2026ahaw. Nor
+    # does a lent position outrank one a circular states for the candidate
+    # itself: equally good, the gather's order would pick between them, and the
+    # event's coordinates could carry the candidate onto the event.
+    placed_itself = {cid for cid, positions in candidate_positions.items() if positions}
     for cid, pos in credited:
-        if cid not in tied:
+        if cid not in tied and cid not in placed_itself:
             note_candidate(cid)
             candidate_positions.setdefault(cid, []).append(pos)
     tied_folded: set[str] = set()
@@ -2436,7 +2597,7 @@ def aggregate_event(
             if cid in tied and source is not None:
                 tied_folded.add(cid)
                 continue
-            if cid in tied:
+            if cid in tied and not sourceless_event:
                 counterparts.append(cid)
             comments.append(f"Candidate {cid} not created: no position in the gathered circulars.")
             continue
@@ -2468,8 +2629,19 @@ def aggregate_event(
     # place. Its light curve and redshift go to the event. Where the event sits
     # is its position here, else where SkyPortal already holds it: after a
     # restart GCN 44160's gather places AT2026fgk 1.65 arcsec from the source
-    # GRB260310A has, and none of its circulars places the burst.
-    anchor = _event_anchor(source, identity, held, gw_event or event_id in retracted_ids)
+    # GRB260310A has, and none of its circulars places the burst. An event that
+    # gets no source here gets none from SkyPortal either: a neutrino source an
+    # earlier run made sits on some object in the track (IceCube-250207A's on
+    # the supernova ZTF25aafgnar, GCN 39288), and so may one under a letterless
+    # EP name.
+    anchor = _event_anchor(
+        source,
+        identity,
+        held,
+        sourceless_event
+        or (event_id is not None and lacks_letter(event_id))
+        or event_id in retracted_ids,
+    )
     # The candidate the circular placing the event here reports at its position.
     reported_at = best_event.names if source is not None and best_event is not None else None
     on_position: set[str] = set()
@@ -2564,6 +2736,7 @@ def aggregate_event(
         sole_candidates=tuple(sole_candidates.items()) if source is None else (),
         extractions=tuple(d.extraction for d in kept),
         retracted_ids=retracted_ids,
+        unrelated_candidates=tuple(sorted((unrelated | disowned_any) - set(aliases))),
     )
 
 
@@ -2642,6 +2815,7 @@ def _remap_candidates(
     ids |= set(actions.retracted_ids)
     remap = {i: known[i] for i in ids if i != event_id and known.get(i, i) != i}
     held = _held_under_another_name(actions, known, exists, set(remap) | {event_id})
+    remap, held = _kept_apart(actions, remap, event_id), _kept_apart(actions, held, event_id)
     if not remap and not held:
         return actions
     log.info("candidate_alias_resolved", remap={**remap, **held})
@@ -2679,10 +2853,28 @@ def _held_under_another_name(
     return held
 
 
+def _kept_apart(
+    actions: SkyPortalActions, remap: Mapping[str, str], event_id: str | None
+) -> dict[str, str]:
+    """`remap` without the candidates the circulars disown or declare unrelated
+    mapped onto the event (see `SkyPortalActions.unrelated_candidates`)."""
+    apart = set(actions.unrelated_candidates)
+    event_names = {event_id, *actions.source_aliases}
+    kept = {c: t for c, t in remap.items() if not (c in apart and t in event_names)}
+    if len(kept) < len(remap):
+        log.info(
+            "unrelated_candidate_kept_apart", event_id=event_id, ids=sorted(set(remap) - set(kept))
+        )
+    return kept
+
+
 def _write_under(
     actions: SkyPortalActions, remap: Mapping[str, str], event_id: str | None
 ) -> SkyPortalActions:
-    """The actions with each candidate in `remap` written under the id it maps to."""
+    """The actions with each candidate in `remap` written under the id it maps
+    to; never a candidate the circulars keep apart from the event under the
+    event's id, nor its redshift as the event's."""
+    remap = _kept_apart(actions, remap, event_id)
     redshift = actions.redshift
     candidate_z: list[tuple[str, float, float | None]] = []
     for cid, z, z_err in actions.candidate_redshifts:
@@ -2817,11 +3009,25 @@ def remember_aliases(known: MutableMapping[str, str], actions: SkyPortalActions)
 
     The event's aliases map to its source's id; a candidate source, and an id
     written to because it already existed, map to themselves, and a
-    candidate's other names to the id it was written as.
+    candidate's other names to the id it was written as. A candidate an
+    earlier circular folded into the event and these circulars disown or
+    declare unrelated is no name of the event any more (GCN 42519's SN
+    2025absf, see `SkyPortalActions.unrelated_candidates`).
     """
     if actions.source is not None:
         for alias in (actions.source.id, *actions.source_aliases):
             known.setdefault(alias, actions.source.id)
+    event_names = {
+        *actions.source_aliases,
+        *(known[a] for a in actions.source_aliases if a in known),
+    }
+    if actions.source is not None:
+        event_names.add(actions.source.id)
+    apart = set(actions.unrelated_candidates)
+    apart |= {name for name, cid in actions.candidate_aliases if cid in apart}
+    for name in apart:
+        if name not in event_names and known.get(name) in event_names:
+            del known[name]
     written = (*(c.id for c in actions.candidate_sources), *actions.existing_targets)
     for obj_id in written:
         known.setdefault(obj_id, obj_id)

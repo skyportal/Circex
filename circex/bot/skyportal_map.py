@@ -340,6 +340,13 @@ class SkyPortalActions:
     # withdrawn, a candidate's when that candidate is. Set whether or not any
     # source is written here, so a consumer can flag those points.
     retracted_ids: tuple[str, ...] = ()
+    # Candidates a circular among these declares not the event's counterpart
+    # or disowns (an AGN, a "no candidates" list). The consumer never writes
+    # them, their points or their redshift under the event's id, whatever an
+    # earlier circular folded into the event: GCN 42470 folds GOTO25jgl/
+    # AT2025absf into GRB 251026B, and GCN 42519 finds it a Type Ia supernova
+    # "not the optical counterpart", whose z ~ 0.044 is not the burst's.
+    unrelated_candidates: tuple[str, ...] = ()
 
 
 def _provenance_note(extraction: CircularExtraction, path: str) -> str | None:

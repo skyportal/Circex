@@ -144,6 +144,39 @@ def test_the_retracted_ids_follow_the_event_to_the_id_it_has() -> None:
     assert resolved.retracted_ids == ("EP261221a",)
 
 
+def test_a_candidate_disowned_since_the_run_folded_it_stays_apart_from_the_event() -> None:
+    """GCN 42470 folded GOTO25jgl/AT2025absf into GRB 251026B; GCN 42519 finds it a
+    Type Ia "not the optical counterpart", and the run's memory sent the SN's z ~
+    0.044 to the burst."""
+    known = {"EP261015a": "EP261015a", "AT2026ahoa": "EP261015a"}
+    actions = replace(_candidate("AT2026ahoa"), unrelated_candidates=("AT2026ahoa",))
+    resolved = resolve_aliases(actions, known=known)
+    assert [c.id for c in resolved.candidate_sources] == ["AT2026ahoa"]
+    assert [p.obj_id for p in resolved.photometry] == ["AT2026ahoa"]
+    assert resolved.redshift is None
+    assert resolved.candidate_redshifts == (("AT2026ahoa", 0.31, None),)
+    remember_aliases(known, mark_existing_targets(resolved, known=known))
+    assert known == {"EP261015a": "EP261015a", "AT2026ahoa": "AT2026ahoa"}
+
+
+def test_a_disowned_candidate_held_under_one_of_the_events_names_stays_apart() -> None:
+    known = {"EP261015a": "EP261015a", "GOTO26abc": "EP261015a"}
+    actions = replace(
+        _candidate("AT2026ahoa"),
+        candidate_aliases=(("GOTO26abc", "AT2026ahoa"),),
+        unrelated_candidates=("AT2026ahoa",),
+    )
+    resolved = resolve_aliases(actions, known=known)
+    assert [c.id for c in resolved.candidate_sources] == ["AT2026ahoa"]
+    assert resolved.redshift is None
+    remember_aliases(known, resolved)
+    assert known == {
+        "EP261015a": "EP261015a",
+        "AT2026ahoa": "AT2026ahoa",
+        "GOTO26abc": "AT2026ahoa",
+    }
+
+
 def test_a_retracted_candidate_the_run_posted_as_the_event_is_flagged_as_the_event() -> None:
     known = {"EP261015a": "EP261015a", "AT2026ahoa": "EP261015a"}
     actions = replace(_candidate("AT2026ahoa"), retracted_ids=("AT2026ahoa", "EP261015a"))
