@@ -359,6 +359,20 @@ def test_an_error_region_localizes_the_event_but_makes_no_source():
     assert any("error region" in c for c in actions.comments)
 
 
+def test_a_gw_candidate_makes_no_source_at_a_circulars_coordinates():
+    """GCN 41443's only coordinates are AstroSat's pointing; a GW candidate's own
+    localization is its sky map."""
+    ex = CircularExtraction(
+        circular_id=41443,
+        event=Event(event_name="LIGO/Virgo/KAGRA S250818k"),
+        localization=Localization(ra=11.7242, dec=42.1934),
+        extraction_meta=_meta(),
+    )
+    actions = to_actions(ex, default_instrument_id=4)
+    assert actions.source is None
+    assert any("gravitational-wave candidate" in c for c in actions.comments)
+
+
 def test_a_counterpart_position_still_makes_a_source():
     ex = CircularExtraction(
         circular_id=1,
@@ -472,3 +486,45 @@ def test_uvot_optical_bands_are_uvots_own():
     assert band("white")[0] == "uvot::white"
     # a ground-based u is still Sloan's
     assert _effective_band(PhotometryExt(filter="u", mag=18.0, telescope="LCO"))[0] == "sdssu"
+
+
+def _one_point(row: PhotometryExt) -> dict[str, object]:
+    ex = CircularExtraction(
+        circular_id=46389,
+        event=Event(event_name="AT2026xyz"),
+        photometry=[row],
+        extraction_meta=_meta(),
+    )
+    (point,) = to_actions(ex, default_instrument_id=1).photometry
+    return point.altdata
+
+
+def test_a_date_only_point_carries_its_half_day_uncertainty() -> None:
+    altdata = _one_point(PhotometryExt(filter="J", limiting_mag=19.63, obs_time="2026-11-27"))
+    assert altdata["obs_mjd_error_days"] == 0.5
+
+
+def test_a_timed_point_carries_no_epoch_uncertainty() -> None:
+    altdata = _one_point(
+        PhotometryExt(filter="J", limiting_mag=19.63, obs_time="2026-11-27T16:55:58Z")
+    )
+    assert "obs_mjd_error_days" not in altdata
+
+
+def test_radio_and_xray_points_carry_the_epoch_uncertainty_too() -> None:
+    radio = PhotometryExt(
+        frequency_ghz=9.0,
+        flux_density=120.0,
+        flux_density_error=30.0,
+        flux_density_unit="uJy",
+        obs_time="2026-11-27",
+    )
+    xray = PhotometryExt(
+        bandpass="epfxt",
+        energy_band_kev=[0.5, 10.0],
+        energy_flux=3.5e-12,
+        energy_flux_error=0.5e-12,
+        obs_time="2026-11-27",
+    )
+    assert _one_point(radio)["obs_mjd_error_days"] == 0.5
+    assert _one_point(xray)["obs_mjd_error_days"] == 0.5

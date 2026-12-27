@@ -398,3 +398,58 @@ def test_one_value_over_a_pair_of_frequencies_is_declined():
     from circex.extract.regex.radio import parse_radio_with_spans
 
     assert parse_radio_with_spans("17/21 GHz flux density < 42 uJy") == []
+
+
+# GCN 40546, which observed at 3.1 GHz and compares its source with another
+# circular's 10 GHz afterglow.
+GCN_40546 = (
+    "We observed the location of the short-duration GRB 250520A (Eyles-Ferris et al., GCN "
+    "40491; SVOM/GRM Team, GCN 40495) with the MeerKAT radio telescope at 3.1 GHz for a total "
+    "of 2 hours at a mid time of 2025 May 23 at 03:50 UT (3.05 days post burst).\n\n"
+    "In preliminary analysis, we detect a ~3.4-sigma radio source with a flux density of ~18 "
+    "microJy consistent with the position of the 10 GHz radio afterglow (Schroeder et al., GCN "
+    "40518; GCN 40545) and also with the X-ray afterglow (Goad et al., GCN 40494)."
+)
+
+
+def test_40546_the_frequency_observed_at_not_the_cited_afterglows() -> None:
+    rows = [r for r, _ in parse_radio_with_spans(GCN_40546)]
+    assert [(r.frequency_ghz, r.bandpass, r.flux_density) for r in rows] == [
+        (3.1, "radio-3GHz", 18.0)
+    ]
+
+
+def test_17361_a_frequency_naming_the_measured_afterglow_is_kept() -> None:
+    rows = [
+        r
+        for r, _ in parse_radio_with_spans(
+            "We place a 3-sigma limit of ~30 microJy on the 9.8 GHz radio afterglow of GRB "
+            "150120A at 21.7 hr after the burst."
+        )
+    ]
+    assert [(r.frequency_ghz, r.limiting_flux_density) for r in rows] == [(9.8, 30.0)]
+
+
+def test_two_observing_frequencies_leave_a_bare_value_unpaired() -> None:
+    body = (
+        "We observed the field with ATCA at 5.5 and 9 GHz. We detect a source with a flux "
+        "density of 120 microJy."
+    )
+    assert parse_radio_with_spans(body) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # GCN 7193.
+        "We observed the position of the NGC 2770 transient at 1.4 GHz with the Westerbork "
+        "Synthesis Radio Telescope. The galaxy NGC 2770 is resolved and the flux density of "
+        "the galaxy core is ~4.4 mJy.",
+        # GCN 21356.
+        "We observed GRB 170714A using NOEMA tuned at 92.5 GHz. We do note the presence of an "
+        "unrelated source 12 arcsec Northwest of the afterglow position with flux density of "
+        "~0.19 mJy.",
+    ],
+)
+def test_a_galaxy_core_or_an_unrelated_source_gives_no_row(body: str) -> None:
+    assert parse_radio_with_spans(body) == []

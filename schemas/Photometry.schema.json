@@ -1,7 +1,7 @@
 {
   "$id": "https://gcn.nasa.gov/schema/main/gcn/notices/core/Photometry.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "title": "PhotometryExt",
   "description": "Magnitude-based UV/optical/NIR photometry for one source in one filter (one row).",
   "properties": {
@@ -251,6 +251,19 @@
       "default": null,
       "description": "Same epoch as obs_mjd in ISO-8601 UTC (human-legible mirror).",
       "title": "Obs Time"
+    },
+    "obs_mjd_error": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Uncertainty on obs_mjd [days]; 0.5 when the circular gives only a calendar date. Such an epoch is put at midday of that UT date, and obs_time is then the bare date (YYYY-MM-DD).",
+      "title": "Obs Mjd Error"
     },
     "object_name": {
       "anyOf": [

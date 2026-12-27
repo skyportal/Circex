@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import pytest
+
 from circex.bot import aggregate_event, gather_by_xref
+from circex.bot.aggregate import _sentence_at
 from circex.extract.regex import RegexExtractor
 
 
@@ -170,7 +173,8 @@ def test_a_retraction_withdraws_the_event_photometry():
 
     The retraction cross-references the circular it withdraws, so the aggregate
     contains both; posting the withdrawn rows again is the one thing it must not
-    do.
+    do. Naming no report, it withdraws the event's counterpart as reported
+    before it.
     """
     from circex.bot.aggregate import aggregate_event
     from circex.extract.protocol import Circular
@@ -194,7 +198,11 @@ def test_a_retraction_withdraws_the_event_photometry():
                 retraction=retracting,
                 photometry=[]
                 if retracting
-                else [PhotometryExt(filter="r", bandpass="sdssr", mag=17.91, obs_mjd=61286.55)],
+                else [
+                    PhotometryExt(
+                        filter="r", bandpass="sdssr", mag=17.91, mag_error=0.02, obs_mjd=61286.55
+                    )
+                ],
                 extraction_meta=ExtractionMeta(extractor="stub"),
             )
 
@@ -204,7 +212,9 @@ def test_a_retraction_withdraws_the_event_photometry():
     ]
     actions = aggregate_event(records, _Ext(), default_instrument_id=1)
     assert actions.photometry == []
-    assert any("withdraws this counterpart" in c for c in actions.comments)
+    assert actions.source is None
+    assert "GCN 45503 withdraws a counterpart." in actions.comments
+    assert actions.retracted_ids == ("GRB260903A",)
 
 
 def test_aggregate_prefers_a_line_redshift_over_a_host_association() -> None:
@@ -247,3 +257,44 @@ def test_aggregate_keeps_the_earlier_of_two_equally_good_redshifts() -> None:
     actions = aggregate_event(records, RegexExtractor(), default_instrument_id=7, group_ids=[3])
     assert actions.redshift is not None
     assert actions.redshift[0] == 1.20
+
+
+@pytest.mark.parametrize(
+    ("body", "at", "sentence"),
+    [
+        # A band letter ends a sentence: the redshift after it is the burst's.
+        (
+            "We also imaged the nearby transient AT2026abc in filter r. Our spectrum of "
+            "GRB 260101A shows lines at z = 1.234.",
+            "z = 1.234",
+            "Our spectrum of GRB 260101A shows lines at z = 1.234.",
+        ),
+        # "et al." and GCN 44866's "et. al." end none.
+        (
+            "The host galaxy of AT2026ong (Gompertz et. al., GCN 44864) has a redshift of "
+            "z ~ 0.126.",
+            "z ~ 0.126",
+            "The host galaxy of AT2026ong (Gompertz et. al., GCN 44864) has a redshift of "
+            "z ~ 0.126.",
+        ),
+        (
+            "AT2026fgk (Hinds et al. 2026) has z = 0.11. It faded.",
+            "z = 0.11",
+            "AT2026fgk (Hinds et al. 2026) has z = 0.11.",
+        ),
+        # Nor do an initial, "R.A." or "Dec.".
+        (
+            "J. Smith observed AT2026abc at R.A. = 10.1, Dec. = -20.1 and measured z = 0.2. Next.",
+            "z = 0.2",
+            "J. Smith observed AT2026abc at R.A. = 10.1, Dec. = -20.1 and measured z = 0.2.",
+        ),
+        # A question mark does, and so does a paragraph break.
+        (
+            "Is AT2026abc the counterpart? Its redshift is z = 0.3\n\nGRB 260101A is not.",
+            "z = 0.3",
+            "Its redshift is z = 0.3",
+        ),
+    ],
+)
+def test_the_sentence_a_value_is_read_from(body: str, at: str, sentence: str) -> None:
+    assert _sentence_at(body, body.index(at)).strip() == sentence.strip()

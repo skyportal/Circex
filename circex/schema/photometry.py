@@ -135,6 +135,14 @@ class PhotometryExt(BaseModel):
         default=None,
         description="Same epoch as obs_mjd in ISO-8601 UTC (human-legible mirror).",
     )
+    obs_mjd_error: float | None = Field(
+        default=None,
+        description=(
+            "Uncertainty on obs_mjd [days]; 0.5 when the circular gives only a "
+            "calendar date. Such an epoch is put at midday of that UT date, and "
+            "obs_time is then the bare date (YYYY-MM-DD)."
+        ),
+    )
 
     # ---- optical-specific extensions added by Circex ----
     object_name: str | None = Field(
@@ -238,13 +246,39 @@ class PhotometryExt(BaseModel):
 
         The regex path sets both; an LLM may set only obs_time. When exactly one
         is present, derive the other so SkyPortal always gets obs_mjd.
-        """
-        if (self.obs_mjd is None) != (self.obs_time is None):
-            from circex.extract.timing import normalize_pair
 
+        An obs_time naming only a day ("2026-12-16", no time of day and no
+        decimal day) is a date-only epoch: obs_mjd goes to midday of that date,
+        obs_time to the bare date, and obs_mjd_error to half a day. Midnight,
+        which is what the date alone converts to, put such points up to a day
+        early. An obs_mjd with a fraction of its own on that day is the more
+        precise of the two and is kept, with obs_time rewritten to match it.
+        """
+        from circex.extract.timing import (
+            DATE_ONLY_MJD_ERROR,
+            date_only_epoch,
+            normalize_pair,
+        )
+
+        if (self.obs_mjd is None) != (self.obs_time is None):
             pair = normalize_pair(self.obs_mjd, self.obs_time)
             if pair is not None:
                 self.obs_mjd, self.obs_time = pair
+        # A clock time rules out a bare date without parsing anything.
+        if self.obs_mjd_error is not None or self.obs_time is None or ":" in self.obs_time:
+            return self
+        day = date_only_epoch(self.obs_time)
+        if day is None:
+            return self
+        # The date's own midnight or midday is the date restated, not a time.
+        if self.obs_mjd is None or self.obs_mjd in (day[0] - 0.5, day[0]):
+            self.obs_mjd, self.obs_time = day
+            self.obs_mjd_error = DATE_ONLY_MJD_ERROR
+        else:
+            # obs_mjd states more than the date does; mirror it instead.
+            pair = normalize_pair(self.obs_mjd, None)
+            if pair is not None:
+                self.obs_time = pair[1]
         return self
 
     @model_validator(mode="after")

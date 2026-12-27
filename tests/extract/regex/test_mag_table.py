@@ -278,6 +278,89 @@ def test_reference_star_photometry_excluded() -> None:
     assert sorted(p.mag for p in rows if p.mag is not None) == [20.1]
 
 
+def test_46410_stars_calibrated_against_leave_the_transients_magnitude() -> None:
+    """The reference stars of a calibration carry no magnitude in that sentence."""
+    text = (
+        "Using the Kinder pipeline, with image subtraction performed using archival images "
+        "from the DESI Legacy Imaging Surveys as templates and photometric calibration "
+        "against SkyMapper reference stars, we measure an AB magnitude of r = 20.14 +/- 0.16."
+    )
+    assert [(p.filter, p.mag) for p in parse_single_mags(text)] == [("r", 20.14)]
+
+
+def test_9610_one_named_reference_star_keeps_its_magnitude_out() -> None:
+    text = (
+        "The photometry is based on reference star USNO-B1.0 1144-0210607 (J2000) 14 09 58.32 "
+        "+24 27 35.6), assuming R=16.46."
+    )
+    assert parse_single_mags(text) == []
+
+
+def test_43615_the_i_of_ie_is_not_the_i_band() -> None:
+    """Only the H limit the abbreviation leads up to is a row."""
+    text = (
+        "No new sources are detected inside the EP-FXT error circle in the subtraction, down "
+        "to the limit of the least deep image, i.e. upper limiting AB magnitude of H > 23.3 "
+        "(calibrated using nearby stars from the 2MASS catalog)."
+    )
+    assert [(p.filter, p.limiting_mag) for p in parse_single_mags(text)] == [("H", 23.3)]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # GCN 39639: a colour, not an r-band limit.
+        "AT2025dws is red (g−r>0.4 mag) and is coincident with a faint source.",
+        # GCN 42004.
+        "according to the g- and r-band dropouts with g-r > 0.68 mag and r-i ~ 1.45 mag.",
+    ],
+)
+def test_a_colour_index_is_no_magnitude(text: str) -> None:
+    assert parse_single_mags(text) == []
+
+
+def test_44653_r_subscript_c_is_cousins_r_not_clear() -> None:
+    rows = parse_single_mags(
+        "In single images the detection limit gradually improved from R_C > 17.1 in the "
+        "first frame."
+    )
+    assert [(p.filter, p.limiting_mag, p.bandpass) for p in rows] == [("R", 17.1, "bessellr")]
+
+
+def test_44530_a_spaced_plus_minus_still_gives_the_error() -> None:
+    """Without its error the detection was skipped and the galaxy's values posted instead."""
+    rows = parse_single_mags(
+        "The preliminary unsubtracted magnitudes derived for that source are:\n\n"
+        "r = 21.32 + /- 0.03,\n\nz = 20.23 + /- 0.03.\n"
+    )
+    assert [(p.filter, p.mag, p.mag_error) for p in rows] == [
+        ("r", 21.32, 0.03),
+        ("z", 20.23, 0.03),
+    ]
+
+
+def test_46087_cited_limits_give_way_to_the_circulars_own() -> None:
+    text = (
+        "We obtained three 300-s exposures in the clear C band, for a total exposure time of "
+        "900 s.\n\nThe representative 5-sigma point-source limiting magnitude measured from "
+        "blank-sky apertures on the observed stack is 20.13 mag in the clear band.\n\n"
+        "NOT reported 5-sigma limits of r > 23.9 and z > 21.5 mag (Zhu et al., GCN 45882), and "
+        "SVOM/VT reported 3-sigma limits of VT_B > 23.4 and VT_R > 23.1 mag (Ma et al., GCN "
+        "45884)."
+    )
+    assert [(p.bandpass, p.limiting_mag) for p in parse_single_mags(text)] == [("ps1::open", 20.13)]
+
+
+def test_42751_the_archival_host_magnitude_is_not_the_transients() -> None:
+    text = (
+        "In the NOT image, we measure an AB magnitude of r = 20.52+/-0.04, calibrated against "
+        "the Pan-STARRS catalog and not corrected for Galactic extinction. At this location, "
+        "a source can be marginally seen in the deeper Legacy Source images, with an AB "
+        "magnitude of r = 24.18 +/- 0.26."
+    )
+    assert [p.mag for p in parse_single_mags(text)] == [20.52]
+
+
 # ---- pipe-delimited (markdown) tables ----
 
 
@@ -433,6 +516,21 @@ def test_pipe_candidate_refuses_multi_row_survey_lists() -> None:
         + "| ZTF26xxyyzzq |  AT 2026abc  | 12.5000000 | -4.1000000 | g      | 20.10 | 0.10   |\n"
     )
     assert parse_pipe_candidate_with_span(multi) is None
+
+
+def test_pipe_candidate_refuses_a_region_centre() -> None:
+    """GCN 42019: an IPN annulus 113 degrees in radius placed GRB 250926A at its centre."""
+    from circex.extract.regex.mag_table import parse_pipe_candidate_with_span
+
+    annulus = (
+        "| Annulus Center RA (J2000, deg) | Annulus Center Dec (J2000, deg) "
+        "| Annulus Radius (deg) |\n"
+        "| ------------------------------ | ------------------------------- "
+        "| -------------------- |\n"
+        "| 356.91                         | 27.35                           "
+        "| 113 +11/-10          |\n"
+    )
+    assert parse_pipe_candidate_with_span(annulus) is None
 
 
 @pytest.mark.parametrize(
@@ -796,6 +894,385 @@ def test_a_row_whose_magnitude_column_is_misread_is_dropped():
     assert parse_pipe_table_with_spans(body) == []
 
 
+def test_a_sexagesimal_candidate_row_and_its_indented_second_epoch_are_read():
+    """GCN 41406: GOTO writes its positions sexagesimal and leaves a later
+    epoch's name and coordinates blank by indenting the row."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "Name       | RA(J2000)   | Dec(J2000)   |  T-T0 (h) |  Filter | Mag (AB) \n"
+        "GOTO25fzq  | 03:04:13.52 | -03:07:30.82 |    0.54   |  L      | 18.71 ± 0.14\n"
+        "                                        |    1.67   |  L      | 19.49 ± 0.18\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert [(r.object_name, r.filter, r.mag, r.mag_error) for r in rows] == [
+        ("GOTO25fzq", "L", 18.71, 0.14),
+        ("GOTO25fzq", "L", 19.49, 0.18),
+    ]
+    assert {(round(r.ra, 5), round(r.dec, 5)) for r in rows} == {(46.05633, -3.12523)}
+
+
+def test_a_candidate_table_in_typeset_frames_is_read():
+    """GCN 39639: ZTF's "+---+" frames arrive as "±–––-+" and ended the table
+    before its one row, leaving AT2025dws with no position."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "we identified the following candidate optical afterglow:\n\n"
+        "±–––––––––––––––––––––––––––––––––––––––-+\n"
+        "| ZTF Name | IAU Name | RA (deg) | DEC (deg) | Filter | Mag | MagErr |\n"
+        "±–––––––––––––––––––––––––––––––––––––––-+\n"
+        "| ZTF25aaitvjt | AT2025dws | 210.801761 | -8.502842 | r | 18.48| 0.107 |\n"
+        "±–––––––––––––––––––––––––––––––––––––––-+\n"
+    )
+    (row,) = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert (row.object_name, row.object_aliases) == ("AT2025dws", ["ZTF25aaitvjt"])
+    assert (row.ra, row.dec) == (210.801761, -8.502842)
+    assert (row.filter, row.mag, row.mag_error) == ("r", 18.48, 0.107)
+
+
+def test_a_candidate_tables_filt_column_gives_each_row_its_band():
+    """GCN 42677: ZTF heads its per-row band "Filt"; unread, all eight rows took
+    the r the prose names, six of them g-band."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "Candidates were observed in the g- and r-band.\n\n"
+        "| ZTF Name      | RA (deg)   | DEC (deg) | MJD      | Filt | Mag   | MagErr |\n"
+        "| ------------- | ---------- | --------- | -------- | ---- | ----- | ------ |\n"
+        "| ZTF25aceekrn* | 180.101460 | 49.047764 | 60992.43 | g    | 21.04 | 0.22   |\n"
+        "| ZTF25aceemla  | 185.395940 | 56.586290 | 60992.46 | r    | 21.25 | 0.23   |\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    # the footnote mark is not part of the name
+    assert [(r.object_name, r.filter, r.bandpass, r.mag) for r in rows] == [
+        ("ZTF25aceekrn", "g", "sdssg", 21.04),
+        ("ZTF25aceemla", "r", "sdssr", 21.25),
+    ]
+
+
+def test_a_master_log_headed_filt_stays_unread():
+    """MASTER heads its logs "Filt." too, but they list a limit per field tiled
+    across the error box (GCN 39316), not measurements of the transient."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "We obtain a following upper limits.\n\n"
+        "Tmid-T0  |      Date Time      |          Site       |             Coord (J2000)"
+        "          |Filt.| Expt. | Limit| Comment\n"
+        "  143466 | 2025-02-13 23:34:42 |   MASTER-Kislovodsk | (07h 38m 18.21s , +60d 29m 46.9s)"
+        " |   C |    60 | 15.6 |        \n"
+    )
+    assert parse_pipe_table_with_spans(body) == []
+
+
+def test_each_band_column_gives_its_own_rows():
+    """GCN 42867: KMTNet's "R (AB mag) | I (AB mag)" read as one magnitude column
+    posted each candidate's I value as its R."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "Name | RA (deg) | Dec (deg) | R (AB mag) | I (AB mag) | Date-Obs (UTC) | Redshift\n"
+        "-----|----------|-----------|------------|------------|-------------------|---------\n"
+        "AT2025aebs   | 354.16948 | -33.01666 | 20.42 ± 0.05 | 20.66 ± 0.07 "
+        "| 2025-11-16T12:24:50 | 0.1642\n"
+        "AT2025adbw   | 3.31215   | -36.40843 | 19.07 ± 0.02 | —            "
+        "| 2025-11-14T14:23:37 | —\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert [(r.object_name, r.filter, r.bandpass, r.mag, r.mag_system) for r in rows] == [
+        ("AT2025aebs", "R", "bessellr", 20.42, "AB"),
+        ("AT2025aebs", "I", "besselli", 20.66, "AB"),
+        ("AT2025adbw", "R", "bessellr", 19.07, "AB"),
+    ]
+    assert rows[0].ra == 354.16948 and rows[2].ra == 3.31215
+
+
+def test_a_capitalised_band_header_naming_g_or_z_is_sloan():
+    """GCN 39934: DECam's "MAG_R | MAG_R_ERR | MAG_I | ..." names Sloan bands in
+    capitals, and each band has its own error column."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "| TYPE | ID | ATNAME | RA | DEC | MAG_R | MAG_R_ERR | MAG_I | MAG_I_ERR | MAG_Z "
+        "| MAG_Z_ERR |\n"
+        "| -------- | ------- | --------- | ---------- | ---------- | ----- | ---- | ----- "
+        "| ---- | ----- | ---- |\n"
+        "| SN_LIKE | 2290892 | AT2025gei | 143.636743 | 9.980209 | N/A | N/A | 20.59 | 0.03 "
+        "| N/A | N/A |\n"
+        "| AGN_LIKE | 2290036 | AT2025gek | 145.199481 | 10.828527 | 20.77 | 0.04 | 20.62 "
+        "| 0.03 | 20.69 | 0.1 |\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert [(r.object_name, r.filter, r.mag, r.mag_error) for r in rows] == [
+        ("AT2025gei", "i", 20.59, 0.03),
+        ("AT2025gek", "r", 20.77, 0.04),
+        ("AT2025gek", "i", 20.62, 0.03),
+        ("AT2025gek", "z", 20.69, 0.1),
+    ]
+    assert rows[0].object_aliases == ["2290892"]
+
+
+def test_a_candidate_whose_tns_name_is_n_a_is_named_by_its_survey_id():
+    """GCN 39992: DECam's ATNAME is "N/A" for a candidate not yet on TNS. Read
+    as a name, it put 13 different candidates on one "N/A" light curve."""
+    from circex.extract.regex.mag_table import (
+        parse_pipe_table_with_spans,
+        parse_table_positions_with_spans,
+    )
+
+    body = (
+        "| TYPE | ID | ATNAME | RA | DEC | MAG_R | MAG_R_ERR | MAG_I | MAG_I_ERR | MAG_Z "
+        "| MAG_Z_ERR |\n"
+        "| -------- | ------- | --------- | ---------- | ---------- | ----- | ---- | ----- "
+        "| ---- | ----- | ---- |\n"
+        "| AGN_LIKE | 2291223 | N/A | 146.389563 | 13.131801 | 20.56 | 0.02 | 20.64 | 0.04 "
+        "| 20.52 | 0.05 |\n"
+        "| AGN_LIKE | 2292003 | N/A | 144.007084 | 9.336975 | 21.18 | 0.03 | 21.16 | 0.05 "
+        "| 21.6 | 0.11 |\n"
+        "| SN_LIKE | 2292854 | AT2025ggw | 142.67125 | 6.637349 | N/A  | N/A  | 20.75 | 0.04 "
+        "| 20.72 | 0.06 |\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert [(r.object_name, r.object_aliases, r.filter) for r in rows] == [
+        ("2291223", [], "r"),
+        ("2291223", [], "i"),
+        ("2291223", [], "z"),
+        ("2292003", [], "r"),
+        ("2292003", [], "i"),
+        ("2292003", [], "z"),
+        ("AT2025ggw", ["2292854"], "i"),
+        ("AT2025ggw", ["2292854"], "z"),
+    ]
+    assert [names for names, *_ in parse_table_positions_with_spans(body)] == [
+        ["2291223"],
+        ["2292003"],
+        ["AT2025ggw", "2292854"],
+    ]
+
+
+# GCN 46441, the Legacy Survey galaxies near its TESS transient.
+_GCN_46441_GALAXIES = (
+    "While we cannot rule out a stellar flare, we disfavour it based on the lack of stellar "
+    "source in Legacy Survey DR11 (LSDR11; Dey et al., 2019) within 21 arcseconds (the TESS "
+    "pixel scale) of the transient position.  Additionally, below, we find two nearby "
+    "extended objects in LSDR11:\n\n"
+    '| Separation (") | Type | Mag g        | Mag r        | Mag i        | Mag z        '
+    "| photo_z       | p_cc   \n"
+    "| -------------- | ---- | ------------ | ------------ | ------------ | ------------ "
+    "| ------------- |------------- |\n"
+    "| 3.69           | DEV  | 24.21 ± 0.21 | 23.08 ± 0.12 | 21.95 ± 0.06 | 21.28 ± 0.05 "
+    "| 0.841 ± 0.208 |0.13|\n"
+    "| 4.43           | REX  | 23.38 ± 0.08 | 22.32 ± 0.05 | 21.86 ± 0.04 | 21.74 ± 0.06 "
+    "| 0.501 ± 0.134 |0.10|\n\n"
+    "where p_cc is the probability of chance coincidence of each galaxy with the transient "
+    "(Bloom et al., 2002) and type is LSDR11's morphological classification.\n"
+)
+
+
+def test_a_table_of_catalogued_galaxies_is_not_photometry():
+    """GCN 46441: the two galaxies' g, r, i and z were read as eight magnitudes
+    of the transient, timed at its TESS detection."""
+    from circex.extract.regex.mag_table import catalogue_table_spans, parse_pipe_table_with_spans
+
+    assert parse_pipe_table_with_spans(_GCN_46441_GALAXIES) == []
+    ((start, end),) = catalogue_table_spans(_GCN_46441_GALAXIES)
+    table = _GCN_46441_GALAXIES[start:end]
+    assert table.startswith("| Separation") and "21.74 ± 0.06" in table
+    assert "where p_cc" not in table
+
+
+def test_an_untimed_band_table_naming_no_candidate_is_not_photometry():
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = "| Type | Mag g | Mag r |\n| --- | --- | --- |\n| DEV | 24.21 ± 0.21 | 23.08 ± 0.12 |\n"
+    assert parse_pipe_table_with_spans(body) == []
+
+
+def test_a_galaxy_table_no_longer_displaces_the_circulars_own_limit():
+    """GCN 46441's table in a Swift GRB's circular: read first, the galaxies'
+    magnitudes displaced the limit the circular states in prose."""
+    from circex.extract.protocol import Circular
+    from circex.extract.regex import RegexExtractor
+
+    body = (
+        "We observed the field of the Swift GRB 261026C with the 2m telescope starting at "
+        "2026-10-26 07:28 UTC. The Swift/XRT enhanced position is RA, Dec = 63.81375, -6.47389 "
+        "(J2000) with an uncertainty of 2.5 arcsec (Goad et al., GCN 46400).\n\n"
+        "No new source is detected within the XRT error circle down to r > 22.5 mag. Below, we "
+        "list the two nearby extended objects in the Legacy Survey DR11:\n\n"
+        + _GCN_46441_GALAXIES.split("LSDR11:\n\n", 1)[1]
+    )
+    extraction = RegexExtractor().extract(Circular(circular_id=1, subject="GRB 261026C", body=body))
+    assert [(r.filter, r.mag, r.limiting_mag) for r in extraction.photometry] == [("r", None, 22.5)]
+
+
+def test_a_table_of_candidates_hosts_is_not_their_photometry():
+    """GCN 27227 tabulates each DESGW candidate's host, "HOST SEP | HOST MAG_i",
+    and desgw-200224-i took its host's i = 21.47 at the host's position."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "We took 90 second i band exposures and repeated coverage of the area a second time to "
+        "rule out moving objects. The candidates from our first night of observations are "
+        "tabulated below:\n\n\n"
+        "TNS ID  | DESGW NAME    | RA |   DEC | MAG_i\n\n"
+        "2020dlt | desgw-200224-i | 172.183856 | -7.852997  | 21.47 +/- 0.05\n\n\n"
+        "Candidates with a host galaxy in SDSS or 2MASS have host galaxy properties tabulated "
+        "below:\n\n\n"
+        "TNS ID  | DESGW NAME    | HOST ID | HOST RA   | HOST DEC | HOST SEP (°) |  HOST MAG_i "
+        "| Host Redshift | SOURCE\n\n"
+        "2020dlt | desgw-200224-i | 1237671140940252161 | 172.183362 | -7.853086  | 1.79 | 21.47 "
+        "| 0.188+/- 0.041 | SDSS\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert [(r.object_name, r.mag, r.mag_error, r.ra) for r in rows] == [
+        ("desgw-200224-i", 21.47, 0.05, 172.183856)
+    ]
+
+
+def test_an_untimed_table_in_a_passage_about_a_host_galaxy_is_not_photometry():
+    # As a magnitude in the same passage would be.
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "The host galaxy has the following magnitudes in our stacked images:\n\n"
+        "| Filter | Mag (AB) |\n| ------ | -------- |\n| r | 22.10 +/- 0.05 |\n"
+    )
+    assert parse_pipe_table_with_spans(body) == []
+
+
+def test_a_timed_table_after_host_subtraction_is_still_read():
+    """GCN 26500: the lead-in names the host galaxy, but the table is timed, and
+    it is the transient's light curve after the host was subtracted."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "We obtained a series of 180s exposures in ugri filters finding the following "
+        "magnitudes (AB)\nafter host galaxy subtraction using SDSS images:\n\n"
+        "JD         | mag    | err  | filter\n"
+        "2458836.69 | 19.62  | 0.10 | g\n"
+        "2458836.70 | 19.61  | 0.11 | g\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert [(r.filter, r.mag) for r in rows] == [("g", 19.62), ("g", 19.61)]
+
+
+def test_an_infrared_galaxy_survey_is_no_red_galaxy():
+    """GCN 37250 calibrates against "VISTA Kilo-Degree Infrared Galaxy Survey
+    (VIKING) stars": a "red galaxy" inside "Infrared Galaxy" lost its J limit."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "At the candidate position given by EP/FXT, we detect no uncatalogued sources in "
+        "J-band. Using nearby VISTA Kilo-Degree Infrared Galaxy Survey (VIKING) stars for "
+        "preliminary calibration we derive the following limiting magnitudes, not corrected "
+        "for Galactic extinction:  \n\n\n"
+        "Filter | Mag (Vega)     | Total exposure time (s) \n"
+        "-------|----------------|-------------------------\n"
+        "J      | >21.3          | 1800\n"
+    )
+    (row,) = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert (row.filter, row.mag, row.limiting_mag) == ("J", None, 21.3)
+
+
+def test_a_colour_column_is_no_band_and_an_id_is_an_alias():
+    """GCN 39318: DECam GW-MMADS gives "mag_i | mag_i_err | mag_r-mag_i"; the
+    colour was read as the magnitude, and the survey's id was dropped."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "| id | AT name | ra | dec | discovery_date (UT) | mag_i | mag_i_err | mag_r-mag_i |\n"
+        "| ------------------------ | ---------- | ---------- | ---------- "
+        "| ----------------------- | ------ | ----- | ----- |\n"
+        "| T202502131633495m700257* | AT 2025bnt | 248.456112 | -70.049160 "
+        "| 2025-02-13 06:52:20.818 | 21.359 | 0.062 | 0.886 |\n"
+    )
+    (row,) = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert (row.filter, row.mag, row.mag_error) == ("i", 21.359, 0.062)
+    assert (row.object_name, row.object_aliases) == ("AT 2025bnt", ["T202502131633495m700257"])
+    assert row.obs_time is not None and row.obs_time.startswith("2025-02-13T06:52")
+
+
+def test_a_bare_band_beside_its_uncertainty_is_a_magnitude_column():
+    """GCN 42707 (Rubin): "g | unc_g | i | unc_i", and a dash for a band not seen."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "| AT Name    | Observation Date [UTC] | RA      | Dec      | g     | unc_g | i     "
+        "| unc_i |\n"
+        "|------------|------------------------|---------|----------|-------|-------|-------"
+        "|-------|\n"
+        "| AT2025adhf | 2025-11-15             | 40.9351 | -55.3184 | -     | -     | 19.21 "
+        "| 0.004 |\n"
+    )
+    (row,) = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert (row.object_name, row.filter, row.mag) == ("AT2025adhf", "i", 19.21)
+    assert row.mag_error == 0.004
+
+
+def test_a_band_with_an_epoch_column_of_its_own_is_dated_by_it():
+    """GCN 43257 (Rubin): each band is timed apart, "mjd_g | g | unc_g | mjd_i | ..."."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "|tnsName|ra|dec|mjd_g|g|unc_g|mjd_i|i|unc_i|photoz|notes|\n"
+        "|-------|--|---|-----|-|-----|-----|-|-----|------|-----|\n"
+        "|AT2025aill|38.7231|-57.9901|60994.10|23.88|0.09|60994.16|22.12|0.05|-|transient|\n"
+    )
+    rows = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert [(r.object_name, r.filter, r.mag, round(r.obs_mjd or 0, 2)) for r in rows] == [
+        ("AT2025aill", "g", 23.88, 60994.10),
+        ("AT2025aill", "i", 22.12, 60994.16),
+    ]
+
+
+def test_an_ra_cell_holding_both_coordinates_is_split():
+    """GCN 39215: GOTO put "RA, Dec" in the RA column, so the magnitude sat under Dec."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = (
+        "Observations used the GOTO L-band filter.\n\n"
+        "|  Internal name |  IAU name  |  RA(J2000) |  Dec(J2000)  |     Mag(AB)    |\n"
+        "|    GOTO25aeb | AT2025bar | 11:22:43.66, -45:34:28.58 | 20.32 +/- 0.15 |\n"
+    )
+    (row,) = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert (row.object_name, row.mag) == ("AT2025bar", 20.32)
+    assert (round(row.ra, 5), round(row.dec, 5)) == (170.68192, -45.57461)
+
+
+def test_an_id_column_outside_a_candidate_table_names_nothing():
+    """An observation number is no object's name: the row stays the circular's."""
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    body = "| ID | Date | Filter | Mag |\n| obs1 | 2025-11-15 | r | 20.1 |\n"
+    (row,) = [p for p, _ in parse_pipe_table_with_spans(body)]
+    assert row.object_name is None and row.mag == 20.1
+
+
+def test_a_candidate_table_places_its_object_even_when_no_band_is_named():
+    """GCN 44864: GOTO's one-row table, ruled and spaced, gives AT2026ong's
+    position; its band is named only in prose, so its light curve is read there."""
+    from circex.extract.regex.mag_table import (
+        parse_pipe_table_with_spans,
+        parse_table_positions_with_spans,
+    )
+
+    body = (
+        "We identify one candidate optical counterpart:\n\n\n"
+        "+--------------------------------------------------------------------------+\n\n"
+        "|  Internal name |  IAU name  | RA (J2000) |  dec (J2000) |       AB mag      |\n\n"
+        "+--------------------------------------------------------------------------+\n\n\n"
+        "|    GOTO26fqf   |  AT2026ong | 314.468601 |  34.277287  | 19.54 ± 0.10 |\n\n\n"
+        "+--------------------------------------------------------------------------+\n"
+    )
+    assert parse_pipe_table_with_spans(body) == []
+    ((names, ra, dec, span),) = parse_table_positions_with_spans(body)
+    assert names == ["AT2026ong", "GOTO26fqf"]
+    assert (ra, dec) == (314.468601, 34.277287)
+    assert "GOTO26fqf" in span.snippet
+
+
 def test_unfiltered_light_records_that_no_filter_was_used():
     """ps1::open is the open-filter response, the honest home for clear light."""
     from circex.extract.regex.mag_table import infer_bandpass
@@ -922,3 +1399,323 @@ def test_uvot_rejects_three_numbers_that_are_not_a_time_window() -> None:
     """Tstart must precede Tstop, and the exposure must fit between them."""
     assert _uvot("v    619    219    394    16.60  0.07\n") == []
     assert _uvot("v    219    619    9999   16.60  0.07\n") == []
+
+
+# ---- SVOM/VT tables: one column per band, mid-times relative to T0 ----
+
+# GCN 46458, the plus-minus sign arriving as U+FFFD as it does in the archive.
+_VT_WIDE_TABLE = (
+    "| **date-obs (UTC)**  | **mid-time (t-T0)** | **exposure** | **VT_B mag(AB)** "
+    "| **VT_R mag(AB)** |\n"
+    "| ------------------- | ------------------- | ------------ | ---------------- "
+    "| ---------------- |\n"
+    "| 2026-12-16T11:02:39 | 9.73 min            | 6x70 s       | 19.46 \ufffd 0.10     "
+    "| 18.70 \ufffd 0.01     |\n"
+    "| 2026-12-16T11:09:39 | 16.73 min           | 6x70 s       | 20.03 \ufffd 0.20     "
+    "| 19.21 \ufffd 0.01     |\n"
+)
+_GCN_46458_T0 = (
+    "After the trigger by SVOM/ECLAIRs (sb26121602) at 2026-12-16T10:56:25 UTC(T0), "
+    "SVOM performed an automatic slew on the burst location.\n\n"
+)
+_T0_46458_MJD = 61390.455845  # 2026-12-16T10:56:25
+
+
+def _pipe(text: str, trigger_time=None):
+    from circex.extract.regex.mag_table import parse_pipe_table_with_spans
+
+    return [row for row, _ in parse_pipe_table_with_spans(text, trigger_time)]
+
+
+def test_a_wide_table_gives_one_row_per_band_column() -> None:
+    rows = _pipe(_GCN_46458_T0 + _VT_WIDE_TABLE)
+    assert [(r.filter, r.mag, r.mag_error) for r in rows] == [
+        ("VT_B", 19.46, 0.10),
+        ("VT_R", 18.70, 0.01),
+        ("VT_B", 20.03, 0.20),
+        ("VT_R", 19.21, 0.01),
+    ]
+    assert all(r.mag_system == "AB" for r in rows)
+    assert [r.bandpass for r in rows] == ["svomvtb", "svomvtr", "svomvtb", "svomvtr"]
+
+
+def test_a_wide_table_is_timed_from_the_stated_trigger_plus_its_mid_times() -> None:
+    rows = _pipe(_GCN_46458_T0 + _VT_WIDE_TABLE)
+    expected = [_T0_46458_MJD + 9.73 / 1440] * 2 + [_T0_46458_MJD + 16.73 / 1440] * 2
+    assert [r.obs_mjd for r in rows] == [pytest.approx(m, abs=1e-6) for m in expected]
+
+
+def test_the_callers_trigger_time_comes_before_the_stated_one() -> None:
+    from datetime import datetime
+
+    # 25 s before the stated T0: close enough to the date-obs column that the
+    # offsets still count from it.
+    t0 = datetime(2026, 12, 16, 10, 56, 0, tzinfo=UTC)
+    (first, *_) = _pipe(_GCN_46458_T0 + _VT_WIDE_TABLE, t0)
+    assert first.obs_mjd == pytest.approx(61390.455556 + 9.73 / 1440, abs=1e-6)
+
+
+def test_an_offset_disagreeing_with_the_rows_own_date_gives_way_to_it() -> None:
+    from datetime import datetime
+
+    # A T0 an hour out puts T0 + 9.73 min 53 min before the row's date-obs,
+    # far more than its 6x70 s exposure: the date-obs is the row's time.
+    t0 = datetime(2026, 12, 16, 10, 0, 0, tzinfo=UTC)
+    rows = _pipe(_GCN_46458_T0 + _VT_WIDE_TABLE, t0)
+    assert [r.obs_time for r in rows] == ["2026-12-16T11:02:39Z"] * 2 + ["2026-12-16T11:09:39Z"] * 2
+
+
+def test_with_no_trigger_time_a_wide_table_falls_back_to_its_dates() -> None:
+    rows = _pipe(_VT_WIDE_TABLE)
+    assert [r.obs_time for r in rows] == ["2026-12-16T11:02:39Z"] * 2 + ["2026-12-16T11:09:39Z"] * 2
+
+
+def test_a_wide_table_reads_limits_and_a_dropped_minus_sign() -> None:
+    # A ">" cell is a limit; GCN 46338 types "+/0.01" for "+/-0.01".
+    text = (
+        "| **date-obs (UTC)**  | **mid-time - T0** | **exposure** | **VT_B mag(AB)** "
+        "| **VT_R mag(AB)** |\n"
+        "| ------------------- | ----------------- | ------------ | ---------------- "
+        "| ---------------- |\n"
+        "| 2026-11-22T22:52:16 | 5.93 min          | 1x70s        | > 20.1           "
+        "| 17.51 +/0.01     |\n"
+    )
+    vt_b, vt_r = _pipe(text)
+    assert (vt_b.filter, vt_b.mag, vt_b.limiting_mag, vt_b.is_detection) == (
+        "VT_B",
+        None,
+        20.1,
+        False,
+    )
+    assert (vt_r.filter, vt_r.mag, vt_r.mag_error) == ("VT_R", 17.51, 0.01)
+
+
+def test_a_long_vt_table_takes_its_offsets_unit_from_the_header() -> None:
+    # GCN 46470: seconds after T0, with T0 implied by the observation start.
+    text = (
+        "The observation began at 2026-12-16T11:01:29 UTC, 304 seconds after T0, in the "
+        "VT_B and VT_R channels simultaneously.\n\n"
+        "| mid time after T0 (s) | exposure time (s) | band | mag (AB)     |\n"
+        "| --------------------- | ----------------- | ---- | ------------ |\n"
+        "| 339                 | 70                | VT_B | 18.66+/-0.07 |\n"
+        "| 36462               | 33*70                | VT_B | 21.63+/-0.13 |\n"
+    )
+    rows = _pipe(text)
+    assert [r.obs_mjd for r in rows] == [
+        pytest.approx(_T0_46458_MJD + 339 / 86400, abs=1e-6),
+        pytest.approx(_T0_46458_MJD + 36462 / 86400, abs=1e-6),
+    ]
+
+
+def test_a_vt_table_writes_each_offsets_unit_in_its_cell() -> None:
+    # GCN 43203: seconds in one row, hours in another.
+    text = (
+        "The observation began at 2025-12-22T17:09:44 UTC, i.e. 238 seconds after T0.\n\n"
+        " mid-time   |  exposure time   | band | mag (AB)\n"
+        "------------|----------------- |-------------------\n"
+        "  263 sec   |  50 sec          | VT_B |  18.27+/-0.03\n"
+        "5.242 hour  |  100 sec\t       | VT_B |  19.28+/-0.04 \n"
+    )
+    t0 = 61031.715092593 - 238 / 86400  # 2025-12-22T17:05:46
+    rows = _pipe(text)
+    assert [r.obs_mjd for r in rows] == [
+        pytest.approx(t0 + 263 / 86400, abs=1e-6),
+        pytest.approx(t0 + 5.242 / 24, abs=1e-6),
+    ]
+
+
+def test_an_hours_column_is_resolved_against_an_implied_trigger_time() -> None:
+    # GCN 43819: "~11.14 hr after the trigger" dates T0; the table is in hours.
+    text = (
+        "Observations started at 2026-02-18T16:23:38 UTC, ~11.14 hr after the trigger.\n\n"
+        "| Mid_t - T0 (hr)| Exposure Time (s) | Band | Upper Limit (AB) |\n"
+        "|----------------|-------------------|------|------------------|\n"
+        "| 11.67          | 20x90              | i    |  20.7           |\n"
+        "| 12.23          | 20x90              | r    |  20.9           |\n"
+    )
+    start = 61089.683079  # 2026-02-18T16:23:38
+    rows = _pipe(text)
+    assert [r.obs_mjd for r in rows] == [
+        pytest.approx(start + (11.67 - 11.14) / 24, abs=1e-5),
+        pytest.approx(start + (12.23 - 11.14) / 24, abs=1e-5),
+    ]
+
+
+def test_a_mid_time_column_headed_in_ut_is_still_a_clock_time() -> None:
+    text = (
+        "| Band | Mid time (UT) | Magnitude |\n"
+        "| - | - | - |\n"
+        "| r | 2026 Sep 10.21 | 19.78 +/- 0.05 |\n"
+    )
+    (row,) = _pipe(text)
+    assert row.obs_mjd == pytest.approx(61293.21, abs=1e-6)
+
+
+# GCN 44828 (LAST): hours from T0, which only the first epoch's offset dates.
+_LAST_TABLE = (
+    "| Tmid-T0 (h)  | Mag (AB)       |\n"
+    "| ------------ | -------------- |\n"
+    "| 0.33         | 16.42 +/- 0.02 |\n"
+    "| 0.45         | 16.63 +/- 0.02 |\n"
+    "| 0.57         | 16.85 +/- 0.02 |\n"
+    "| 0.75         | 17.12 +/- 0.02 |\n\n"
+)
+_LAST_FIRST_EPOCH = (
+    "Observations of GRB 260604C were taken over 4 sequential epochs in clear band "
+    "(similar to the Gaia Bp band). The first epoch began at 2026-06-04 20:35:04 UTC "
+    "(T-T0 = 0.275 h).\n\n"
+)
+_LAST_REFERENCE = (
+    "Previous observations of the field yield no detections on the source positions up "
+    "to 2026-06-01 20:46:47 UTC (T0-T = 3d) with a 5-sigma limiting magnitude of 20.15 "
+    "(AB).\n"
+)
+
+
+def test_gcn_44828_table_is_not_timed_from_the_reference_image() -> None:
+    rows = _pipe(_LAST_FIRST_EPOCH + _LAST_TABLE + _LAST_REFERENCE)
+    # T0 = 20:35:04 - 0.275 h = 20:18:34, then each row's mid-time.
+    t0 = 61195.0 + (20 + 18 / 60 + 34 / 3600) / 24
+    assert [r.obs_mjd for r in rows] == [
+        pytest.approx(t0 + h / 24, abs=1e-6) for h in (0.33, 0.45, 0.57, 0.75)
+    ]
+
+
+def test_a_stated_t0_that_puts_every_row_before_the_first_exposure_is_not_used() -> None:
+    # Three days between the T0 stated and the first epoch: the offsets cannot
+    # count from it, so the rows are left for the circular's own epoch.
+    body = (
+        "GRB 260604C triggered Fermi/GBM at 2026-06-01 20:46:47 UT (T0).\n\n"
+        "The first epoch in clear band began at 2026-06-04 20:35:04 UTC.\n\n" + _LAST_TABLE
+    )
+    rows = _pipe(body)
+    assert [r.mag for r in rows] == [16.42, 16.63, 16.85, 17.12]
+    assert all(r.obs_mjd is None for r in rows)
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        "The field was observed again by the NOT starting at 2026-06-05 21:00:00 UTC.\n",
+        "We obtained a spectrum with the VLT on 2026-06-05 01:00:00 UT.\n",
+    ],
+)
+def test_a_later_exposure_stated_after_the_table_keeps_a_correct_t0(later: str) -> None:
+    # A follow-up epoch or a spectrum after the table is later than every row
+    # a correct T0 places; it is not the first exposure the table lists.
+    body = (
+        "GRB 260604C was detected by Fermi/GBM at 2026-06-04 20:20:00 UTC (T0). We "
+        "observed the field with LAST in clear band.\n\n" + _LAST_TABLE + later
+    )
+    rows = _pipe(body)
+    t0 = 61195.0 + (20 + 20 / 60) / 24
+    assert [r.obs_mjd for r in rows] == [
+        pytest.approx(t0 + h / 24, abs=1e-6) for h in (0.33, 0.45, 0.57, 0.75)
+    ]
+
+
+def test_a_pre_trigger_row_does_not_make_t0_look_wrong() -> None:
+    # A limit before T0 is meant to precede the first stated exposure.
+    body = (
+        "GRB 261201A was detected by Fermi/GBM at 2026-12-01 02:50:00 UT (T0). GOTO "
+        "observations began at 2026-12-01 09:56:47 UT.\n\n"
+        "| t-T0 (h) | Filter | Mag (AB)       |\n"
+        "| -------- | ------ | -------------- |\n"
+        "| -16.8    | g      | limit: 20.44   |\n"
+        "| 7.14     | g      | 19.71 +/- 0.11 |\n"
+    )
+    rows = _pipe(body)
+    t0 = 61375.0 + (2 + 50 / 60) / 24
+    assert [r.obs_mjd for r in rows] == [
+        pytest.approx(t0 - 16.8 / 24, abs=1e-6),
+        pytest.approx(t0 + 7.14 / 24, abs=1e-6),
+    ]
+
+
+# ---- relative columns and table dates the PR #6 review found lost ----
+
+
+def test_a_header_unit_written_as_a_bare_last_word_times_the_rows() -> None:
+    # GCN 40170: "MidTime min", and a T0 marked "(Tb)".
+    body = (
+        "After the trigger by SVOM/ECLAIRs at 2025-04-19T02:29:32 UTC (Tb), SVOM performed "
+        "an automatic slew on the burst.\n\n"
+        "MidTime min | exposure time (s) | mag(AB) | mag err | band\n"
+        "47.767 | 6x50 | 17.790| 0.02 | VT_R\n"
+        "47.767 | 6x50 | 18.220| 0.01 | VT_B\n"
+    )
+    rows = _pipe(body)
+    assert [(r.filter, r.obs_time) for r in rows] == [
+        ("VT_R", "2025-04-19T03:17:18.020Z"),
+        ("VT_B", "2025-04-19T03:17:18.020Z"),
+    ]
+
+
+def test_a_start_time_column_in_minutes_counts_from_t0() -> None:
+    # GCN 45575: each limit at T0 plus its own start.
+    body = (
+        "After the trigger by SVOM/ECLAIRs at 2026-09-15T01:12:03   UTC (T0), SVOM "
+        "performed an automatic slew on the burst location ( Liang et al., GCN 45570).\n"
+        "| start time (min) | Band | Exposure (s) | 5-sigma upper limit (mag) |\n"
+        "| :--- | :--- | :--- | :--- |\n"
+        "| 5.42 | VT_B | 6 * 50 | > 21.5 |\n"
+        "| 11.25 | VT_R | 6 * 50 | > 21.5 |\n"
+        "| 81.48 | VT_B | 6 * 50 | > 21.5 |\n"
+    )
+    rows = _pipe(body)
+    assert [(r.filter, r.limiting_mag, r.obs_time) for r in rows] == [
+        ("VT_B", 21.5, "2026-09-15T01:17:28.200Z"),
+        ("VT_R", 21.5, "2026-09-15T01:23:18.000Z"),
+        ("VT_B", 21.5, "2026-09-15T02:33:31.800Z"),
+    ]
+
+
+def test_a_start_column_headed_in_ut_is_not_an_offset() -> None:
+    from circex.extract.regex.mag_table import _classify_pipe_columns
+
+    roles = _classify_pipe_columns(["Start_UT (h)", "Filter", "Mag"])
+    assert roles.get(0) != "rel_mid"
+
+
+# GCN 43189: the date-obs column's date is a slip; T0 is stated outright and
+# again through the first exposure's offset from it.
+_GCN_43189 = (
+    "After the trigger by SVOM/ECLAIRs at 2025-12-22T17:05:46 UTC (T0), SVOM performed "
+    "an automatic slew on the burst location (Yang et al., GCN 43188). SVOM/VT began "
+    "observing the field at 2025-12-22T17:10:47, 300.27 seconds after T0, in the VT_B "
+    "(400nm-650nm) and VT_R (650nm-1000nm) channels simultaneously.\n\n"
+    " | date-obs (UTC) | mid-time | exposure | band | mag(AB) |\n"
+    " | -------------------- | ----------- | ---------  | ----- | ------------- |\n"
+    " | 2025-10-13T17:44:04 | 7.5 min | 6*50 sec | VT_B | 18.70 ± 0.01 |\n"
+    " | 2025-10-13T17:44:04 | 7.5 min | 6*50 sec | VT_R | 17.89 ± 0.01 |\n"
+)
+
+
+def test_a_table_date_days_off_a_corroborated_t0_gives_way_to_the_offset() -> None:
+    rows = _pipe(_GCN_43189)
+    assert [r.obs_time for r in rows] == ["2025-12-22T17:13:16.000Z"] * 2
+
+
+def test_a_table_date_days_off_a_t0_stated_once_is_kept() -> None:
+    # Without the exposure that confirms it, T0 is the doubtful one.
+    body = _GCN_43189.replace(", 300.27 seconds after T0,", ",")
+    rows = _pipe(body)
+    assert [r.obs_time for r in rows] == ["2025-10-13T17:44:04Z"] * 2
+
+
+def test_a_whitespace_table_reads_each_rows_ut_column() -> None:
+    # GCN 45966: "Mid-time (UT)" beside an offset column.
+    from circex.extract.regex.mag_table import parse_mag_table_with_spans
+
+    body = (
+        "Mid-time (UT)          Tmid-T0 (d)  Filter  Exposure (s)  Mag (Vega)\n"
+        "2026-10-15 18:19:04     9.02022      R       6 x 300     18.68 +/- 0.13\n"
+        "2026-10-15 18:50:59     9.04239      I       6 x 300     18.96 +/- 0.18\n"
+        "2026-10-15 19:33:34     9.07196      V       6 x 300     18.53 +/- 0.15\n"
+    )
+    rows = [row for row, _ in parse_mag_table_with_spans(body)]
+    assert [(r.filter, r.obs_time) for r in rows] == [
+        ("R", "2026-10-15T18:19:04Z"),
+        ("I", "2026-10-15T18:50:59Z"),
+        ("V", "2026-10-15T19:33:34Z"),
+    ]

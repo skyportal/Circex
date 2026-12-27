@@ -329,7 +329,16 @@ def llm_input_schema() -> dict[str, Any]:
     }
     required = schema.get("required", [])
     schema["required"] = [k for k in required if k != "extraction_meta"]
+    # The epoch's uncertainty is derived by circex from how the epoch was
+    # stated, never read off the page, so the model is not asked for it.
+    photometry_def = schema.get("$defs", {}).get("PhotometryExt", {})
+    for name in _RUNNER_ONLY_PHOTOMETRY_FIELDS:
+        photometry_def.get("properties", {}).pop(name, None)
     return schema
+
+
+# PhotometryExt fields the runner derives and the model must not be shown.
+_RUNNER_ONLY_PHOTOMETRY_FIELDS = ("obs_mjd_error",)
 
 
 # Fields the eval actually scores. Everything else — `provenance` (a free-form

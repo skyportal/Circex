@@ -49,7 +49,9 @@ incrementally, with duplicates skipped (`+N photometry (M already present)`).
 ## Known follow-ons
 
 - Persistent cross-restart idempotency is handled live by priming `seen` from
-  SkyPortal; the replay path is session-only.
+  SkyPortal; the replay path is session-only. Where each source sits, and how
+  well, is read live from SkyPortal's record of it (`stored`), so a restart
+  never moves a source onto a worse position.
 - Per-telescope instrument mapping (vs. the generic fallback) via `--instrument-map`.
 - Re-aggregating the full event per message is simple + correct but refetches;
   an incremental per-circular attach would cut fetches at higher volume.
