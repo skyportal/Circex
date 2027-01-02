@@ -34,7 +34,7 @@ from circex.extract.regex.mag_table import (
     parse_pipe_table_with_spans,
     parse_single_mags_with_spans,
     parse_uvot_table_with_spans,
-    stated_mag_system,
+    settle_mag_systems,
 )
 from circex.extract.regex.radio import parse_radio_with_spans
 from circex.extract.regex.redshift import (
@@ -130,16 +130,6 @@ def _precise_position(
     if unstated is not None:
         return unstated[0], unstated[1], None
     return ra_dec, span, error
-
-
-def _apply_stated_mag_system(extraction: CircularExtraction, body: str) -> None:
-    """Let a stated magnitude system override the one inferred from the filter."""
-    stated = stated_mag_system(body)
-    if stated is None:
-        return
-    for row in extraction.photometry:
-        if row.mag is not None or row.limiting_mag is not None:
-            row.mag_system = stated
 
 
 class RegexExtractor(Extractor):
@@ -331,7 +321,7 @@ class RegexExtractor(Extractor):
         # A datetime stated in the body is exact, so it binds first; T0 + a single
         # relative offset is rounded ("~4.5 days post-burst") and only fills rows
         # still untimed. Both are no-ops when the circular states neither.
-        _apply_stated_mag_system(extraction, body)
+        settle_mag_systems(extraction.photometry, body)
         # A row's own line or sentence first, then a candidate's own paragraph,
         # and only what those leave untimed falls back to the circular's single
         # epoch.

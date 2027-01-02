@@ -38,7 +38,7 @@ from circex.extract.regex.attribution import (
     foreign_value_spans,
 )
 from circex.extract.regex.context import in_spans, unrelated_spans
-from circex.extract.regex.mag_table import catalogue_table_spans
+from circex.extract.regex.mag_table import catalogue_table_spans, settle_mag_systems
 from circex.extract.regex.redshift import (
     disclaimed_at,
     headline_reading,
@@ -253,6 +253,7 @@ def apply_text_guards(
     circular writes only inside a passage about a source it calls unrelated;
     drops a magnitude or flux density it writes only as another circular's, an
     archival or catalogued object's, or a prediction;
+    takes each magnitude's system from the text, or else from its filter;
     takes the redshift the subject announces, where the body states it, over
     any other; drops a redshift the circular states only for a field galaxy,
     an object it doubts or an association it rules out; and names a redshift's
@@ -282,6 +283,7 @@ def apply_text_guards(
     if len(kept) != len(out.photometry):
         out.photometry = [out.photometry[i] for i in kept]
         out.provenance = _reindex_provenance(out.provenance, kept)
+    settle_mag_systems(out.photometry, body)
 
     redshift = out.redshift
     headline = headline_reading(body, subject) if subject else None

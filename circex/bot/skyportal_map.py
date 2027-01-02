@@ -583,10 +583,10 @@ _TELESCOPE_BANDPASS: Final[dict[tuple[str, str], tuple[str, str]]] = {
 def _effective_band(row: PhotometryExt) -> tuple[str | None, str]:
     """Canonical (bandpass, magsys) for a row.
 
-    The deterministic filter crosswalk is authoritative for recognized filters
-    and OVERRIDES the extractor's values — an LLM may mislabel a band (e.g.
-    Mistral tagging Cousins "Rc" as sdssr/ab when it is bessellr/vega). Falls
-    back to the row's own bandpass/mag_system when the filter isn't recognized.
+    The deterministic filter crosswalk is authoritative for the band of a
+    recognized filter and OVERRIDES the extractor's — an LLM may mislabel it
+    (e.g. Mistral tagging Cousins "Rc" as sdssr when it is bessellr). The system
+    is the row's, which `apply_text_guards` has held to the circular's text.
     """
     if row.energy_band_kev is not None:
         return row.bandpass, "ab"
@@ -603,7 +603,7 @@ def _effective_band(row: PhotometryExt) -> tuple[str | None, str]:
                 return pair
     band = infer_bandpass(base) if base else None
     if band is not None:
-        system = infer_mag_system(base) if base else None
+        system = row.mag_system or (infer_mag_system(base) if base else None)
         return band, _MAGSYS.get(system or "", "ab")
     return row.bandpass, _MAGSYS.get(row.mag_system or "", "ab")
 
