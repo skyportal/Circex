@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from circex.bot import to_actions
 from circex.bot.poster import SkyPortalPoster
+from circex.extract.guards import apply_text_guards
 from circex.schema import (
     CircularExtraction,
     Event,
@@ -231,6 +232,7 @@ def test_deterministic_band_overrides_llm_mislabel() -> None:
         ],
         extraction_meta=_meta(),
     )
+    ex = apply_text_guards(ex, "Rc = 23.08 +/- 0.18")
     p = to_actions(ex, default_instrument_id=1).photometry[0].to_payload()
     assert p["filter"] == "bessellr" and p["magsys"] == "vega"
 

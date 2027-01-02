@@ -241,13 +241,14 @@ _HST_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[Ff]\d{3}[A-Za-z]{1,2}")
 # Circulars that state their system say so plainly, and it overrides the filter
 # convention: NIR is usually Vega, but "J = 19.07 mag (AB)" is not.
 _STATED_AB_RE = re.compile(
-    r"\(\s*AB\s*\)|\bAB\s+(?:mag(?:nitude)?s?|system|photometric)"
+    r"\(\s*AB\s*[),;]|\bAB\s+(?:mag(?:nitude)?s?|system|photometric)"
+    r"|\d\.\d+\s*AB\b"
     r"|magnitudes?\s+(?:are\s+)?(?:given\s+|reported\s+|calibrated\s+)?in\s+"
     r"(?:the\s+)?AB\b",
     re.IGNORECASE,
 )
 _STATED_VEGA_RE = re.compile(
-    r"\(\s*Vega\s*\)|\bVega\s+(?:mag(?:nitude)?s?|system|photometric)"
+    r"\(\s*Vega\s*[),;]|\bVega\s+(?:mag(?:nitude)?s?|system|photometric)"
     r"|magnitudes?\s+(?:are\s+)?(?:given\s+|reported\s+|calibrated\s+)?in\s+"
     r"(?:the\s+)?Vega\b",
     re.IGNORECASE,
@@ -287,6 +288,23 @@ def infer_mag_system(filter_name: str) -> MagSystem | None:
     if filter_name in _BESSEL or filter_name in _NIR:
         return "Vega"
     return None
+
+
+def settle_mag_systems(rows: list[PhotometryExt], text: str) -> None:
+    """Give each magnitude the system `text` states, or else its filter's usual one.
+
+    A text naming both systems leaves each row the one it was read with.
+    """
+    stated = stated_mag_system(text)
+    for row in rows:
+        if row.mag is None and row.limiting_mag is None:
+            continue
+        if stated is not None:
+            row.mag_system = stated
+        elif row.mag_system is None or not re.search(rf"\b{row.mag_system}\b", text):
+            base = normalize_filter(row.filter) if row.filter else ""
+            if infer_bandpass(base) is not None:
+                row.mag_system = infer_mag_system(base)
 
 
 # Canonical-bandpass crosswalk (sncosmo / SkyPortal vocabulary). The raw filter
